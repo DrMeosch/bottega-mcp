@@ -28,7 +28,8 @@ def test_minimal_configuration():
     assert settings.gateway_api_key is None
     assert settings.store_ttl_seconds == 7 * 24 * 3600
     assert settings.store_max_bytes > 0
-    assert Settings(**{**vars(settings)}).store_ttl_seconds == 7 * 24 * 3600
+    without_ttl = {k: v for k, v in vars(settings).items() if k != "store_ttl_seconds"}
+    assert Settings(**without_ttl).store_ttl_seconds == 7 * 24 * 3600
     assert settings.public_url is None
 
 
