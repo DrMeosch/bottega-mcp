@@ -41,7 +41,6 @@ def test_required_settings(name):
         ("MEDIA_MCP_STORE_TTL_SECONDS", "soon"),
         ("MEDIA_MCP_STORE_TTL_SECONDS", "0"),
         ("MEDIA_MCP_PORT", "-1"),
-        ("MEDIA_MCP_CHAT_ID_HEADER", "X Chat"),
         ("MEDIA_MCP_MAX_IMAGE_MB", "4096"),
     ],
 )
@@ -60,8 +59,6 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_MASK_FALLBACK_MODEL": "mf",
         "MEDIA_MCP_FALLBACK_MODEL": "f",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
-        "MEDIA_MCP_CHAT_ID_HEADER": "X-Chat",
-        "MEDIA_MCP_AUTH_CACHE_SECONDS": "0",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
         "MEDIA_MCP_MAX_IMAGE_MB": "8",
@@ -69,8 +66,6 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
         "MEDIA_MCP_PREVIEW_MAX_KB": "256",
         "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
-        "MEDIA_MCP_LINK_SECRET": "dummy-secret",
-        "MEDIA_MCP_HOST": "127.0.0.1",
         "MEDIA_MCP_PORT": "9000",
         "MEDIA_MCP_LOG_LEVEL": "debug",
     }
@@ -78,8 +73,6 @@ def test_every_setting_is_read_and_documented():
     assert settings.gateway_timeout == 30
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
-    assert settings.chat_id_header == "X-Chat"
-    assert settings.auth_cache_seconds == 0
     assert settings.store_max_bytes == 64 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024
     assert settings.preview_max_bytes == 256 * 1024

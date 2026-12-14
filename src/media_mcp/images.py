@@ -76,12 +76,13 @@ def preview(data: bytes, *, max_side: int, max_bytes: int) -> EncodedImage | Non
         return None
     with Image.open(io.BytesIO(data)) as image:
         image.load()
-        source = image.convert("RGBA") if _has_alpha(image) else image.convert("RGB")
+        transparent = _is_transparent(image)
+        source = image.convert("RGBA" if transparent else "RGB")
     side = max_side
     while True:
         small = source.copy()
         small.thumbnail((side, side), Image.Resampling.LANCZOS)
-        if small.mode == "RGBA":
+        if transparent:
             encoded, mime_type = _encode(small, "PNG", optimize=True), "image/png"
         else:
             encoded, mime_type = _encode(small, "JPEG", quality=80, optimize=True), "image/jpeg"
@@ -99,7 +100,7 @@ def mask_for(mask_data: bytes, *, width: int, height: int) -> bytes:
     inspect(mask_data)
     with Image.open(io.BytesIO(mask_data)) as source:
         source.load()
-        if _has_alpha(source) and source.convert("RGBA").getchannel("A").getextrema()[0] < 255:
+        if _is_transparent(source):
             alpha = source.convert("RGBA").getchannel("A")
         else:
             light = source.convert("L").point(lambda value: 255 if value >= 128 else 0)
@@ -113,6 +114,10 @@ def mask_for(mask_data: bytes, *, width: int, height: int) -> bytes:
 
 def _has_alpha(image: Image.Image) -> bool:
     return image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info)
+
+
+def _is_transparent(image: Image.Image) -> bool:
+    return _has_alpha(image) and image.convert("RGBA").getchannel("A").getextrema()[0] < 255
 
 
 def _encode(image: Image.Image, fmt: str, **options: object) -> bytes:

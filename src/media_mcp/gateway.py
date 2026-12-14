@@ -39,7 +39,7 @@ class Gateway:
         if size:
             body["size"] = size
         response = await self._post("images/generations", json=body)
-        return await self._first_image(response)
+        return self._first_image(response)
 
     async def edit(
         self,
@@ -63,7 +63,7 @@ class Gateway:
         if mask is not None:
             files.append(("mask", ("mask.png", mask, "image/png")))
         response = await self._post("images/edits", data=fields, files=files)
-        return await self._first_image(response)
+        return self._first_image(response)
 
     async def _post(self, path: str, **kwargs: object) -> httpx2.Response:
         try:
@@ -76,7 +76,7 @@ class Gateway:
             raise GatewayError(_error_text(response), status=response.status_code)
         return response
 
-    async def _first_image(self, response: httpx2.Response) -> bytes:
+    def _first_image(self, response: httpx2.Response) -> bytes:
         try:
             items = response.json().get("data") or []
             item = items[0] if items else {}
@@ -88,35 +88,11 @@ class Gateway:
             data = _decode_b64(b64)
         elif isinstance(url, str) and url.startswith("data:") and "," in url:
             data = _decode_b64(url.split(",", 1)[1])
-        elif isinstance(url, str) and url.startswith(("https://", "http://")):
-            data = await self._download(url)
         else:
             raise GatewayError("the model returned no image")
         if len(data) > self._max_image_bytes:
             raise GatewayError("the model returned an image that is too large")
         return data
-
-    async def _download(self, url: str) -> bytes:
-        # A result URL can point anywhere: fetch it without the gateway's credentials.
-        try:
-            async with (
-                httpx2.AsyncClient(timeout=self._client.timeout, follow_redirects=True) as plain,
-                plain.stream("GET", url) as response,
-            ):
-                if response.status_code != 200:
-                    raise GatewayError(
-                        f"the result image could not be downloaded (HTTP {response.status_code})"
-                    )
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in response.aiter_bytes():
-                    size += len(chunk)
-                    if size > self._max_image_bytes:
-                        raise GatewayError("the model returned an image that is too large")
-                    chunks.append(chunk)
-        except httpx2.HTTPError:
-            raise GatewayError("the result image could not be downloaded") from None
-        return b"".join(chunks)
 
 
 def _ext(mime_type: str) -> str:

@@ -162,7 +162,10 @@ def test_masked_edit_without_a_mask_model_is_refused(stack):
 
 def test_invalid_mask_is_explained(started, alice):
     result = alice.call(
-        "edit_image", prompt="x", image="/api/v1/files/" + ALICE_FILE, mask=f"/api/v1/files/{ALICE_TEXT_FILE}"
+        "edit_image",
+        prompt="x",
+        image=f"/api/v1/files/{ALICE_FILE}/content",
+        mask=f"/api/v1/files/{ALICE_TEXT_FILE}/content",
     )
     assert result.is_error
     assert "mask" in result.text

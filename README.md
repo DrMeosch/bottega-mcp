@@ -43,7 +43,7 @@ Changes an image that is already in the chat.
 - `last`: the most recent image this server returned in the current chat (or, when Open WebUI does not
   forward the chat id, for the current user);
 - a handle such as `img_3f9a2c1b0d`, as named in an earlier result;
-- an Open WebUI file URL, `/api/v1/files/<id>/content`, which is how Open WebUI shows attached images to
+- an Open WebUI file URL, `/api/v1/files/<id>/content` (optionally with scheme and host), which is how Open WebUI shows attached images to
   the chat model. The host part of an absolute URL is ignored: files are always read from
   `MEDIA_MCP_OPENWEBUI_URL`, with the user's token.
 
@@ -52,7 +52,7 @@ Changes an image that is already in the chat.
 Each result is one MCP image plus one line of text, for example:
 
 ```
-Created image img_3f9a2c1b0d with nano-banana-21.
+Created image img_3f9a2c1b0d with model-a.
 Edited image img_8d01e47a2c with model-b (fallback after model-a failed: HTTP 402).
 ```
 
@@ -79,7 +79,7 @@ the first one was not used. When both fail, the tool returns an error naming bot
 Requests go to the gateway's OpenAI-style `POST {MEDIA_MCP_GATEWAY_URL}/images/generations` (JSON) and
 `POST {MEDIA_MCP_GATEWAY_URL}/images/edits` (multipart: `image` or `image[]`, and `mask`, as in the
 OpenAI API). The Open WebUI user id goes in the `user` field, so the gateway can track spend per user.
-Results may come back as `b64_json` or as a `url`.
+Results are read from `b64_json` (or a `data:` URL); a result that is only a plain URL counts as unusable.
 
 ## Open WebUI setup
 
@@ -121,8 +121,6 @@ results are kept in that process's memory.
 | `MEDIA_MCP_FALLBACK_MODEL` | none | Fallback for requests without a mask. |
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
-| `MEDIA_MCP_CHAT_ID_HEADER` | `X-OpenWebUI-Chat-Id` | Header that carries the chat id. |
-| `MEDIA_MCP_AUTH_CACHE_SECONDS` | `60` | How long a checked token is remembered (by its hash). `0` checks every request. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours). |
 | `MEDIA_MCP_STORE_MAX_MB` | `512` | Memory limit of the result store; the oldest results are dropped first. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. |
@@ -130,8 +128,6 @@ results are kept in that process's memory.
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
 | `MEDIA_MCP_PUBLIC_URL` | none | URL at which browsers reach this server. Enables download links to full images. |
-| `MEDIA_MCP_LINK_SECRET` | random | Key that signs download links. A random key is made at start, which is enough because the store does not survive a restart either. |
-| `MEDIA_MCP_HOST` | `0.0.0.0` | Listen address. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -141,7 +137,7 @@ results are kept in that process's memory.
   signed-in user's token to the tool server on every request. The server checks it with a call to Open
   WebUI's `/api/v1/auths/`, refuses requests without a valid token (HTTP 401), and uses it only to read
   that user's files from `MEDIA_MCP_OPENWEBUI_URL`. It never sends the token anywhere else, never logs it
-  and keeps only its hash in the short check cache.
+  and keeps no copy of it.
 - **Keep the server on an internal network.** It should be reachable by Open WebUI only, not from the
   internet. If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` through your reverse proxy.
 - **Download links are bearer links.** Anyone with a link can download that image until it expires

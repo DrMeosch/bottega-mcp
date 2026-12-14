@@ -35,11 +35,19 @@ def test_for_gateway_keeps_png_and_converts_other_formats():
     assert images.inspect(converted.data).format == "PNG"
 
 
-def test_preview_keeps_transparency_as_png():
-    data = png(400, 100, alpha=True)
-    small = images.preview(data, max_side=100, max_bytes=1024 * 1024)
+def test_preview_keeps_real_transparency_as_png():
+    image = Image.new("RGBA", (400, 100), (40, 120, 200, 255))
+    image.putpixel((0, 0), (0, 0, 0, 0))
+    small = images.preview(encode(image, "PNG"), max_side=100, max_bytes=1024 * 1024)
     assert small is not None
     assert (small.mime_type, small.width, small.height) == ("image/png", 100, 25)
+
+
+def test_preview_of_an_opaque_rgba_image_is_a_jpeg():
+    small = images.preview(png(400, 100, alpha=True), max_side=100, max_bytes=1024 * 1024)
+    assert small is not None
+    assert (small.mime_type, small.width, small.height) == ("image/jpeg", 100, 25)
+    assert images.inspect(small.data).format == "JPEG"
 
 
 def test_no_preview_within_limits():

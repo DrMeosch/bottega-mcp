@@ -88,13 +88,10 @@ def create_app(settings: Settings) -> Starlette:
         timeout=httpx2.Timeout(settings.gateway_timeout, connect=10.0),
         follow_redirects=False,
     )
-    openwebui = OpenWebUI(
-        openwebui_client, cache_seconds=settings.auth_cache_seconds, max_file_bytes=settings.max_image_bytes
-    )
+    openwebui = OpenWebUI(openwebui_client, max_file_bytes=settings.max_image_bytes)
     links = None
     if settings.public_url:
-        secret = settings.link_secret.encode() if settings.link_secret else secrets.token_bytes(32)
-        links = LinkSigner(settings.public_url, secret)
+        links = LinkSigner(settings.public_url, secrets.token_bytes(32))
     service = MediaService(
         settings,
         store=ImageStore(ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes),
@@ -159,7 +156,7 @@ def create_app(settings: Settings) -> Starlette:
         json_response=True,
         # Every request must carry a valid Open WebUI token, which a rebinding page cannot add.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-        host=settings.host,
+        host="0.0.0.0",  # noqa: S104
     )
 
     async def healthz(_: Request) -> Response:
@@ -191,10 +188,13 @@ def create_app(settings: Settings) -> Starlette:
         routes=[
             Route("/healthz", healthz, methods=["GET"]),
             Route("/images/{handle}", download, methods=["GET"]),
-            Mount("/", app=SessionAuth(mcp_app, openwebui, chat_id_header=settings.chat_id_header)),
+            Mount("/", app=SessionAuth(mcp_app, openwebui)),
         ],
         lifespan=lifespan,
     )
+
+
+CHAT_ID_HEADER = "X-OpenWebUI-Chat-Id"
 
 
 def _caller(ctx: Context) -> Caller:
@@ -209,10 +209,9 @@ def _caller(ctx: Context) -> Caller:
 class SessionAuth:
     """Require the user's Open WebUI token (tool server auth type "session") on every MCP request."""
 
-    def __init__(self, app: ASGIApp, openwebui: OpenWebUI, *, chat_id_header: str) -> None:
+    def __init__(self, app: ASGIApp, openwebui: OpenWebUI) -> None:
         self._app = app
         self._openwebui = openwebui
-        self._chat_id_header = chat_id_header
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -229,7 +228,7 @@ class SessionAuth:
         except AuthError as exc:
             await _unauthorized(send, str(exc))
             return
-        chat_id = headers.get(self._chat_id_header, "").strip()
+        chat_id = headers.get(CHAT_ID_HEADER, "").strip()
         if not chat_id or len(chat_id) > 200 or not chat_id.isprintable():
             chat_id = None
         scope.setdefault("state", {})[CALLER_KEY] = Caller(user=user, token=token, chat_id=chat_id)

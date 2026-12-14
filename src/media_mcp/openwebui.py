@@ -5,11 +5,8 @@ The token is only ever sent to the configured Open WebUI URL. It is never logged
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import re
-import time
-from collections import OrderedDict
 from dataclasses import dataclass
 
 import httpx2
@@ -17,11 +14,8 @@ import httpx2
 logger = logging.getLogger(__name__)
 
 # An Open WebUI file reference as the chat model sees it, absolute or relative:
-# /api/v1/files/<id>/content (the form in <attached_files>), optionally without /content.
-FILE_URL = re.compile(
-    r"^(?:https?://[^/\s]+)?(?:/[^\s?#]*)?/api/v1/files/([A-Za-z0-9_-]{1,128})(?:/content)?/?(?:[?#]\S*)?$"
-)
-_CACHE_SIZE = 1024
+# /api/v1/files/<id>/content (the form in <attached_files>). The host, if any, is ignored.
+FILE_URL = re.compile(r"^(?:https?://[^/\s]+)?/api/v1/files/([A-Za-z0-9_-]{1,128})/content$")
 
 
 @dataclass(frozen=True)
@@ -44,18 +38,11 @@ def file_id_from_url(value: str) -> str | None:
 
 
 class OpenWebUI:
-    def __init__(self, client: httpx2.AsyncClient, *, cache_seconds: float, max_file_bytes: int) -> None:
+    def __init__(self, client: httpx2.AsyncClient, *, max_file_bytes: int) -> None:
         self._client = client
-        self._cache_seconds = cache_seconds
         self._max_file_bytes = max_file_bytes
-        # sha256(token) -> (user, expiry); the token itself is not kept.
-        self._cache: OrderedDict[str, tuple[User, float]] = OrderedDict()
 
     async def validate(self, token: str) -> User:
-        key = hashlib.sha256(token.encode()).hexdigest()
-        cached = self._cache.get(key)
-        if cached is not None and cached[1] > time.monotonic():
-            return cached[0]
         try:
             response = await self._client.get("/api/v1/auths/", headers=_bearer(token))
         except httpx2.HTTPError as exc:
@@ -73,11 +60,6 @@ class OpenWebUI:
             raise AuthError("the token could not be checked") from None
         if not user.id or user.role == "pending":
             raise AuthError("this account is not active")
-        if self._cache_seconds > 0:
-            self._cache[key] = (user, time.monotonic() + self._cache_seconds)
-            self._cache.move_to_end(key)
-            while len(self._cache) > _CACHE_SIZE:
-                self._cache.popitem(last=False)
         return user
 
     async def fetch_file(self, token: str, file_id: str) -> bytes:

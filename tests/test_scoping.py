@@ -49,15 +49,5 @@ def test_without_a_chat_id_handles_are_scoped_per_user(started):
     assert started.client(ALICE_TOKEN, chat_id="chat-a").call("edit_image", prompt="x", image=handle).is_error
 
 
-def test_chat_id_header_name_is_configurable(stack):
-    stack.start(chat_id_header="X-Chat")
-    client_a = stack.client(ALICE_TOKEN)
-    client_a._http.headers["X-Chat"] = "chat-a"
-    client_b = stack.client(ALICE_TOKEN)
-    client_b._http.headers["X-Chat"] = "chat-b"
-    handle = client_a.call("generate_image", prompt="a").handle
-    assert client_b.call("edit_image", prompt="x", image=handle).is_error
-
-
 def _data(result) -> bytes:
     return base64.b64decode(result.images[0]["data"])

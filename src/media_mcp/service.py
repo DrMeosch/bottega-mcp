@@ -215,7 +215,7 @@ class MediaService:
 
     async def _load(self, caller: Caller, ref: str, what: str) -> bytes:
         ref = (ref or "").strip()
-        if ref.lower() == "last":
+        if ref == "last":
             stored = self._store.last(caller.scope)
             if stored is None:
                 raise ToolError(

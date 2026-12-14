@@ -35,8 +35,6 @@ class Settings:
     # Open WebUI (internal base URL, used to validate the user's token and fetch the user's files)
     openwebui_url: str
     openwebui_timeout: float = 30.0
-    chat_id_header: str = "X-OpenWebUI-Chat-Id"
-    auth_cache_seconds: float = 60.0
 
     # Result store
     store_ttl_seconds: float = 6 * 3600.0
@@ -50,10 +48,8 @@ class Settings:
 
     # Optional link to the full image when a preview is returned
     public_url: str | None = None
-    link_secret: str | None = field(default=None, repr=False)
 
     # Server
-    host: str = "0.0.0.0"  # noqa: S104 - a container service listens on all interfaces
     port: int = 8000
     log_level: str = "INFO"
 
@@ -76,8 +72,6 @@ class Settings:
             fallback_model=reader.text("FALLBACK_MODEL"),
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
-            chat_id_header=reader.text("CHAT_ID_HEADER") or "X-OpenWebUI-Chat-Id",
-            auth_cache_seconds=reader.number("AUTH_CACHE_SECONDS", 60.0, minimum=0),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 6 * 3600.0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 512),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
@@ -85,13 +79,9 @@ class Settings:
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
             preview_max_bytes=int(reader.number("PREVIEW_MAX_KB", 768, minimum=16) * 1024),
             public_url=reader.url("PUBLIC_URL"),
-            link_secret=reader.text("LINK_SECRET"),
-            host=reader.text("HOST") or "0.0.0.0",  # noqa: S104
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
-        if not re.fullmatch(r"[A-Za-z0-9-]+", settings.chat_id_header):
-            raise ConfigError(f"{PREFIX}CHAT_ID_HEADER is not a valid header name")
         if settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
         return settings

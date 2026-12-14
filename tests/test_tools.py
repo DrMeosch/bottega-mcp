@@ -103,7 +103,7 @@ def test_edit_last_uses_the_previous_result(started, alice):
     assert edited.handle != first.handle
     assert "model-default" in edited.text
     # `last` now points at the edit
-    again = alice.call("edit_image", prompt="add a dog", image="LAST")
+    again = alice.call("edit_image", prompt="add a dog", image="last")
     assert started.gateway.calls("/images/edits")[1]["images"] == [_image_of(edited)]
     assert not again.is_error
 
@@ -121,8 +121,6 @@ def test_edit_by_handle(started, alice):
     [
         f"/api/v1/files/{ALICE_FILE}/content",
         f"http://localhost:3000/api/v1/files/{ALICE_FILE}/content",
-        f"https://chat.example.org/api/v1/files/{ALICE_FILE}/content?v=1",
-        f"/api/v1/files/{ALICE_FILE}",
     ],
 )
 def test_edit_an_attached_file(started, alice, reference):
@@ -170,11 +168,30 @@ def test_too_many_inputs_are_rejected(stack):
     assert stack.gateway.calls("/images/edits") == []
 
 
-def test_result_from_a_url_is_downloaded(started, alice):
-    started.gateway.behaviours["model-default"] = Behaviour(as_url=True, size=(90, 60))
+def test_result_that_is_only_a_url_is_unusable(started, alice):
+    started.gateway.behaviours["model-default"] = Behaviour(as_url=True)
     result = alice.call("generate_image", prompt="x")
-    assert not result.is_error, result.text
-    assert result.image_size() == (90, 60)
+    assert "model-fallback" in result.text
+    assert [c["model"] for c in started.gateway.calls("/images/generations")] == [
+        "model-default",
+        "model-fallback",
+    ]
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "LAST",
+        f"/api/v1/files/{ALICE_FILE}",
+        f"/api/v1/files/{ALICE_FILE}/content/",
+        f"/api/v1/files/{ALICE_FILE}/content?v=1",
+        f"/prefix/api/v1/files/{ALICE_FILE}/content",
+    ],
+)
+def test_other_spellings_are_refused(started, alice, reference):
+    result = alice.call("edit_image", prompt="x", image=reference)
+    assert result.is_error
+    assert started.gateway.requests == []
 
 
 def _image_of(result) -> bytes:

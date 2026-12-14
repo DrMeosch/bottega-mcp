@@ -26,7 +26,7 @@ def main() -> None:
             logging.getLogger(name).setLevel(logging.WARNING)
     uvicorn.run(
         create_app(settings),
-        host=settings.host,
+        host="0.0.0.0",  # noqa: S104 - a container service listens on all interfaces
         port=settings.port,
         workers=1,
         # Access logs would record signed download links; the tools log one line per call instead.

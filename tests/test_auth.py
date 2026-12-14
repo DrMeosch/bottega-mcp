@@ -48,21 +48,20 @@ def test_valid_token_is_accepted(started):
     assert {tool["name"] for tool in client.list_tools()} == {"generate_image", "edit_image"}
 
 
-def test_token_check_is_cached_briefly(started):
+def test_token_is_checked_on_every_request(started):
     client = started.client(ALICE_TOKEN)
     client.initialize()
     client.list_tools()
     checks = [r for r in started.openwebui.requests if r["path"] == "/api/v1/auths/"]
-    assert len(checks) == 1
-
-
-def test_token_is_checked_on_every_request_without_cache(stack):
-    stack.start(auth_cache_seconds=0)
-    client = stack.client(ALICE_TOKEN)
-    client.initialize()
-    client.list_tools()
-    checks = [r for r in stack.openwebui.requests if r["path"] == "/api/v1/auths/"]
     assert len(checks) == 3  # initialize, the initialized notification, tools/list
+
+
+def test_a_revoked_token_is_refused_on_the_next_call(started):
+    client = started.client(ALICE_TOKEN)
+    client.initialize()
+    assert not client.call("generate_image", prompt="x").is_error
+    del started.openwebui.users[ALICE_TOKEN]
+    assert client.post({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}).status_code == 401
 
 
 def test_unreachable_openwebui_refuses(stack):

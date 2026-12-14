@@ -193,15 +193,10 @@ class GatewayStub:
             }
             return self._answer(request, record, default_size=sizes[0] if sizes else (256, 256))
 
-        async def result_file(request: Request) -> Response:
-            width, height = int(request.path_params["w"]), int(request.path_params["h"])
-            return Response(png(width, height), media_type="image/png")
-
         return Starlette(
             routes=[
                 Route("/v1/images/generations", generations, methods=["POST"]),
                 Route("/v1/images/edits", edits, methods=["POST"]),
-                Route("/results/{w:int}x{h:int}.png", result_file, methods=["GET"]),
             ]
         )
 
@@ -223,8 +218,7 @@ class GatewayStub:
             return JSONResponse({"created": 0, "data": [{"b64_json": base64.b64encode(b"nope").decode()}]})
         width, height = behaviour.size or default_size
         if behaviour.as_url:
-            url = f"{request.base_url}results/{width}x{height}.png"
-            return JSONResponse({"created": 0, "data": [{"url": url}]})
+            return JSONResponse({"created": 0, "data": [{"url": "https://images.example.org/result.png"}]})
         data = noisy_png(width, height) if behaviour.noise else png(width, height, _color_for(model))
         return JSONResponse({"created": 0, "data": [{"b64_json": base64.b64encode(data).decode()}]})
 
