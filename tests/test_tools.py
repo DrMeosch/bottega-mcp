@@ -189,9 +189,11 @@ def test_result_that_is_only_a_url_is_unusable(started, alice):
     ],
 )
 def test_other_spellings_are_refused(started, alice, reference):
+    assert not alice.call("generate_image", prompt="x").is_error
     result = alice.call("edit_image", prompt="x", image=reference)
     assert result.is_error
-    assert started.gateway.requests == []
+    assert "is not an image reference" in result.text
+    assert started.gateway.calls("/images/edits") == []
 
 
 def _image_of(result) -> bytes:
