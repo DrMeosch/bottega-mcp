@@ -115,7 +115,6 @@ def test_an_answer_for_another_user_is_refused(started):
 def test_api_keys_are_refused_without_a_call_to_open_webui(started):
     response = _post_init(started, f"Bearer {ALICE_API_KEY}")
     assert response.status_code == 401
-    assert "API key" in response.json()["error"]
     assert started.openwebui.requests == []
 
 

@@ -59,8 +59,6 @@ class OpenWebUI:
         account's role) on GET /api/v1/users/{id}/info, which accepts all three types, and answers
         with that user's id and role. The id in the answer must match the claim.
         """
-        if token.startswith("sk-"):
-            raise AuthError("Open WebUI API keys are not accepted; use tool server auth type session")
         claimed_id = _claimed_user_id(token)
         if claimed_id is None:
             raise AuthError("invalid or expired token")
