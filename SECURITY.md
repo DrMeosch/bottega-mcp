@@ -19,7 +19,7 @@ Only the latest image (`ghcr.io/drmeosch/media-mcp:latest`) receives fixes.
   `session`): a session, sub-agent or automation token. It checks the token against Open WebUI, uses
   it only to read that user's files from Open WebUI, never sends it anywhere else and never logs it.
 - It must run on an internal network next to Open WebUI, not exposed to the internet.
-- Images and videos are kept as owner-only files in a temporary directory, per user (and per chat), for a
-  limited time, and are deleted when they expire.
+- Images and videos are kept as owner-only files in the store directory, per user (and per chat), for a
+  limited time, also across a restart, and are deleted when they expire.
 
 See the README's security notes for details.

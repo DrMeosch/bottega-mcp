@@ -14,8 +14,9 @@ mask-capable model, and fall back to a second model when the first one fails.
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
   Open WebUI API keys (`sk-...`) are not.
-- State: results (images and videos) are kept as files in a temporary directory (`MEDIA_MCP_STORE_DIR`) for a
-  limited time; memory holds only their index. Results do not survive a restart.
+- State: results (images and videos) are kept as files in a directory (`MEDIA_MCP_STORE_DIR`) for a limited
+  time, each with a metadata file; memory holds only their index. Results, their handles and their download
+  links survive a restart of the server until they expire, as long as the directory does (put it on a volume).
 
 ## Tools
 
@@ -177,15 +178,21 @@ docker run -d --name media-mcp --network <open-webui-network> \
 non-root user, listens on port 8000 and has a health check (`GET /healthz`).
 
 Results are files in `MEDIA_MCP_STORE_DIR`, which the image sets to `/var/cache/media-mcp`, a directory
-that belongs to the image's user. Mount a volume there (as above) so that results go to the host's disk
-rather than the container's writable layer; do not mount a `tmpfs`, which is memory. A video is streamed
+that belongs to the image's user. The store directory belongs on a volume: mount one there (as above) so
+that results go to the host's disk rather than the container's writable layer, and so that they survive
+when the container is restarted or recreated. Do not mount a `tmpfs`, which is memory. A video is streamed
 to its file as it downloads, and download links are read from the file, so a result never has to fit in
 memory. Files are readable by the server's user only. The directory must belong to that user; the server
 creates it (owner-only) when it is missing.
 
-Run one process per store directory: the process keeps the index of its results in memory, and at startup
-it deletes the result files an earlier process left in the directory (other files are left alone). On
-shutdown it deletes its own.
+Each result is kept until it expires, also across a restart: next to its content the directory holds its
+metadata (`<handle>.json`: owner, chat, type, size, model, expiry), and at startup the server rebuilds its
+index from these files. Handles, `last` and download links made before the restart keep working. At startup
+the server deletes only expired results and leftovers (content without metadata, metadata without content,
+and files that were still being written); other files are left alone. A lower `MEDIA_MCP_STORE_TTL_SECONDS`
+or `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
+server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
+server per store directory.
 
 ## Configuration
 
@@ -215,6 +222,7 @@ shutdown it deletes its own.
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |
+| `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -239,9 +247,12 @@ shutdown it deletes its own.
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them.
-- **No long-term data.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, readable by the server's
-  user only, bounded in total size and deleted when they expire, when they are evicted, on shutdown, and
-  at the next startup if the process stopped without cleaning up. They are not available after a restart.
+- **No long-term data.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
+  chat, type, size, model, expiry) and the link signing key, all readable by the server's user only. They
+  are bounded in total size and kept until they expire, also across a restart, and deleted when they expire
+  or are evicted; a result that expired while the server was stopped is deleted at the next startup. Anyone
+  who can read the directory can read the results and make download links, so keep its volume private to
+  the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.

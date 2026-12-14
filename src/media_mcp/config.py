@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 PREFIX = "MEDIA_MCP_"
+# A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
+MIN_LINK_KEY_CHARS = 32
 
 
 class ConfigError(ValueError):
@@ -60,8 +62,10 @@ class Settings:
     preview_max_side: int = 1024
     preview_max_bytes: int = 768 * 1024
 
-    # Optional download links to full images and to videos
+    # Optional download links to full images and to videos, signed with this key (made and kept in
+    # store_dir when unset)
     public_url: str | None = None
+    link_signing_key: str | None = field(default=None, repr=False)
 
     # Server
     port: int = 8000
@@ -100,9 +104,12 @@ class Settings:
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
             preview_max_bytes=int(reader.number("PREVIEW_MAX_KB", 768, minimum=16) * 1024),
             public_url=reader.url("PUBLIC_URL"),
+            link_signing_key=reader.text("LINK_SIGNING_KEY"),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
+        if settings.link_signing_key is not None and len(settings.link_signing_key) < MIN_LINK_KEY_CHARS:
+            raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
         if not os.path.isabs(settings.store_dir):
             raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
         if settings.max_image_bytes > settings.store_max_bytes:

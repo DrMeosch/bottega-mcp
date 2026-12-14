@@ -48,6 +48,7 @@ def test_required_settings(name):
         ("MEDIA_MCP_VIDEO_TIMEOUT_SECONDS", "0"),
         ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
         ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
+        ("MEDIA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
     ],
 )
 def test_invalid_values(name, value):
@@ -97,6 +98,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
         "MEDIA_MCP_PREVIEW_MAX_KB": "256",
         "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
+        "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
         "MEDIA_MCP_PORT": "9000",
         "MEDIA_MCP_LOG_LEVEL": "debug",
     }
@@ -112,6 +114,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.max_video_bytes == 32 * 1024 * 1024
     assert settings.preview_max_bytes == 256 * 1024
     assert settings.public_url == "https://media.example.org"
+    assert settings.link_signing_key == "dummy-link-signing-key-of-32-chars"
     assert settings.port == 9000
     assert settings.log_level == "DEBUG"
     readme = (ROOT / "README.md").read_text()
@@ -120,8 +123,15 @@ def test_every_setting_is_read_and_documented():
 
 
 def test_secrets_are_not_in_the_repr():
-    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value"})
+    settings = Settings.from_env(
+        {
+            **MINIMAL,
+            "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value",
+            "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
+        }
+    )
     assert "dummy-key-value" not in repr(settings)
+    assert "dummy-link-signing-key" not in repr(settings)
 
 
 def test_example_configuration_is_valid():

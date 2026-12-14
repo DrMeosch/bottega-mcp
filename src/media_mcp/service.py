@@ -100,7 +100,7 @@ class LinkSigner:
         self._secret = secret
 
     def url(self, entry: StoredMedia) -> str:
-        expires = int(time.time() + max(0.0, entry.expires_at - time.monotonic()))
+        expires = int(entry.expires_at)
         return (
             f"{self._public_url}/images/{entry.handle}?exp={expires}&sig={self._sign(entry.handle, expires)}"
         )

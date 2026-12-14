@@ -1,10 +1,14 @@
-"""Results live as files in the store directory: written there, served from there, deleted on time."""
+"""Results live as files in the store directory: written there, served from there, kept across a restart
+until they expire, and deleted on time."""
 
 from __future__ import annotations
 
 import base64
+import json
 import re
+import shutil
 import stat
+import time
 
 import httpx2
 import pytest
@@ -27,7 +31,16 @@ def video_handle(result) -> str:
 
 
 def files(stack) -> dict[str, bytes]:
-    return {path.name: path.read_bytes() for path in stack.store_dir.iterdir()}
+    """The content of every result in the store directory, by handle (metadata and the link key aside)."""
+    return {
+        path.name: path.read_bytes()
+        for path in stack.store_dir.iterdir()
+        if re.fullmatch(r"(img|vid)_[0-9a-f]{10}", path.name)
+    }
+
+
+def remove_store_dir(stack) -> None:
+    shutil.rmtree(stack.store_dir)
 
 
 @pytest.fixture
@@ -39,8 +52,8 @@ def test_an_image_result_is_an_owner_only_file(linked):
     result = linked.client(ALICE_TOKEN).call("generate_image", prompt="x")
     assert not result.is_error, result.text
     assert files(linked) == {result.handle: base64.b64decode(result.images[0]["data"])}
-    mode = (linked.store_dir / result.handle).stat().st_mode
-    assert stat.S_IMODE(mode) == 0o600
+    for path in linked.store_dir.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
     assert stat.S_IMODE(linked.store_dir.stat().st_mode) == 0o700
 
 
@@ -128,30 +141,84 @@ def test_scoping_is_unchanged_on_disk(linked):
     assert linked.gateway.calls("/images/edits") == []
 
 
-def test_results_do_not_outlive_the_server(stack):
+def test_results_survive_a_restart_until_they_expire(stack):
     stack.start(public_url=PUBLIC_URL)
-    alice = stack.client(ALICE_TOKEN)
-    alice.call("generate_image", prompt="x")
-    alice.call("generate_video", prompt="x")
-    assert len(files(stack)) == 2
+    alice = stack.client(ALICE_TOKEN, chat_id="chat-1")
+    image = alice.call("generate_image", prompt="x")
+    video = alice.call("generate_video", prompt="x")
+    before = files(stack)
     stack.stop()
-    assert files(stack) == {}
+    assert files(stack) == before
+    stack.start(public_url=PUBLIC_URL)
+    # links made before the restart still work
+    response = httpx2.get(stack.url + link_path(video))
+    assert response.status_code == 200
+    assert response.content == mp4(4096, "video-default")
+    # handles and `last` resolve in the same scope, and only there
+    alice = stack.client(ALICE_TOKEN, chat_id="chat-1")
+    for reference in (image.handle, "last"):
+        assert not alice.call("edit_image", prompt="y", image=reference).is_error
+    assert [call["images"] for call in stack.gateway.calls("/images/edits")] == [[before[image.handle]]] * 2
+    for client in (stack.client(BOB_TOKEN), stack.client(ALICE_TOKEN, chat_id="chat-2")):
+        assert client.call("edit_image", prompt="y", image=image.handle).is_error
 
 
-def test_leftovers_are_deleted_at_startup(stack):
-    stack.store_dir.mkdir(mode=0o700)
-    (stack.store_dir / "img_0123456789").write_bytes(b"old result")
-    (stack.store_dir / "vid_0123456789").write_bytes(b"old video")
-    (stack.store_dir / "0123456789abcdef.part").write_bytes(b"interrupted")
+def test_results_expire_after_a_restart(stack):
+    stack.start(public_url=PUBLIC_URL)
+    result = stack.client(ALICE_TOKEN).call("generate_image", prompt="x")
+    stack.stop()
+    # a shorter retention on the next start applies to the results already kept
+    stack.start(public_url=PUBLIC_URL, store_ttl_seconds=1)
+    time.sleep(1.1)
+    assert stack.client(ALICE_TOKEN).call("edit_image", prompt="y", image=result.handle).is_error
+    stack.stop()
     stack.start(public_url=PUBLIC_URL)
     assert files(stack) == {}
-    result = stack.client(ALICE_TOKEN).call("edit_image", prompt="x", image="img_0123456789")
-    assert result.is_error
+
+
+def test_a_configured_link_key_signs_links_across_a_restart(stack):
+    key = "k" * 40
+    stack.start(public_url=PUBLIC_URL, link_signing_key=key)
+    video = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
+    assert not (stack.store_dir / "link-signing.key").exists()
+    stack.stop()
+    stack.start(public_url=PUBLIC_URL, link_signing_key=key)
+    assert httpx2.get(stack.url + link_path(video)).status_code == 200
+    stack.stop()
+    # another key, another signature: the old link no longer opens
+    stack.start(public_url=PUBLIC_URL, link_signing_key="o" * 40)
+    assert httpx2.get(stack.url + link_path(video)).status_code == 404
+
+
+def test_expired_results_and_orphans_are_deleted_at_startup(stack):
+    stack.start(public_url=PUBLIC_URL)
+    kept = stack.client(ALICE_TOKEN).call("generate_image", prompt="kept")
+    expired = stack.client(ALICE_TOKEN).call("generate_image", prompt="expired")
+    stack.stop()
+    meta_path = stack.store_dir / f"{expired.handle}.json"
+    meta = json.loads(meta_path.read_text())
+    meta_path.write_text(json.dumps({**meta, "expires_at": time.time() - 1}))
+    leftovers = {
+        "img_0123456789": b"content without metadata",
+        "vid_0123456789.json": b"{}",
+        "img_abcdefabcd.json": b"not json",
+        "0123456789abcdef.part": b"interrupted",
+    }
+    for name, data in leftovers.items():
+        (stack.store_dir / name).write_bytes(data)
+    foreign = stack.store_dir / "operator-notes.txt"
+    foreign.write_text("not ours")
+    stack.start(public_url=PUBLIC_URL)
+    names = {path.name for path in stack.store_dir.iterdir()}
+    assert names == {kept.handle, f"{kept.handle}.json", "link-signing.key", foreign.name}
+    alice = stack.client(ALICE_TOKEN)
+    assert not alice.call("edit_image", prompt="x", image=kept.handle).is_error
+    assert alice.call("edit_image", prompt="x", image="img_0123456789").is_error
 
 
 def test_a_missing_store_directory_is_created_again(linked):
     alice = linked.client(ALICE_TOKEN)
-    linked.store_dir.rmdir()
+    remove_store_dir(linked)
     result = alice.call("generate_image", prompt="x")
     assert not result.is_error, result.text
     assert stat.S_IMODE(linked.store_dir.stat().st_mode) == 0o700
@@ -160,7 +227,7 @@ def test_a_missing_store_directory_is_created_again(linked):
 @pytest.mark.parametrize("tool", ["generate_image", "generate_video"])
 def test_a_store_that_cannot_be_written_is_a_clear_tool_error(linked, tool):
     alice = linked.client(ALICE_TOKEN)
-    linked.store_dir.rmdir()
+    remove_store_dir(linked)
     linked.store_dir.write_bytes(b"not a directory")
     result = alice.call(tool, prompt="x")
     assert result.is_error
@@ -171,7 +238,7 @@ def test_a_store_directory_replaced_by_a_symlink_is_not_used(linked, tmp_path):
     alice = linked.client(ALICE_TOKEN)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    linked.store_dir.rmdir()
+    remove_store_dir(linked)
     linked.store_dir.symlink_to(elsewhere)
     result = alice.call("generate_image", prompt="x")
     assert result.is_error

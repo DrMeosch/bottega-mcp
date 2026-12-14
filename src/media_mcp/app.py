@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import secrets
 from collections.abc import AsyncIterator
 from typing import Annotated, BinaryIO
 
@@ -102,7 +101,7 @@ def create_app(settings: Settings) -> Starlette:
 
     Raises StoreDirectoryError when the store directory cannot be used.
     """
-    # Opening the store deletes the files an earlier process left in its directory.
+    # Opening the store takes over the results an earlier process left, and deletes expired ones.
     store = MediaStore(
         settings.store_dir, ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes
     )
@@ -124,7 +123,9 @@ def create_app(settings: Settings) -> Starlette:
     )
     links = None
     if settings.public_url:
-        links = LinkSigner(settings.public_url, secrets.token_bytes(32))
+        # A key that outlives the process, so that links keep working after a restart.
+        key = settings.link_signing_key.encode() if settings.link_signing_key else store.link_key()
+        links = LinkSigner(settings.public_url, key)
     service = MediaService(
         settings,
         store=store,
@@ -278,9 +279,8 @@ def create_app(settings: Settings) -> Starlette:
             try:
                 yield
             finally:
+                # Results stay on disk until they expire, also across a restart.
                 tasks.cancel_scope.cancel()
-                # Results do not outlive the process: its index and link secret are gone with it.
-                store.clear()
 
     return Starlette(
         routes=[

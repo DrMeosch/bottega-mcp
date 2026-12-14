@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -45,15 +46,26 @@ def files(directory: Path) -> set[str]:
     return {path.name for path in directory.iterdir()}
 
 
+def stored(*entries) -> set[str]:
+    """The files of these results: content and metadata."""
+    return {name for entry in entries for name in (entry.handle, f"{entry.handle}.json")}
+
+
+def reopen(directory: Path, **options) -> MediaStore:
+    """The store as the next process sees it."""
+    return new_store(directory, **options)
+
+
 # --- files -------------------------------------------------------------------------------------------------
 
 
-def test_a_result_is_one_owner_only_file_named_by_its_handle(directory):
+def test_a_result_is_an_owner_only_file_named_by_its_handle_with_its_metadata(directory):
     store = new_store(directory)
     image = put(store, ALICE, 10, fill=b"a")
     assert image.path == directory / image.handle
-    assert files(directory) == {image.handle}
-    assert stat.S_IMODE(image.path.stat().st_mode) == 0o600
+    assert files(directory) == stored(image)
+    for name in files(directory):
+        assert stat.S_IMODE((directory / name).stat().st_mode) == 0o600
     assert image.size == 10
     assert store.read(image) == b"a" * 10
     with store.open(image) as file:
@@ -123,7 +135,7 @@ def test_entries_expire_after_the_ttl_and_their_files_are_deleted(directory):
     bob = put(store, BOB)
     assert len(store) == 1
     assert store.size_bytes == 10
-    assert files(directory) == {bob.handle}
+    assert files(directory) == stored(bob)
 
 
 def test_expire_deletes_expired_files_without_any_other_call(directory):
@@ -134,7 +146,7 @@ def test_expire_deletes_expired_files_without_any_other_call(directory):
     young = put(store, BOB)
     clock.now += 31
     store.expire()
-    assert files(directory) == {young.handle}
+    assert files(directory) == stored(young)
     assert not old.path.exists()
     assert store.size_bytes == 10
 
@@ -149,8 +161,8 @@ def test_oldest_entries_are_evicted_to_stay_within_the_byte_limit(directory):
     assert not first.path.exists()
     assert store.get(BOB, second.handle) == second
     assert store.last(ALICE) == third
-    assert files(directory) == {second.handle, third.handle}
-    assert sum(path.stat().st_size for path in directory.iterdir()) <= 100
+    assert files(directory) == stored(second, third)
+    assert sum((directory / handle).stat().st_size for handle in (second.handle, third.handle)) <= 100
 
 
 def test_a_result_larger_than_the_store_is_refused(directory):
@@ -160,36 +172,124 @@ def test_a_result_larger_than_the_store_is_refused(directory):
         put(store, ALICE, 101)
     assert len(store) == 1
     # nothing was evicted for it, and its file is gone
-    assert files(directory) == {kept.handle}
-
-
-def test_clear_deletes_every_file(directory):
-    store = new_store(directory)
-    put(store, ALICE)
-    put_video(store, BOB)
-    store.clear()
-    assert len(store) == 0
-    assert store.size_bytes == 0
-    assert files(directory) == set()
+    assert files(directory) == stored(kept)
 
 
 # --- startup -----------------------------------------------------------------------------------------------
 
 
-def test_files_of_an_earlier_process_are_deleted_at_startup(directory):
-    old = new_store(directory)
-    image = put(old, ALICE)
+def test_results_of_an_earlier_process_are_kept_until_they_expire(directory):
+    clock = Clock()
+    old = new_store(directory, clock=clock)
+    image = put(old, ALICE, fill=b"i")
     video = put_video(old, BOB)
+    newer = put(old, ALICE, fill=b"n")
+    clock.now += 30
+    store = reopen(directory, clock=clock)
+    assert store.get(ALICE, image.handle) == image
+    assert store.get(BOB, image.handle) is None
+    assert store.get_unscoped(video.handle) == video
+    assert store.last(ALICE) == newer
+    assert store.last(BOB, "video") == video
+    assert store.read(image) == b"i" * 10
+    assert (len(store), store.size_bytes) == (3, 30)
+    # they still expire at the time they were given
+    clock.now += 31
+    assert store.get(ALICE, image.handle) is None
+    store.expire()
+    assert files(directory) == set()
+
+
+def test_the_link_key_is_kept_owner_only_across_a_restart(directory):
+    key = new_store(directory).link_key()
+    assert len(key) == 32
+    assert stat.S_IMODE((directory / "link-signing.key").stat().st_mode) == 0o600
+    assert reopen(directory).link_key() == key
+
+
+def test_a_damaged_link_key_is_replaced(directory):
+    store = new_store(directory)
+    (directory / "link-signing.key").write_bytes(b"short")
+    key = store.link_key()
+    assert len(key) == 32
+    assert reopen(directory).link_key() == key
+
+
+def test_expired_results_and_orphans_are_deleted_at_startup(directory):
+    clock = Clock()
+    old = new_store(directory, clock=clock)
+    expired = put(old, ALICE)
+    clock.now += 30
+    kept = put_video(old, BOB)
+    no_content = put(old, ALICE)
+    no_content.path.unlink()
+    no_meta = put(old, BOB)
+    (directory / f"{no_meta.handle}.json").unlink()
+    damaged = put(old, BOB)
+    (directory / f"{damaged.handle}.json").write_text("{")
+    wrong_size = put(old, BOB)
+    wrong_size.path.write_bytes(b"other")
+    old.link_key()
     with old.temp_file() as temp:
         temp.write_bytes(b"interrupted download")
         foreign = directory / "operator-notes.txt"
         foreign.write_text("not ours")
-        store = new_store(directory)
-        # results, and files that were being written, are gone; anything else is left alone
-        assert files(directory) == {foreign.name}
+        clock.now += 31
+        store = reopen(directory, clock=clock)
+        # only results that are complete and not expired stay; anything that is not ours is left alone
+        assert files(directory) == stored(kept) | {"link-signing.key", foreign.name}
+    assert store.get(ALICE, expired.handle) is None
+    assert store.get_unscoped(kept.handle) == kept
+    assert (len(store), store.size_bytes) == (1, 10)
+
+
+def test_metadata_of_another_result_is_not_trusted(directory):
+    old = new_store(directory)
+    image = put(old, ALICE)
+    other = put(old, BOB)
+    # metadata copied over from another result: its handle does not match the file name
+    (directory / f"{image.handle}.json").write_bytes((directory / f"{other.handle}.json").read_bytes())
+    store = reopen(directory)
+    assert store.get_unscoped(image.handle) is None
+    assert files(directory) == stored(other)
+
+
+def test_a_lower_ttl_applies_to_kept_results(directory):
+    clock = Clock()
+    image = put(new_store(directory, clock=clock), ALICE)
+    clock.now += 20
+    store = MediaStore(directory, ttl_seconds=30, max_bytes=1000, clock=clock)
+    assert store.get(ALICE, image.handle) is not None
+    clock.now += 11
     assert store.get(ALICE, image.handle) is None
-    assert store.get_unscoped(video.handle) is None
-    assert len(store) == 0
+    MediaStore(directory, ttl_seconds=10, max_bytes=1000, clock=clock)
+    assert files(directory) == set()
+
+
+def test_a_lower_byte_limit_evicts_the_oldest_kept_results(directory):
+    clock = Clock()
+    old = new_store(directory, clock=clock)
+    first = put(old, ALICE, 40)
+    clock.now += 1
+    second = put(old, BOB, 40)
+    clock.now += 1
+    third = put_video(old, ALICE, 40)
+    store = reopen(directory, max_bytes=90, clock=clock)
+    assert files(directory) == stored(second, third)
+    assert store.get(ALICE, first.handle) is None
+    assert store.last(ALICE) is None
+    assert store.size_bytes == 80
+
+
+def test_a_result_written_after_a_restart_keeps_the_others(directory):
+    clock = Clock()
+    image = put(new_store(directory, clock=clock), ALICE)
+    store = reopen(directory, clock=clock)
+    clock.now += 1
+    newer = put(store, ALICE)
+    assert store.last(ALICE) == newer
+    assert store.get(ALICE, image.handle) == image
+    assert json.loads((directory / f"{newer.handle}.json").read_text())["handle"] == newer.handle
 
 
 def test_the_directory_must_be_absolute():
@@ -238,7 +338,7 @@ def test_handles_are_unique_and_opaque(directory):
     handles = {put(store, ALICE, 1).handle for _ in range(500)}
     assert len(handles) == 500
     assert all(handle.startswith("img_") for handle in handles)
-    assert files(directory) == handles
+    assert files(directory) == {name for handle in handles for name in (handle, f"{handle}.json")}
 
 
 def test_videos_get_their_own_handles_and_their_own_last(directory):
@@ -263,4 +363,4 @@ def test_videos_and_images_share_the_byte_limit(directory):
     assert store.last(ALICE) is None
     assert store.last(ALICE, "video") == video
     assert store.size_bytes == 70
-    assert files(directory) == {video.handle}
+    assert files(directory) == stored(video)

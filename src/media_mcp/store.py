@@ -1,19 +1,24 @@
 """Bounded store of result images and videos on disk, scoped per user and chat.
 
-Each result is one file in the store directory, readable by the server's user only. Memory holds only
-the index: handle, scope, type, size, path and expiry. Entries expire after a TTL, and the oldest
-entries are evicted when the files would grow past the byte limit; their files are deleted. The index
-lives in the process, so files left by an earlier process are deleted when a store opens its directory.
-A handle only resolves inside the scope that created it.
+Each result is two files in the store directory, readable by the server's user only: the content,
+named by its handle, and its metadata (`<handle>.json`: scope, type, size, model, creation order,
+expiry). Memory holds an index of the metadata. Results expire after a TTL, and the oldest results are
+evicted when the files would grow past the byte limit; their files are deleted.
+
+Results survive a restart until they expire: a store that opens a directory rebuilds its index from the
+metadata files, and deletes expired results and orphans (content without metadata, metadata without
+content, files that were being written). A handle only resolves inside the scope that created it.
 
 Files are written under a temporary name and renamed into place, so a result is never seen half
-written. The index is changed only from the event loop thread; writing and reading file contents may
-happen in worker threads.
+written. Content is renamed into place before its metadata and deleted after it, so a result whose
+metadata exists always has its content. The index is changed only from the event loop thread; writing
+and reading file contents may happen in worker threads.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -22,7 +27,7 @@ import stat
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Literal
 
@@ -32,10 +37,17 @@ Kind = Literal["image", "video"]
 
 # Handle prefix per kind: img_<10 hex> and vid_<10 hex>.
 PREFIXES: dict[Kind, str] = {"image": "img_", "video": "vid_"}
+KINDS: dict[str, Kind] = {prefix: kind for kind, prefix in PREFIXES.items()}
 
-# A stored result is named by its handle, a file being written by 16 random hex digits and ".part".
-# Only names of these forms are ever deleted from the directory.
-_OWN_FILE = re.compile(r"(?:img|vid)_[0-9a-f]{10}|[0-9a-f]{16}\.part")
+# A result's content is named by its handle and its metadata by the handle plus ".json"; a file being
+# written is named by 16 random hex digits plus ".part". Only names of these forms are ever deleted.
+_HANDLE = re.compile(r"(?:img|vid)_[0-9a-f]{10}")
+_PART = re.compile(r"[0-9a-f]{16}\.part")
+META_SUFFIX = ".json"
+
+# The key that signs download links, kept with the results so that links work after a restart.
+LINK_KEY_FILE = "link-signing.key"
+LINK_KEY_BYTES = 32
 
 
 @dataclass(frozen=True)
@@ -55,7 +67,11 @@ class StoredMedia:
     size: int
     mime_type: str
     model: str
+    # Unix times (seconds).
+    created_at: float
     expires_at: float
+    # Creation order in the directory, also across restarts (the clock can tie or step back).
+    sequence: int = 0
     # Pixel size of an image; None for a video.
     width: int | None = None
     height: int | None = None
@@ -76,20 +92,18 @@ class MediaStore:
         *,
         ttl_seconds: float,
         max_bytes: int,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._dir = _open_directory(Path(directory))
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
         self._clock = clock
+        # In expiry order, which is also age order: every result gets the same TTL.
         self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
         self._last: dict[tuple[Scope, Kind], str] = {}
         self._bytes = 0
-        self._remove_own_files()
-
-    @property
-    def directory(self) -> Path:
-        return self._dir
+        self._sequence = 0
+        self._load()
 
     @property
     def size_bytes(self) -> int:
@@ -107,14 +121,7 @@ class MediaStore:
         Pass it to `add` once it is complete. Whatever is not added is deleted when the block ends.
         """
         _open_directory(self._dir)
-        while True:
-            path = self._dir / f"{secrets.token_hex(8)}.part"
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            except FileExistsError:
-                continue
-            os.close(fd)
-            break
+        path = _create_exclusive(self._dir)
         try:
             yield path
         finally:
@@ -142,23 +149,29 @@ class MediaStore:
         while self._bytes + size > self._max_bytes:
             self._drop(next(iter(self._entries)))
         handle = self._new_handle(kind)
-        path = self._dir / handle
-        temp.rename(path)
+        now = self._clock()
         entry = StoredMedia(
             handle=handle,
             kind=kind,
             scope=scope,
-            path=path,
+            path=self._dir / handle,
             size=size,
             mime_type=mime_type,
             model=model,
-            expires_at=self._clock() + self._ttl,
+            created_at=now,
+            expires_at=now + self._ttl,
+            sequence=self._sequence + 1,
             width=width,
             height=height,
         )
-        self._entries[handle] = entry
-        self._bytes += size
-        self._last[scope, kind] = handle
+        self._sequence = entry.sequence
+        temp.rename(entry.path)
+        try:
+            self._write_meta(entry)
+        except BaseException:
+            entry.path.unlink(missing_ok=True)
+            raise
+        self._index(entry)
         return entry
 
     # --- reading ---------------------------------------------------------------------------------------
@@ -185,8 +198,7 @@ class MediaStore:
 
         An open file stays readable when the entry expires or is evicted while it is being read.
         """
-        fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW)
-        return os.fdopen(fd, "rb")
+        return _open_no_follow(entry.path)
 
     @classmethod
     def read(cls, entry: StoredMedia) -> bytes:
@@ -194,22 +206,39 @@ class MediaStore:
         with cls.open(entry) as file:
             return file.read()
 
+    def link_key(self) -> bytes:
+        """The key that signs download links, made on first use and kept in the store directory.
+
+        StoreDirectoryError when it can be neither read nor written.
+        """
+        path = self._dir / LINK_KEY_FILE
+        try:
+            with _open_no_follow(path) as file:
+                key = file.read(LINK_KEY_BYTES + 1)
+            if len(key) == LINK_KEY_BYTES:
+                return key
+            logger.warning("%s is damaged; download links made before are no longer valid", LINK_KEY_FILE)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise StoreDirectoryError(f"{path}: {exc.strerror or exc}") from None
+        key = secrets.token_bytes(LINK_KEY_BYTES)
+        try:
+            self._write_atomically(path, key)
+        except OSError as exc:
+            raise StoreDirectoryError(f"{path}: {exc.strerror or exc}") from None
+        return key
+
     # --- housekeeping ----------------------------------------------------------------------------------
 
     def expire(self) -> None:
         """Delete the results whose time is up."""
         now = self._clock()
-        # Entries are kept in insertion order with one TTL, so expired entries come first.
         while self._entries:
             handle, entry = next(iter(self._entries.items()))
             if entry.expires_at > now:
                 break
             self._drop(handle)
-
-    def clear(self) -> None:
-        """Delete every result."""
-        while self._entries:
-            self._drop(next(iter(self._entries)))
 
     def _live(self, handle: str) -> StoredMedia | None:
         entry = self._entries.get(handle)
@@ -220,27 +249,163 @@ class MediaStore:
             return None
         return entry
 
+    def _index(self, entry: StoredMedia) -> None:
+        self._entries[entry.handle] = entry
+        self._bytes += entry.size
+        self._last[entry.scope, entry.kind] = entry.handle
+
     def _drop(self, handle: str) -> None:
         entry = self._entries.pop(handle)
         self._bytes -= entry.size
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
-        try:
-            entry.path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("could not delete %s: %s", entry.path.name, exc)
+        # Metadata first: content left without metadata is an orphan, deleted at the next startup.
+        self._remove(handle + META_SUFFIX, handle)
 
     def _new_handle(self, kind: Kind) -> str:
         while True:
             handle = PREFIXES[kind] + secrets.token_hex(5)
-            if handle not in self._entries and not (self._dir / handle).exists():
+            taken = (self._dir / handle).exists() or (self._dir / (handle + META_SUFFIX)).exists()
+            if handle not in self._entries and not taken:
                 return handle
 
-    def _remove_own_files(self) -> None:
-        """Delete results and partly written files that an earlier process left behind."""
-        for path in self._dir.iterdir():
-            if _OWN_FILE.fullmatch(path.name):
-                path.unlink(missing_ok=True)
+    def _write_meta(self, entry: StoredMedia) -> None:
+        meta = {
+            "handle": entry.handle,
+            "user_id": entry.scope.user_id,
+            "chat_id": entry.scope.chat_id,
+            "size": entry.size,
+            "mime_type": entry.mime_type,
+            "model": entry.model,
+            "created_at": entry.created_at,
+            "expires_at": entry.expires_at,
+            "sequence": entry.sequence,
+            "width": entry.width,
+            "height": entry.height,
+        }
+        self._write_atomically(self._dir / (entry.handle + META_SUFFIX), json.dumps(meta).encode())
+
+    def _write_atomically(self, path: Path, data: bytes) -> None:
+        temp = _create_exclusive(self._dir)
+        try:
+            temp.write_bytes(data)
+            temp.rename(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _remove(self, *names: str) -> None:
+        for name in names:
+            try:
+                (self._dir / name).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("could not delete %s: %s", name, exc)
+
+    # --- startup ---------------------------------------------------------------------------------------
+
+    def _load(self) -> None:
+        """Rebuild the index from the directory; delete expired results and orphans."""
+        now = self._clock()
+        names = {path.name for path in self._dir.iterdir()}
+        kept: list[StoredMedia] = []
+        for name in names:
+            if _PART.fullmatch(name):
+                self._remove(name)  # being written when the earlier process stopped
+            elif _HANDLE.fullmatch(name):
+                if name + META_SUFFIX not in names:
+                    self._remove(name)  # content without metadata
+            elif name.endswith(META_SUFFIX) and _HANDLE.fullmatch(handle := name.removesuffix(META_SUFFIX)):
+                entry = self._read_meta(handle)
+                if entry is not None:
+                    # A TTL lowered since the result was made applies to it too.
+                    entry = replace(entry, expires_at=min(entry.expires_at, entry.created_at + self._ttl))
+                if entry is None or entry.expires_at <= now:
+                    self._remove(name, handle)
+                else:
+                    kept.append(entry)
+        for entry in sorted(kept, key=lambda entry: (entry.expires_at, entry.sequence)):
+            self._index(entry)
+        # `last` is the most recently made result of each scope and kind.
+        self._last = {}
+        for entry in sorted(kept, key=lambda entry: entry.sequence):
+            self._last[entry.scope, entry.kind] = entry.handle
+        self._sequence = max((entry.sequence for entry in kept), default=0)
+        # A byte limit lowered since the results were made applies to them too.
+        while self._bytes > self._max_bytes:
+            self._drop(next(iter(self._entries)))
+        if self._entries:
+            logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)
+
+    def _read_meta(self, handle: str) -> StoredMedia | None:
+        """The result `handle` as its metadata describes it, or None when it is unusable."""
+        path = self._dir / handle
+        try:
+            with _open_no_follow(self._dir / (handle + META_SUFFIX)) as file:
+                meta = json.loads(file.read(64 * 1024))
+            content = path.lstat()
+            entry = StoredMedia(
+                handle=handle,
+                kind=KINDS[handle[:4]],
+                scope=Scope(_text(meta["user_id"]), _optional_text(meta["chat_id"])),
+                path=path,
+                size=_whole(meta["size"]),
+                mime_type=_text(meta["mime_type"]),
+                model=_text(meta["model"]),
+                created_at=_number(meta["created_at"]),
+                expires_at=_number(meta["expires_at"]),
+                sequence=_whole(meta["sequence"]),
+                width=_optional_whole(meta.get("width")),
+                height=_optional_whole(meta.get("height")),
+            )
+            matches = meta.get("handle") == handle
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("deleting unreadable result %s: %s", handle, exc)
+            return None
+        if not matches or not stat.S_ISREG(content.st_mode) or content.st_size != entry.size:
+            logger.warning("deleting result %s: its content does not match its metadata", handle)
+            return None
+        return entry
+
+
+def _create_exclusive(directory: Path) -> Path:
+    """A new empty owner-only file with a random `.part` name in `directory`."""
+    while True:
+        path = directory / f"{secrets.token_hex(8)}.part"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return path
+
+
+def _open_no_follow(path: Path) -> BinaryIO:
+    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb")
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError("expected text")
+    return value
+
+
+def _optional_text(value: object) -> str | None:
+    return None if value is None else _text(value)
+
+
+def _whole(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError("expected a whole number")
+    return value
+
+
+def _optional_whole(value: object) -> int | None:
+    return None if value is None else _whole(value)
+
+
+def _number(value: object) -> float:
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        raise ValueError("expected a number")
+    return float(value)
 
 
 def _open_directory(path: Path) -> Path:
