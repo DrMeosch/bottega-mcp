@@ -70,7 +70,7 @@ class OpenWebUI:
             logger.warning("Open WebUI token check failed: %s", type(exc).__name__)
             raise AuthError("Open WebUI is not reachable to check the token") from None
         if response.status_code in (401, 403):
-            raise AuthError("invalid or expired token")
+            raise AuthError("invalid or expired token, or the account is not active")
         if response.status_code != 200:
             logger.warning("Open WebUI token check answered HTTP %d", response.status_code)
             raise AuthError("the token could not be checked")

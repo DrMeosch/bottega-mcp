@@ -99,6 +99,12 @@ def test_sub_agent_and_automation_turns_act_as_the_same_user(started):
     assert started.client(BOB_TOKEN, chat_id="chat-1").call("edit_image", prompt="x", image="last").is_error
 
 
+def test_a_pending_account_is_named_in_the_refusal(started):
+    response = _post_init(started, f"Bearer {PENDING_TOKEN}")
+    assert response.status_code == 401
+    assert "account is not active" in response.json()["error"]
+
+
 def test_an_answer_for_another_user_is_refused(started):
     started.openwebui.users[ALICE_ID] = {"id": "user-someone-else", "role": "user", "name": "Alice"}
     response = _post_init(started, f"Bearer {ALICE_TOKEN}")
