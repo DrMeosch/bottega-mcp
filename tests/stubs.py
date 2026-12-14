@@ -13,10 +13,14 @@ import asyncio
 import base64
 import concurrent.futures
 import hashlib
+import hmac
 import io
+import json
 import os
 import socket
 import threading
+import time
+import uuid
 from dataclasses import dataclass, field
 
 import uvicorn
@@ -27,13 +31,64 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 TEST_GATEWAY_KEY = "test-gateway-key"  # a dummy value, never a real key
-ALICE_TOKEN = "alice-session-token"
-BOB_TOKEN = "bob-session-token"
-PENDING_TOKEN = "pending-session-token"
+STUB_SIGNING_KEY = b"stub-openwebui-signing-key"  # signs the stub's tokens; a dummy value
+ALICE_ID = "user-alice"
+BOB_ID = "user-bob"
+PENDING_ID = "user-pending"
 ALICE_FILE = "f0a11ce0-0000-4000-8000-000000000001"
 ALICE_MASK_FILE = "f0a11ce0-0000-4000-8000-000000000002"
 BOB_FILE = "f0b0b000-0000-4000-8000-000000000003"
 ALICE_TEXT_FILE = "f0a11ce0-0000-4000-8000-000000000004"
+# Token types Open WebUI accepts on routes guarded by get_verified_user.
+TOKEN_TYPES = ("session", "subagent", "automation")
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def make_token(
+    user_id: str,
+    typ: str | None = "session",
+    *,
+    key: bytes = STUB_SIGNING_KEY,
+    expires_in: int = 7 * 24 * 3600,
+    **claims: object,
+) -> str:
+    """An HS256 JWT shaped like Open WebUI's: the "id" and "typ" claims (no "typ" = a legacy session)."""
+    payload: dict[str, object] = {"id": user_id, "exp": int(time.time()) + expires_in}
+    payload["jti"] = str(uuid.uuid4())
+    if typ is not None:
+        payload["typ"] = typ
+    payload.update(claims)
+    signing_input = ".".join(
+        _b64url(json.dumps(part, separators=(",", ":")).encode())
+        for part in ({"alg": "HS256", "typ": "JWT"}, payload)
+    )
+    signature = hmac.new(key, signing_input.encode(), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url(signature)}"
+
+
+def _token_claims(token: str) -> dict[str, object] | None:
+    """The claims of a token signed with the stub's key and not expired, as Open WebUI's decode_token."""
+    signing_input, _, signature = token.rpartition(".")
+    expected = _b64url(hmac.new(STUB_SIGNING_KEY, signing_input.encode(), hashlib.sha256).digest())
+    if not signing_input or not hmac.compare_digest(signature, expected):
+        return None
+    encoded = signing_input.partition(".")[2]
+    claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    exp = claims.get("exp")
+    if not isinstance(exp, int) or exp <= time.time():
+        return None
+    return claims
+
+
+ALICE_TOKEN = make_token(ALICE_ID)
+ALICE_SUBAGENT_TOKEN = make_token(ALICE_ID, "subagent")
+ALICE_AUTOMATION_TOKEN = make_token(ALICE_ID, "automation")
+ALICE_API_KEY = "sk-alice0000000000000000000000000"  # a dummy Open WebUI API key
+BOB_TOKEN = make_token(BOB_ID)
+PENDING_TOKEN = make_token(PENDING_ID)
 
 
 def png(
@@ -74,39 +129,64 @@ def _color_for(model: str) -> tuple[int, int, int]:
 
 @dataclass
 class OpenWebUIStub:
+    """Models Open WebUI's token checks: signed typed JWTs, API keys, revocation and account roles."""
+
     users: dict[str, dict[str, str]] = field(default_factory=dict)
+    api_keys: dict[str, str] = field(default_factory=dict)
+    revoked: set[str] = field(default_factory=set)
     files: dict[str, tuple[str, bytes, str]] = field(default_factory=dict)
     requests: list[dict[str, object]] = field(default_factory=list)
 
     def reset(self) -> None:
         self.users = {
-            ALICE_TOKEN: {"id": "user-alice", "role": "user", "name": "Alice"},
-            BOB_TOKEN: {"id": "user-bob", "role": "user", "name": "Bob"},
-            PENDING_TOKEN: {"id": "user-pending", "role": "pending", "name": "Pending"},
+            ALICE_ID: {"id": ALICE_ID, "role": "user", "name": "Alice"},
+            BOB_ID: {"id": BOB_ID, "role": "user", "name": "Bob"},
+            PENDING_ID: {"id": PENDING_ID, "role": "pending", "name": "Pending"},
         }
+        # Open WebUI accepts API keys wherever get_verified_user guards a route (when keys are enabled).
+        self.api_keys = {ALICE_API_KEY: ALICE_ID}
+        self.revoked = set()
         self.files = {
-            ALICE_FILE: ("user-alice", png(320, 200, (200, 60, 60)), "image/png"),
-            ALICE_MASK_FILE: ("user-alice", mask_png(160, 100), "image/png"),
-            BOB_FILE: ("user-bob", png(64, 64, (60, 200, 60)), "image/png"),
-            ALICE_TEXT_FILE: ("user-alice", b"not an image", "text/plain"),
+            ALICE_FILE: (ALICE_ID, png(320, 200, (200, 60, 60)), "image/png"),
+            ALICE_MASK_FILE: (ALICE_ID, mask_png(160, 100), "image/png"),
+            BOB_FILE: (BOB_ID, png(64, 64, (60, 200, 60)), "image/png"),
+            ALICE_TEXT_FILE: (ALICE_ID, b"not an image", "text/plain"),
         }
         self.requests = []
+
+    def revoke(self, token: str) -> None:
+        self.revoked.add(token)
+
+    def verified_user(self, token: str) -> dict[str, str] | None:
+        """The user behind a token, as Open WebUI's get_verified_user resolves it, or None (HTTP 401)."""
+        if token.startswith("sk-"):
+            user_id = self.api_keys.get(token)
+        else:
+            claims = _token_claims(token)
+            if claims is None or token in self.revoked or claims.get("typ", "session") not in TOKEN_TYPES:
+                return None
+            user_id = claims.get("id")
+        user = self.users.get(user_id) if isinstance(user_id, str) else None
+        return user if user is not None and user["role"] in ("user", "admin") else None
 
     def app(self) -> Starlette:
         self.reset()
 
         def user_of(request: Request) -> dict[str, str] | None:
             scheme, _, token = request.headers.get("authorization", "").partition(" ")
-            self.requests.append(
-                {"path": request.url.path, "token": token if scheme.lower() == "bearer" else None}
-            )
-            return self.users.get(token) if scheme.lower() == "bearer" else None
+            bearer = scheme.lower() == "bearer"
+            self.requests.append({"path": request.url.path, "token": token if bearer else None})
+            return self.verified_user(token) if bearer else None
 
-        async def auths(request: Request) -> Response:
-            user = user_of(request)
-            if user is None:
+        async def user_info(request: Request) -> Response:
+            # GET /api/v1/users/{user_id}/info: any verified user may read any user's info.
+            if user_of(request) is None:
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
-            return JSONResponse(user)
+            user = self.users.get(request.path_params["user_id"])
+            if user is None:
+                return JSONResponse({"detail": "User not found"}, status_code=400)
+            info = {**user, "email": f"{user['id']}@example.org", "groups": [], "is_active": True}
+            return JSONResponse(info)
 
         async def file_content(request: Request) -> Response:
             user = user_of(request)
@@ -119,7 +199,7 @@ class OpenWebUIStub:
 
         return Starlette(
             routes=[
-                Route("/api/v1/auths/", auths, methods=["GET"]),
+                Route("/api/v1/users/{user_id}/info", user_info, methods=["GET"]),
                 Route("/api/v1/files/{file_id}/content", file_content, methods=["GET"]),
             ]
         )

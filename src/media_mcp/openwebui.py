@@ -5,6 +5,8 @@ The token is only ever sent to the configured Open WebUI URL. It is never logged
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -16,6 +18,12 @@ logger = logging.getLogger(__name__)
 # An Open WebUI file reference as the chat model sees it, absolute or relative:
 # /api/v1/files/<id>/content (the form in <attached_files>). The host, if any, is ignored.
 FILE_URL = re.compile(r"^(?:https?://[^/\s]+)?/api/v1/files/([A-Za-z0-9_-]{1,128})/content$")
+
+# An Open WebUI user id, as carried in the "id" claim of its tokens (a UUID).
+USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+# Account roles that Open WebUI lets use the app; "pending" accounts await an admin's approval.
+ACTIVE_ROLES = frozenset({"user", "admin"})
 
 
 @dataclass(frozen=True)
@@ -43,8 +51,21 @@ class OpenWebUI:
         self._max_file_bytes = max_file_bytes
 
     async def validate(self, token: str) -> User:
+        """Check the token with Open WebUI and return the user it belongs to.
+
+        Open WebUI forwards a signed JWT whose "id" claim names the user: a "session" token for a
+        chat in the browser, a "subagent" token for sub-agent runs and queued turns, and an
+        "automation" token for automations. Open WebUI checks it (signature, expiry, type, revocation and the
+        account's role) on GET /api/v1/users/{id}/info, which accepts all three types, and answers
+        with that user's id and role. The id in the answer must match the claim.
+        """
+        if token.startswith("sk-"):
+            raise AuthError("Open WebUI API keys are not accepted; use tool server auth type session")
+        claimed_id = _claimed_user_id(token)
+        if claimed_id is None:
+            raise AuthError("invalid or expired token")
         try:
-            response = await self._client.get("/api/v1/auths/", headers=_bearer(token))
+            response = await self._client.get(f"/api/v1/users/{claimed_id}/info", headers=_bearer(token))
         except httpx2.HTTPError as exc:
             logger.warning("Open WebUI token check failed: %s", type(exc).__name__)
             raise AuthError("Open WebUI is not reachable to check the token") from None
@@ -55,10 +76,13 @@ class OpenWebUI:
             raise AuthError("the token could not be checked")
         try:
             body = response.json()
-            user = User(id=str(body["id"]), role=str(body.get("role") or "user"))
+            user = User(id=str(body["id"]), role=str(body["role"]))
         except ValueError, KeyError, TypeError:
             raise AuthError("the token could not be checked") from None
-        if not user.id or user.role == "pending":
+        if user.id != claimed_id:
+            logger.warning("Open WebUI token check answered for a different user")
+            raise AuthError("the token could not be checked")
+        if user.role not in ACTIVE_ROLES:
             raise AuthError("this account is not active")
         return user
 
@@ -86,6 +110,22 @@ class OpenWebUI:
         except httpx2.HTTPError as exc:
             raise FileFetchError(f"Open WebUI could not be reached for file {file_id}") from exc
         return b"".join(chunks)
+
+
+def _claimed_user_id(token: str) -> str | None:
+    """The user id named in a JWT's payload, read without checking the signature.
+
+    Only used to pick the URL of the check; Open WebUI verifies the token on that call.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError, RecursionError:
+        return None
+    user_id = payload.get("id") if isinstance(payload, dict) else None
+    return user_id if isinstance(user_id, str) and USER_ID.fullmatch(user_id) else None
 
 
 def _bearer(token: str) -> dict[str, str]:

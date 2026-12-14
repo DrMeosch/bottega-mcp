@@ -15,9 +15,9 @@ Only the latest image (`ghcr.io/drmeosch/media-mcp:latest`) receives fixes.
 
 ## Security model in short
 
-- The server receives the signed-in user's Open WebUI token with every request (tool server auth
-  type `session`). It checks the token against Open WebUI, uses it only to read that user's files from
-  Open WebUI, never sends it anywhere else and never logs it.
+- The server receives the user's Open WebUI token with every request (tool server auth type
+  `session`): a session, sub-agent or automation token. It checks the token against Open WebUI, uses
+  it only to read that user's files from Open WebUI, never sends it anywhere else and never logs it.
 - It must run on an internal network next to Open WebUI, not exposed to the internet.
 - Images are kept in memory only, per user (and per chat), for a limited time.
 
