@@ -9,7 +9,9 @@ route masked edits to a mask-capable model, and fall back to a second model when
 
 - Transport: MCP Streamable HTTP at `/mcp` (stateless; JSON responses).
 - Auth: Open WebUI tool server auth type **session**. The user's own Open WebUI token is checked on every
-  request.
+  request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
+  automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
+  Open WebUI API keys (`sk-...`) are not.
 - State: results live in memory for a limited time. Nothing is written to disk.
 
 ## Tools
@@ -134,10 +136,15 @@ results are kept in that process's memory.
 ## Security notes
 
 - **The server receives the user's Open WebUI token.** With auth type session, Open WebUI sends the
-  signed-in user's token to the tool server on every request. The server checks it with a call to Open
-  WebUI's `/api/v1/auths/`, refuses requests without a valid token (HTTP 401), and uses it only to read
-  that user's files from `MEDIA_MCP_OPENWEBUI_URL`. It never sends the token anywhere else, never logs it
-  and keeps no copy of it.
+  user's own token to the tool server on every request: a JWT of type `session` for a chat in
+  the browser, `subagent` for queued turns and sub-agent runs, or `automation` for automations. The
+  server reads the user id from the token and checks the token with a call to Open WebUI's
+  `GET /api/v1/users/{id}/info` (guarded by Open WebUI's `get_verified_user`). Open WebUI verifies the
+  signature, expiry, token type and revocation, and refuses accounts that are still pending; the server
+  then requires the answer to name the same user. Requests without a valid token, with a token of a
+  pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). The token is used
+  only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
+  anywhere else, never logs it and keeps no copy of it.
 - **Keep the server on an internal network.** It should be reachable by Open WebUI only, not from the
   internet. If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` through your reverse proxy.
 - **Download links are bearer links.** Anyone with a link can download that image until it expires
