@@ -44,16 +44,34 @@ def test_required_settings(name):
         ("MEDIA_MCP_STORE_TTL_SECONDS", "soon"),
         ("MEDIA_MCP_STORE_TTL_SECONDS", "0"),
         ("MEDIA_MCP_PORT", "-1"),
-        ("MEDIA_MCP_MAX_IMAGE_MB", "4096"),
-        ("MEDIA_MCP_MAX_VIDEO_MB", "4096"),
+        ("MEDIA_MCP_STORE_DIR", "relative/store"),
         ("MEDIA_MCP_VIDEO_TIMEOUT_SECONDS", "0"),
         ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
         ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
+        ("MEDIA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
     ],
 )
 def test_invalid_values(name, value):
     with pytest.raises(ConfigError, match=name):
         Settings.from_env({**MINIMAL, name: value})
+
+
+@pytest.mark.parametrize("name", ["MEDIA_MCP_MAX_IMAGE_MB", "MEDIA_MCP_MAX_VIDEO_MB"])
+def test_one_result_must_fit_in_the_store(name):
+    fitting = {
+        **MINIMAL,
+        "MEDIA_MCP_STORE_MAX_MB": "64",
+        "MEDIA_MCP_MAX_IMAGE_MB": "8",
+        "MEDIA_MCP_MAX_VIDEO_MB": "8",
+    }
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env({**fitting, name: "65"})
+    assert Settings.from_env({**fitting, name: "64"})
+
+
+def test_the_store_directory_defaults_to_a_disk_backed_directory():
+    settings = Settings.from_env(MINIMAL)
+    assert pathlib.Path(settings.store_dir) == pathlib.Path("/var/tmp/media-mcp")  # noqa: S108
 
 
 def test_every_setting_is_read_and_documented():
@@ -71,6 +89,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_VIDEO_POLL_SECONDS": "5",
         "MEDIA_MCP_VIDEO_MAX_SECONDS": "12",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
+        "MEDIA_MCP_STORE_DIR": "/srv/media-store",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
         "MEDIA_MCP_MAX_IMAGE_MB": "8",
@@ -79,6 +98,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
         "MEDIA_MCP_PREVIEW_MAX_KB": "256",
         "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
+        "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
         "MEDIA_MCP_PORT": "9000",
         "MEDIA_MCP_LOG_LEVEL": "debug",
     }
@@ -86,6 +106,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.gateway_timeout == 30
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
+    assert settings.store_dir == "/srv/media-store"
     assert settings.store_max_bytes == 64 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024
     assert (settings.video_model, settings.video_fallback_model) == ("v", "vf")
@@ -93,6 +114,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.max_video_bytes == 32 * 1024 * 1024
     assert settings.preview_max_bytes == 256 * 1024
     assert settings.public_url == "https://media.example.org"
+    assert settings.link_signing_key == "dummy-link-signing-key-of-32-chars"
     assert settings.port == 9000
     assert settings.log_level == "DEBUG"
     readme = (ROOT / "README.md").read_text()
@@ -101,8 +123,15 @@ def test_every_setting_is_read_and_documented():
 
 
 def test_secrets_are_not_in_the_repr():
-    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value"})
+    settings = Settings.from_env(
+        {
+            **MINIMAL,
+            "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value",
+            "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
+        }
+    )
     assert "dummy-key-value" not in repr(settings)
+    assert "dummy-link-signing-key" not in repr(settings)
 
 
 def test_example_configuration_is_valid():

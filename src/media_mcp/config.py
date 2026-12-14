@@ -12,10 +12,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 PREFIX = "MEDIA_MCP_"
+# A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
+MIN_LINK_KEY_CHARS = 32
 
 
 class ConfigError(ValueError):
     """A required setting is missing or a value is invalid."""
+
+
+def default_store_dir() -> str:
+    """The store directory when none is configured: on disk (/var/tmp is not a tmpfs, which is memory)."""
+    return "/var/tmp/media-mcp"  # noqa: S108 - the store checks that it owns the directory
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -43,19 +50,22 @@ class Settings:
     openwebui_url: str
     openwebui_timeout: float = 30.0
 
-    # Result store
+    # Result store: one file per result in store_dir, store_max_bytes of files at most
+    store_dir: str = field(default_factory=default_store_dir)
     store_ttl_seconds: float = 6 * 3600.0
-    store_max_bytes: int = 512 * 1024 * 1024
+    store_max_bytes: int = 4096 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
     max_input_images: int = 14
-    max_video_bytes: int = 64 * 1024 * 1024
+    max_video_bytes: int = 1024 * 1024 * 1024
 
     # Preview returned to the chat when the full image is large
     preview_max_side: int = 1024
     preview_max_bytes: int = 768 * 1024
 
-    # Optional download links to full images and to videos
+    # Optional download links to full images and to videos, signed with this key (made and kept in
+    # store_dir when unset)
     public_url: str | None = None
+    link_signing_key: str | None = field(default=None, repr=False)
 
     # Server
     port: int = 8000
@@ -85,17 +95,23 @@ class Settings:
             video_max_seconds=int(reader.number("VIDEO_MAX_SECONDS", 8, minimum=1)),
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
+            store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 6 * 3600.0),
-            store_max_bytes=reader.megabytes("STORE_MAX_MB", 512),
+            store_max_bytes=reader.megabytes("STORE_MAX_MB", 4096),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
-            max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 64),
+            max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
             preview_max_bytes=int(reader.number("PREVIEW_MAX_KB", 768, minimum=16) * 1024),
             public_url=reader.url("PUBLIC_URL"),
+            link_signing_key=reader.text("LINK_SIGNING_KEY"),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
+        if settings.link_signing_key is not None and len(settings.link_signing_key) < MIN_LINK_KEY_CHARS:
+            raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
+        if not os.path.isabs(settings.store_dir):
+            raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
         if settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
         if settings.max_video_bytes > settings.store_max_bytes:

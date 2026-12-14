@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import logging
+import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -20,9 +22,20 @@ from . import images
 from .config import Settings
 from .gateway import Gateway, GatewayError, InputImage, Video
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
-from .store import MediaStore, Scope, StoredMedia, StoreFullError
+from .store import MediaStore, Scope, StoreDirectoryError, StoredMedia, StoreFullError
 
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _disk_errors(tool: str) -> Iterator[None]:
+    """Report a failure to write a result to the store as a tool error with a reason."""
+    try:
+        yield
+    except (OSError, StoreDirectoryError) as exc:
+        logger.error("tool=%s outcome=failed store_error=%s", tool, exc)
+        raise ToolError("The server could not store the result (the disk may be full).") from None
+
 
 Aspect = Literal["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"]
 Quality = Literal["standard", "high"]
@@ -87,7 +100,7 @@ class LinkSigner:
         self._secret = secret
 
     def url(self, entry: StoredMedia) -> str:
-        expires = int(time.time() + max(0.0, entry.expires_at - time.monotonic()))
+        expires = int(entry.expires_at)
         return (
             f"{self._public_url}/images/{entry.handle}?exp={expires}&sig={self._sign(entry.handle, expires)}"
         )
@@ -244,25 +257,34 @@ class MediaService:
             )
             start = InputImage(frame.data, frame.mime_type)
 
-        def call(model: str) -> Awaitable[Video]:
-            return self._gateway.generate_video(
-                model=model,
-                prompt=prompt,
-                size=size,
-                seconds=seconds,
-                image=start,
-                user=caller.user.id,
-                time_limit=self._settings.video_timeout,
-                poll_interval=self._settings.video_poll_interval,
-            )
+        with _disk_errors("generate_video"), self._store.temp_file() as destination:
 
-        video, model, note = await self._run("generate_video", "Video", route, call)
-        try:
-            stored = self._store.put(
-                caller.scope, video.data, kind="video", mime_type=video.mime_type, model=model
-            )
-        except StoreFullError:
-            raise ToolError("The result video is too large to keep.") from None
+            async def call(model: str) -> Video:
+                try:
+                    return await self._gateway.generate_video(
+                        model=model,
+                        prompt=prompt,
+                        size=size,
+                        seconds=seconds,
+                        image=start,
+                        user=caller.user.id,
+                        time_limit=self._settings.video_timeout,
+                        poll_interval=self._settings.video_poll_interval,
+                        destination=destination,
+                    )
+                except GatewayError:
+                    # Free the disk a failed download used while the fallback runs.
+                    with contextlib.suppress(OSError):
+                        os.truncate(destination, 0)
+                    raise
+
+            video, model, note = await self._run("generate_video", "Video", route, call)
+            try:
+                stored = self._store.add(
+                    caller.scope, video.path, kind="video", mime_type=video.mime_type, model=model
+                )
+            except StoreFullError:
+                raise ToolError("The result video is too large to keep.") from None
         line = f"Created video {stored.handle} with {stored.model}"
         if note:
             line += f" ({note})"
@@ -287,7 +309,7 @@ class MediaService:
                     "There is no earlier image from this server in this chat (or it has expired). "
                     "Use an image handle or the file URL of an image in the chat."
                 )
-            return stored.data
+            return await self._read(stored)
         if VIDEO_HANDLE.match(ref):
             raise ToolError(f"{what}: {ref} is a video. Only images can be used here.")
         if HANDLE.match(ref):
@@ -297,7 +319,7 @@ class MediaService:
                     f"Image {ref} is not available: it has expired or belongs to another chat. "
                     "Ask the user to attach the image again, or use its file URL."
                 )
-            return stored.data
+            return await self._read(stored)
         file_id = file_id_from_url(ref)
         if file_id is None:
             raise ToolError(
@@ -313,6 +335,16 @@ class MediaService:
         except images.InvalidImageError as exc:
             raise ToolError(f"{what}: file {file_id} is {exc}") from None
         return data
+
+    async def _read(self, stored: StoredMedia) -> bytes:
+        try:
+            return await anyio.to_thread.run_sync(self._store.read, stored)
+        except FileNotFoundError:
+            # Expired or evicted between finding it and reading it.
+            raise ToolError(
+                f"Image {stored.handle} is not available: it has expired. "
+                "Ask the user to attach the image again, or use its file URL."
+            ) from None
 
     async def _run_image(
         self, tool: str, route: Route, call: Callable[[str], Awaitable[bytes]]
@@ -357,17 +389,19 @@ class MediaService:
         return data, info
 
     async def _respond(self, caller: Caller, result: ModelResult, *, verb: str) -> list[ContentBlock]:
-        try:
-            stored = self._store.put(
-                caller.scope,
-                result.data,
-                mime_type=result.info.mime_type,
-                width=result.info.width,
-                height=result.info.height,
-                model=result.model,
-            )
-        except StoreFullError:
-            raise ToolError("The result image is too large to keep.") from None
+        with _disk_errors("respond"), self._store.temp_file() as temp:
+            await anyio.to_thread.run_sync(temp.write_bytes, result.data)
+            try:
+                stored = self._store.add(
+                    caller.scope,
+                    temp,
+                    mime_type=result.info.mime_type,
+                    width=result.info.width,
+                    height=result.info.height,
+                    model=result.model,
+                )
+            except StoreFullError:
+                raise ToolError("The result image is too large to keep.") from None
         small = await anyio.to_thread.run_sync(
             lambda: images.preview(
                 result.data,

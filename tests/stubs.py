@@ -22,13 +22,14 @@ import socket
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import uvicorn
 from PIL import Image
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 TEST_GATEWAY_KEY = "test-gateway-key"  # a dummy value, never a real key
@@ -228,6 +229,8 @@ class Behaviour:
     poll_errors: int = 0
     poll_status: int = 503
     video_bytes: int = 4096
+    # Send the video in chunks without a Content-Length, so that only the bytes show its size.
+    chunked: bool = False
 
 
 def mp4(size: int, model: str = "") -> bytes:
@@ -244,6 +247,8 @@ class VideoJob:
     polls: int = 0
     poll_errors: int = 0
     status: str = "queued"
+    # Bytes of the video that were handed to the connection.
+    sent: int = 0
 
 
 @dataclass
@@ -380,7 +385,20 @@ class GatewayStub:
                 return Response(b"", media_type="video/mp4")
             if job.behaviour.mode == "garbage":
                 return Response(b"<html>not a video</html>", media_type="video/mp4")
-            return Response(mp4(job.behaviour.video_bytes, job.model), media_type="video/mp4")
+            data = mp4(job.behaviour.video_bytes, job.model)
+            if not job.behaviour.chunked:
+                return Response(data, media_type="video/mp4")
+
+            async def chunks() -> AsyncIterator[bytes]:
+                for start in range(0, len(data), 64 * 1024):
+                    # Stop like a real server once the client has gone.
+                    if await request.is_disconnected():
+                        return
+                    chunk = data[start : start + 64 * 1024]
+                    job.sent += len(chunk)
+                    yield chunk
+
+            return StreamingResponse(chunks(), media_type="video/mp4")
 
         return Starlette(
             routes=[

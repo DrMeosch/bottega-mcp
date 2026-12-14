@@ -7,6 +7,7 @@ import binascii
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import quote
 
 import anyio
@@ -25,7 +26,10 @@ class InputImage:
 
 @dataclass(frozen=True)
 class Video:
-    data: bytes
+    """A downloaded video: the file it was written to."""
+
+    path: Path
+    size: int
     mime_type: str
 
 
@@ -37,6 +41,8 @@ VIDEO_FAILED = frozenset({"failed", "cancelled", "canceled", "expired"})
 # is tried again (MAX_VIDEO_TRIES times in a row in total) instead of giving up on the job.
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_VIDEO_TRIES = 3
+# Bytes at the start of a video that are enough to recognise its type.
+VIDEO_HEAD_BYTES = 12
 
 
 class GatewayError(Exception):
@@ -97,8 +103,12 @@ class Gateway:
         user: str,
         time_limit: float,
         poll_interval: float,
+        destination: Path,
     ) -> Video:
-        """Start a video job, wait for it, and download the video, all within `time_limit` seconds."""
+        """Start a video job, wait for it, and download the video, all within `time_limit` seconds.
+
+        The video is streamed into the file `destination`, which the caller creates and deletes.
+        """
         try:
             with anyio.fail_after(time_limit):
                 return await self._video(
@@ -109,6 +119,7 @@ class Gateway:
                     image=image,
                     user=user,
                     poll_interval=poll_interval,
+                    destination=destination,
                 )
         except TimeoutError:
             raise GatewayError(f"no video after {time_limit:g} seconds") from None
@@ -123,6 +134,7 @@ class Gateway:
         image: InputImage | None,
         user: str,
         poll_interval: float,
+        destination: Path,
     ) -> Video:
         fields: dict[str, str] = {"model": model, "prompt": prompt, "user": user}
         if size:
@@ -146,7 +158,7 @@ class Gateway:
                 raise GatewayError(_failure_text(job))
             await anyio.sleep(poll_interval)
             job = _json_object(await self._retrying(lambda: self._request("GET", path), poll_interval))
-        return await self._retrying(lambda: self._download(path + "/content"), poll_interval)
+        return await self._retrying(lambda: self._download(path + "/content", destination), poll_interval)
 
     async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float) -> T:
         """Run a status check or download, again after a failure that may pass (never a create)."""
@@ -161,11 +173,15 @@ class Gateway:
             tries += 1
             await anyio.sleep(pause)
 
-    async def _download(self, path: str) -> Video:
-        chunks: list[bytes] = []
+    async def _download(self, path: str, destination: Path) -> Video:
+        """Stream the video into `destination` (replacing what an earlier try wrote), within the limit."""
+        head = b""
         size = 0
         try:
-            async with self._client.stream("GET", path) as response:
+            async with (
+                await anyio.open_file(destination, "wb") as file,
+                self._client.stream("GET", path) as response,
+            ):
                 if not response.is_success:
                     await response.aread()
                     raise _status_error(response)
@@ -176,16 +192,17 @@ class Gateway:
                     size += len(chunk)
                     if size > self._max_video_bytes:
                         raise GatewayError("the model returned a video that is too large")
-                    chunks.append(chunk)
+                    if len(head) < VIDEO_HEAD_BYTES:
+                        head += chunk[: VIDEO_HEAD_BYTES - len(head)]
+                    await file.write(chunk)
         except httpx2.HTTPError as exc:
             raise _transport_error(exc) from None
-        data = b"".join(chunks)
-        if not data:
+        if not size:
             raise GatewayError("the model returned no video")
-        mime_type = videos.mime_type(data)
+        mime_type = videos.mime_type(head)
         if mime_type is None:
             raise GatewayError("the model returned data that is not a video")
-        return Video(data, mime_type)
+        return Video(destination, size, mime_type)
 
     async def _post(self, path: str, **kwargs: object) -> httpx2.Response:
         return await self._request("POST", path, **kwargs)

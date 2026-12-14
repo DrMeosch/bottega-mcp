@@ -6,11 +6,12 @@
 import contextlib
 import json
 import logging
+import os
 import re
-import secrets
 from collections.abc import AsyncIterator
-from typing import Annotated
+from typing import Annotated, BinaryIO
 
+import anyio
 import httpx2
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -20,7 +21,7 @@ from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -96,7 +97,14 @@ ImageRef = Annotated[
 
 
 def create_app(settings: Settings) -> Starlette:
-    """Build the server. One process holds the result store, so run a single worker."""
+    """Build the server. One process owns the result store and its directory, so run a single worker.
+
+    Raises StoreDirectoryError when the store directory cannot be used.
+    """
+    # Opening the store takes over the results an earlier process left, and deletes expired ones.
+    store = MediaStore(
+        settings.store_dir, ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes
+    )
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
@@ -115,10 +123,12 @@ def create_app(settings: Settings) -> Starlette:
     )
     links = None
     if settings.public_url:
-        links = LinkSigner(settings.public_url, secrets.token_bytes(32))
+        # A key that outlives the process, so that links keep working after a restart.
+        key = settings.link_signing_key.encode() if settings.link_signing_key else store.link_key()
+        links = LinkSigner(settings.public_url, key)
     service = MediaService(
         settings,
-        store=MediaStore(ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes),
+        store=store,
         openwebui=openwebui,
         gateway=gateway,
         links=links,
@@ -236,7 +246,11 @@ def create_app(settings: Settings) -> Starlette:
         signature = request.query_params.get("sig", "")
         entry = service.store.get_unscoped(handle)
         if links is None or entry is None or not links.verify(handle, expires, signature):
-            return JSONResponse({"error": "not found"}, status_code=404)
+            return _not_found()
+        try:
+            file = service.store.open(entry)
+        except FileNotFoundError:  # deleted since it was found
+            return _not_found()
         extension = {**images.EXTENSIONS, **videos.EXTENSIONS}.get(entry.mime_type)
         filename = f"{handle}.{extension}" if extension else handle
         headers = {
@@ -245,12 +259,28 @@ def create_app(settings: Settings) -> Starlette:
             "Content-Disposition": f'inline; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
         }
-        return _ranged(request, entry.data, media_type=entry.mime_type, headers=headers)
+        return _ranged(request, file, media_type=entry.mime_type, headers=headers)
+
+    async def sweep() -> None:
+        """Delete expired results on time, also while nobody uses the server."""
+        while True:
+            await anyio.sleep(SWEEP_SECONDS)
+            store.expire()
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        async with openwebui_client, gateway_client, mcp.session_manager.run():
-            yield
+        async with (
+            openwebui_client,
+            gateway_client,
+            mcp.session_manager.run(),
+            anyio.create_task_group() as tasks,
+        ):
+            tasks.start_soon(sweep)
+            try:
+                yield
+            finally:
+                # Results stay on disk until they expire, also across a restart.
+                tasks.cancel_scope.cancel()
 
     return Starlette(
         routes=[
@@ -266,31 +296,61 @@ CHAT_ID_HEADER = "X-OpenWebUI-Chat-Id"
 
 # One byte range, as browsers request to play and seek in a video: start-end, start- or -suffix.
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+# Downloads are read from disk and sent in chunks of this size.
+CHUNK_BYTES = 256 * 1024
+# How often expired results are deleted, in seconds.
+SWEEP_SECONDS = 60.0
 
 
-def _ranged(request: Request, data: bytes, *, media_type: str, headers: dict[str, str]) -> Response:
-    """The whole body, or the one byte range the request asks for (HTTP 206)."""
+def _ranged(request: Request, file: BinaryIO, *, media_type: str, headers: dict[str, str]) -> Response:
+    """The whole file, or the one byte range the request asks for (HTTP 206), read as it is sent."""
+    size = os.fstat(file.fileno()).st_size
+    start, end = 0, size - 1
+    status = 200
     match = _RANGE.fullmatch(request.headers.get("range", "").strip())
-    if match is None or match.group(1) == match.group(2) == "":
-        return Response(data, media_type=media_type, headers=headers)
-    size = len(data)
-    if match.group(1):
-        start = int(match.group(1))
-        if match.group(2) and int(match.group(2)) < start:  # not a valid range: ignored, as HTTP says
-            return Response(data, media_type=media_type, headers=headers)
-        end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
-    else:
-        start, end = max(0, size - int(match.group(2))), size - 1
-    if start >= size or end < start:
-        return Response(
-            status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"}, media_type=media_type
-        )
-    return Response(
-        data[start : end + 1],
-        status_code=206,
-        media_type=media_type,
-        headers={**headers, "Content-Range": f"bytes {start}-{end}/{size}"},
+    # An invalid range (end before start) is ignored, as HTTP says: the whole file is sent.
+    if match is not None and not match.group(1) == match.group(2) == "":
+        if match.group(1):
+            first = int(match.group(1))
+            if not match.group(2):
+                start, end, status = first, size - 1, 206
+            elif int(match.group(2)) >= first:
+                start, end, status = first, min(int(match.group(2)), size - 1), 206
+        else:
+            start, end, status = max(0, size - int(match.group(2))), size - 1, 206
+        if status == 206 and (start >= size or end < start):
+            file.close()
+            return Response(
+                status_code=416,
+                headers={**headers, "Content-Range": f"bytes */{size}"},
+                media_type=media_type,
+            )
+    headers = {**headers, "Content-Length": str(max(0, end - start + 1))}
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        _chunks(file, start, end + 1), status_code=status, media_type=media_type, headers=headers
     )
+
+
+async def _chunks(file: BinaryIO, start: int, stop: int) -> AsyncIterator[bytes]:
+    """The bytes from `start` to `stop` of the file, in chunks; the file is closed at the end."""
+    try:
+        offset = start
+        while offset < stop:
+            chunk = await anyio.to_thread.run_sync(
+                os.pread, file.fileno(), min(CHUNK_BYTES, stop - offset), offset
+            )
+            if not chunk:
+                break
+            offset += len(chunk)
+            yield chunk
+    finally:
+        file.close()
+
+
+def _not_found() -> Response:
+    return JSONResponse({"error": "not found"}, status_code=404)
 
 
 def _caller(ctx: Context) -> Caller:

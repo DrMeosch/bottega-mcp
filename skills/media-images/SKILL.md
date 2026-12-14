@@ -5,7 +5,7 @@ description: Use when the user asks to create, draw or design a picture, or to c
 
 # Images with the media tools
 
-`generate_image` and `edit_image` are tools of the media MCP server. They send the request to an image model behind the operator's gateway, show the resulting image in the chat, and name it with a handle (`img_...`) that later calls can use. The server keeps results in memory for a limited time (6 hours by default), only for the chat that made them.
+`generate_image` and `edit_image` are tools of the media MCP server. They send the request to an image model behind the operator's gateway, show the resulting image in the chat, and name it with a handle (`img_...`) that later calls can use. The server keeps results for a limited time (6 hours by default), only for the chat that made them.
 
 ## Which tool
 

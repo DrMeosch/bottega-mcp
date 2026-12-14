@@ -39,8 +39,12 @@ LABEL org.opencontainers.image.title="media-mcp" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=deps /opt/venv /opt/venv
 COPY src/media_mcp /app/media_mcp
+# Result files and their metadata: owner-only, for a volume mounted here so that results survive a
+# restart (a new named volume takes this owner and mode).
+RUN install -d -o app -g app -m 700 /var/cache/media-mcp
 ENV PYTHONPATH=/app \
-    MEDIA_MCP_PORT=8000
+    MEDIA_MCP_PORT=8000 \
+    MEDIA_MCP_STORE_DIR=/var/cache/media-mcp
 WORKDIR /app
 USER app
 EXPOSE 8000

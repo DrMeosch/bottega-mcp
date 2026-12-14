@@ -9,6 +9,7 @@ import uvicorn
 
 from .app import create_app
 from .config import ConfigError, Settings
+from .store import StoreDirectoryError
 
 
 def main() -> None:
@@ -24,8 +25,13 @@ def main() -> None:
         # Per-request lines from the HTTP client and the MCP transport carry nothing an operator needs.
         for name in ("httpx2", "httpcore2", "mcp.server.streamable_http"):
             logging.getLogger(name).setLevel(logging.WARNING)
+    try:
+        app = create_app(settings)
+    except StoreDirectoryError as exc:
+        print(f"media-mcp: MEDIA_MCP_STORE_DIR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
     uvicorn.run(
-        create_app(settings),
+        app,
         host="0.0.0.0",  # noqa: S104 - a container service listens on all interfaces
         port=settings.port,
         workers=1,
