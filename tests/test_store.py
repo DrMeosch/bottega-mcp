@@ -210,14 +210,26 @@ def test_free_space_reserve_evicts_oldest_results_just_enough(directory, monkeyp
     assert "MEDIA_MCP_STORE_MAX_MB" not in caplog.text
 
 
-def test_free_space_reserve_that_deleting_cannot_restore_keeps_everything(directory, monkeypatch, caplog):
-    store = new_store(directory, max_bytes=0, min_free_bytes=1000)
+def test_unreachable_reserve_with_room_for_the_new_result_deletes_nothing(directory, monkeypatch, caplog):
+    store = new_store(directory, max_bytes=0, min_free_bytes=10_000_000)
     kept = [put(store, ALICE, 60), put(store, BOB, 60)]
-    stub_free(monkeypatch, store, lambda s: 10)
+    stub_free(monkeypatch, store, lambda s: 1_000_000)
     with caplog.at_level("WARNING", logger="media_mcp.store"):
         new = put(store, ALICE, 60)
     assert all(store.get(entry.scope, entry.handle) == entry for entry in [*kept, new])
     assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+
+
+def test_unreachable_reserve_without_room_deletes_only_as_far_as_needed(directory, monkeypatch, caplog):
+    store = new_store(directory, max_bytes=0, min_free_bytes=10_000_000)
+    first, second = put(store, ALICE, 5000), put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 0)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        new = put(store, BOB, 60)
+    assert store.get(ALICE, first.handle) is None
+    assert store.get(ALICE, second.handle) == second
+    assert store.get(BOB, new.handle) == new
+    assert first.handle in caplog.text
 
 
 def test_free_space_reserve_of_zero_is_off(directory, monkeypatch):

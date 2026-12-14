@@ -78,6 +78,9 @@ class StoredMedia:
     height: int | None = None
 
 
+WRITE_MARGIN_BYTES = 4096
+
+
 class StoreFullError(Exception):
     """The result is larger than the whole store."""
 
@@ -184,25 +187,24 @@ class MediaStore:
     def _keep_reserve(self) -> None:
         """Delete the oldest results to bring free space (it already counts the new file) up to the reserve.
 
-        Nothing is deleted when all kept results together cannot cover the shortfall: the new result is kept.
+        When the reserve is out of reach even with every kept result deleted, delete only as far as a small
+        write margin needs. The new result is kept either way.
         """
         if not self._min_free_bytes:
             return
         free = shutil.disk_usage(self._dir).free
-        shortfall = self._min_free_bytes - free
-        if shortfall <= 0:
-            return
-        if shortfall > self._bytes:
+        target = self._min_free_bytes
+        if target - free > self._bytes:
             logger.warning(
                 "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
-                "cannot fix it; keeping the new result",
+                "cannot restore it",
                 free,
                 self._min_free_bytes,
             )
-            return
-        while shortfall > 0:
-            first = self._entries[next(iter(self._entries))]
-            shortfall -= first.size
+            target = WRITE_MARGIN_BYTES
+        shortfall = target - free
+        while shortfall > 0 and self._entries:
+            shortfall -= self._entries[next(iter(self._entries))].size
             self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
 
     def _evict_oldest(self, hint: str) -> None:
