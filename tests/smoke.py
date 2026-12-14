@@ -3,7 +3,8 @@
     python -m tests.smoke --url http://localhost:8000
 
 Runs the MCP handshake, lists the tools, generates an image, edits it with `last`, and makes a masked
-edit of a file attached in the stub Open WebUI. Exits non-zero on the first failure.
+edit of a file attached in the stub Open WebUI. When the server offers generate_video, it also makes a
+video from the last image. Exits non-zero on the first failure.
 """
 
 from __future__ import annotations
@@ -29,7 +30,8 @@ def main() -> int:
     info = client.initialize()
     check("initialize", info["serverInfo"]["name"] == "media-mcp", info["protocolVersion"])
     names = sorted(tool["name"] for tool in client.list_tools())
-    check("tools/list", names == ["edit_image", "generate_image"], ", ".join(names))
+    expected = {"edit_image", "generate_image"}
+    check("tools/list", expected <= set(names) <= expected | {"generate_video"}, ", ".join(names))
 
     generated = client.call("generate_image", prompt="a lighthouse at dusk", aspect="16:9")
     check("generate_image", not generated.is_error and len(generated.images) == 1, generated.text)
@@ -44,6 +46,10 @@ def main() -> int:
         mask=f"/api/v1/files/{ALICE_MASK_FILE}/content",
     )
     check("masked edit of an attached file", not masked.is_error, masked.text)
+
+    if "generate_video" in names:
+        video = client.call("generate_video", prompt="the snow keeps falling", image="last", aspect="16:9")
+        check("generate_video from last", not video.is_error and "vid_" in video.text, video.text)
     client.close()
     print("all checks passed")
     return 0

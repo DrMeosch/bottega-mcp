@@ -35,6 +35,15 @@ def test_for_gateway_keeps_png_and_converts_other_formats():
     assert images.inspect(converted.data).format == "PNG"
 
 
+def test_video_frames_are_png_or_jpeg():
+    webp = encode(Image.new("RGB", (12, 8), (10, 20, 30)), "WEBP")
+    assert images.for_gateway(webp).mime_type == "image/webp"
+    frame = images.for_gateway(webp, formats=images.VIDEO_FRAME_FORMATS)
+    assert (frame.mime_type, frame.width, frame.height) == ("image/png", 12, 8)
+    jpeg = encode(Image.new("RGB", (12, 8)), "JPEG")
+    assert images.for_gateway(jpeg, formats=images.VIDEO_FRAME_FORMATS).data == jpeg
+
+
 def test_preview_keeps_real_transparency_as_png():
     image = Image.new("RGBA", (400, 100), (40, 120, 200, 255))
     image.putpixel((0, 0), (0, 0, 0, 0))

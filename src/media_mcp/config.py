@@ -32,6 +32,13 @@ class Settings:
     mask_fallback_model: str | None = None
     fallback_model: str | None = None
 
+    # Video generation: the generate_video tool is only offered when video_model is set
+    video_model: str | None = None
+    video_fallback_model: str | None = None
+    video_timeout: float = 600.0  # one model's whole job: create, wait, download
+    video_poll_interval: float = 10.0
+    video_max_seconds: int = 8
+
     # Open WebUI (internal base URL, used to validate the user's token and fetch the user's files)
     openwebui_url: str
     openwebui_timeout: float = 30.0
@@ -41,12 +48,13 @@ class Settings:
     store_max_bytes: int = 512 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
     max_input_images: int = 14
+    max_video_bytes: int = 64 * 1024 * 1024
 
     # Preview returned to the chat when the full image is large
     preview_max_side: int = 1024
     preview_max_bytes: int = 768 * 1024
 
-    # Optional link to the full image when a preview is returned
+    # Optional download links to full images and to videos
     public_url: str | None = None
 
     # Server
@@ -70,12 +78,18 @@ class Settings:
             mask_model=reader.text("MASK_MODEL"),
             mask_fallback_model=reader.text("MASK_FALLBACK_MODEL"),
             fallback_model=reader.text("FALLBACK_MODEL"),
+            video_model=reader.text("VIDEO_MODEL"),
+            video_fallback_model=reader.text("VIDEO_FALLBACK_MODEL"),
+            video_timeout=reader.number("VIDEO_TIMEOUT_SECONDS", 600.0),
+            video_poll_interval=reader.number("VIDEO_POLL_SECONDS", 10.0),
+            video_max_seconds=int(reader.number("VIDEO_MAX_SECONDS", 8, minimum=1)),
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 6 * 3600.0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 512),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
+            max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 64),
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
             preview_max_bytes=int(reader.number("PREVIEW_MAX_KB", 768, minimum=16) * 1024),
             public_url=reader.url("PUBLIC_URL"),
@@ -84,6 +98,8 @@ class Settings:
         )
         if settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
+        if settings.max_video_bytes > settings.store_max_bytes:
+            raise ConfigError(f"{PREFIX}MAX_VIDEO_MB must not exceed {PREFIX}STORE_MAX_MB")
         return settings
 
 

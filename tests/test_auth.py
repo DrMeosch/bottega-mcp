@@ -130,7 +130,11 @@ def test_valid_token_is_accepted(started):
     client = started.client(ALICE_TOKEN)
     result = client.initialize()
     assert result["serverInfo"]["name"] == "media-mcp"
-    assert {tool["name"] for tool in client.list_tools()} == {"generate_image", "edit_image"}
+    assert {tool["name"] for tool in client.list_tools()} == {
+        "generate_image",
+        "edit_image",
+        "generate_video",
+    }
 
 
 def test_token_is_checked_on_every_request(started):

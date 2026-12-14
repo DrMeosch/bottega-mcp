@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 # Formats sent to the gateway unchanged; anything else is converted to PNG first.
 GATEWAY_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+# Formats every video model takes as a starting frame (Veo takes no WebP).
+VIDEO_FRAME_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg"}
 MIME_TYPES = {**GATEWAY_FORMATS, "GIF": "image/gif", "BMP": "image/bmp", "TIFF": "image/tiff"}
 _MIN_PREVIEW_SIDE = 64
 EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
@@ -55,10 +58,10 @@ def inspect(data: bytes) -> ImageInfo:
     return ImageInfo(format=fmt, mime_type=mime_type, width=width, height=height)
 
 
-def for_gateway(data: bytes) -> EncodedImage:
-    """The image in a format image APIs accept (PNG, JPEG or WebP)."""
+def for_gateway(data: bytes, *, formats: Mapping[str, str] = GATEWAY_FORMATS) -> EncodedImage:
+    """The image in a format the gateway accepts (by default PNG, JPEG or WebP); others become PNG."""
     info = inspect(data)
-    if info.format in GATEWAY_FORMATS:
+    if info.format in formats:
         return EncodedImage(data, info.mime_type, info.width, info.height)
     with Image.open(io.BytesIO(data)) as image:
         converted = image.convert("RGBA" if _has_alpha(image) else "RGB")

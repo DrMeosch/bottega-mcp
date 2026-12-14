@@ -35,6 +35,11 @@ class Stack:
             "mask_model": "model-mask",
             "mask_fallback_model": "model-mask-fallback",
             "fallback_model": "model-fallback",
+            "video_model": "video-default",
+            "video_fallback_model": "video-fallback",
+            # Stub video jobs finish after a few status checks; poll fast.
+            "video_poll_interval": 0.01,
+            "video_timeout": 10.0,
             "openwebui_url": self.openwebui_url,
             # Results are shown in full unless a test lowers these.
             "preview_max_side": 4096,

@@ -1,4 +1,4 @@
-"""Bounded in-memory store of result images, scoped per user and chat.
+"""Bounded in-memory store of result images and videos, scoped per user and chat.
 
 Nothing is written to disk. Entries expire after a TTL, and the oldest entries are evicted when the
 store would grow past its byte limit. A handle only resolves inside the scope that created it.
@@ -11,33 +11,41 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
+
+Kind = Literal["image", "video"]
+
+# Handle prefix per kind: img_<10 hex> and vid_<10 hex>.
+PREFIXES: dict[Kind, str] = {"image": "img_", "video": "vid_"}
 
 
 @dataclass(frozen=True)
 class Scope:
-    """Who may see an image: always a user, and a chat when Open WebUI forwards the chat id."""
+    """Who may see a result: always a user, and a chat when Open WebUI forwards the chat id."""
 
     user_id: str
     chat_id: str | None = None
 
 
 @dataclass(frozen=True)
-class StoredImage:
+class StoredMedia:
     handle: str
+    kind: Kind
     scope: Scope
     data: bytes = field(repr=False)
     mime_type: str
-    width: int
-    height: int
     model: str
     expires_at: float
+    # Pixel size of an image; None for a video.
+    width: int | None = None
+    height: int | None = None
 
 
 class StoreFullError(Exception):
-    """The image is larger than the whole store."""
+    """The result is larger than the whole store."""
 
 
-class ImageStore:
+class MediaStore:
     def __init__(
         self,
         *,
@@ -48,8 +56,8 @@ class ImageStore:
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
         self._clock = clock
-        self._images: OrderedDict[str, StoredImage] = OrderedDict()
-        self._last: dict[Scope, str] = {}
+        self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
+        self._last: dict[tuple[Scope, Kind], str] = {}
         self._bytes = 0
 
     @property
@@ -57,73 +65,82 @@ class ImageStore:
         return self._bytes
 
     def __len__(self) -> int:
-        return len(self._images)
+        return len(self._entries)
 
     def put(
-        self, scope: Scope, data: bytes, *, mime_type: str, width: int, height: int, model: str
-    ) -> StoredImage:
+        self,
+        scope: Scope,
+        data: bytes,
+        *,
+        kind: Kind = "image",
+        mime_type: str,
+        model: str,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> StoredMedia:
         if len(data) > self._max_bytes:
-            raise StoreFullError("image is larger than the result store")
+            raise StoreFullError(f"{kind} is larger than the result store")
         self._expire()
         while self._bytes + len(data) > self._max_bytes:
-            self._drop(next(iter(self._images)))
-        handle = self._new_handle()
-        image = StoredImage(
-            handle=handle,
+            self._drop(next(iter(self._entries)))
+        entry = StoredMedia(
+            handle=self._new_handle(kind),
+            kind=kind,
             scope=scope,
             data=data,
             mime_type=mime_type,
-            width=width,
-            height=height,
             model=model,
             expires_at=self._clock() + self._ttl,
+            width=width,
+            height=height,
         )
-        self._images[handle] = image
+        self._entries[entry.handle] = entry
         self._bytes += len(data)
-        self._last[scope] = handle
-        return image
+        self._last[scope, kind] = entry.handle
+        return entry
 
-    def get(self, scope: Scope, handle: str) -> StoredImage | None:
-        """The image behind `handle`, only when it belongs to `scope`."""
-        image = self._live(handle)
-        if image is None or image.scope != scope:
+    def get(self, scope: Scope, handle: str) -> StoredMedia | None:
+        """The result behind `handle`, only when it belongs to `scope`."""
+        entry = self._live(handle)
+        if entry is None or entry.scope != scope:
             return None
-        return image
+        return entry
 
-    def last(self, scope: Scope) -> StoredImage | None:
-        handle = self._last.get(scope)
+    def last(self, scope: Scope, kind: Kind = "image") -> StoredMedia | None:
+        """The most recent result of this kind in `scope`."""
+        handle = self._last.get((scope, kind))
         return None if handle is None else self.get(scope, handle)
 
-    def get_unscoped(self, handle: str) -> StoredImage | None:
+    def get_unscoped(self, handle: str) -> StoredMedia | None:
         """For signed download links, whose signature is the authorization."""
         return self._live(handle)
 
-    def _live(self, handle: str) -> StoredImage | None:
-        image = self._images.get(handle)
-        if image is None:
+    def _live(self, handle: str) -> StoredMedia | None:
+        entry = self._entries.get(handle)
+        if entry is None:
             return None
-        if image.expires_at <= self._clock():
+        if entry.expires_at <= self._clock():
             self._drop(handle)
             return None
-        return image
+        return entry
 
     def _expire(self) -> None:
         now = self._clock()
         # Entries are kept in insertion order with one TTL, so expired entries come first.
-        while self._images:
-            handle, image = next(iter(self._images.items()))
-            if image.expires_at > now:
+        while self._entries:
+            handle, entry = next(iter(self._entries.items()))
+            if entry.expires_at > now:
                 break
             self._drop(handle)
 
     def _drop(self, handle: str) -> None:
-        image = self._images.pop(handle)
-        self._bytes -= len(image.data)
-        if self._last.get(image.scope) == handle:
-            del self._last[image.scope]
+        entry = self._entries.pop(handle)
+        self._bytes -= len(entry.data)
+        if self._last.get((entry.scope, entry.kind)) == handle:
+            del self._last[entry.scope, entry.kind]
 
-    def _new_handle(self) -> str:
+    def _new_handle(self, kind: Kind) -> str:
         while True:
-            handle = "img_" + secrets.token_hex(5)
-            if handle not in self._images:
+            handle = PREFIXES[kind] + secrets.token_hex(5)
+            if handle not in self._entries:
                 return handle
