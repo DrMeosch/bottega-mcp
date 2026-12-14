@@ -81,8 +81,9 @@ Edited image img_8d01e47a2c with model-b (fallback after model-a failed: HTTP 40
 When an image is larger than `MEDIA_MCP_PREVIEW_MAX_SIDE` pixels or `MEDIA_MCP_PREVIEW_MAX_KB`, the chat
 gets a smaller preview (JPEG, or PNG when the image has transparency) and the line says so. Open WebUI
 sends every earlier tool image to the chat model again on each turn, so a preview keeps that cost down.
-The full image stays in the store under its handle, and edits always use the full image. When
-`MEDIA_MCP_PUBLIC_URL` is set, the line also carries a signed, expiring download link to the full image.
+The full image stays in the store under its handle, and edits always use the full image. When the chat
+gets a preview and `MEDIA_MCP_PUBLIC_URL` is set, the line also carries a signed, expiring download link to
+the full image.
 
 A video result is one line of text, without an image: Open WebUI cannot show a video from a tool result.
 The line carries a signed, expiring link to the video, which the chat model gives to the user; the
@@ -92,6 +93,21 @@ logs a warning at startup.
 ```
 Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
 ```
+
+## Skills
+
+[`skills/`](skills/) holds agent skills that teach a chat model how to use the tools: when to call which
+tool, which arguments to pick and how to read the results. Each skill is a folder with a `SKILL.md`
+(YAML front matter with `name` and a `description` that says when to load it, then the instructions).
+
+| Skill | Tools |
+|---|---|
+| [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
+| [`media-video`](skills/media-video/SKILL.md) | `generate_video` |
+
+Open WebUI distributions that register this server may bundle them; a client without skill support can
+paste them into the model's system prompt. They are versioned with the server and checked by
+`tests/test_skills.py`.
 
 ## Routing
 

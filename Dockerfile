@@ -18,7 +18,7 @@ COPY requirements.txt /tmp/requirements.txt
 RUN python -m venv /opt/venv \
     && pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements.txt
 
-# Test image: the runtime dependencies plus pytest and ruff, with the tests. Not published.
+# Test image: the runtime dependencies plus pytest and ruff, with the tests and skills. Not published.
 FROM base AS test
 COPY requirements-dev.txt /tmp/requirements-dev.txt
 RUN python -m venv /opt/venv \
@@ -26,6 +26,7 @@ RUN python -m venv /opt/venv \
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY examples ./examples
+COPY skills ./skills
 COPY src ./src
 COPY tests ./tests
 USER app
