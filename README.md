@@ -190,13 +190,16 @@ metadata (`<handle>.json`: owner, chat, type, size, model, expiry), and at start
 index from these files. Handles, `last` and download links made before the restart keep working. At startup
 the server deletes only expired results and leftovers (content without metadata, metadata without content,
 and files that were still being written); other files are left alone. A lower `MEDIA_MCP_STORE_TTL_SECONDS`
-or `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
-server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
-server per store directory.
+or an explicit nonzero `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
+server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one server
+per store directory.
 
-Sizing: the store needs roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default).
-When it is full, the oldest results are deleted even if they have not expired; a warning naming each one is
-logged when a new result makes room, but not when a lowered limit applies at startup. Lower the TTL, or raise `MEDIA_MCP_STORE_MAX_MB` to match the disk.
+Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
+roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
+nonzero `MEDIA_MCP_STORE_MAX_MB` can impose an additional cap. When it is full, the oldest results are deleted
+even if they have not expired; a warning naming each one is logged when a new result makes room, but not when
+a lowered limit applies at startup. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
+match the disk.
 
 ## Configuration
 
@@ -219,10 +222,11 @@ logged when a new result makes room, but not when a lowered limit applies at sta
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
-| `MEDIA_MCP_STORE_MAX_MB` | `20480` | Disk limit of the result files; the oldest results are deleted first. A video that is still downloading counts once it is complete. |
-| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
+| `MEDIA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
+| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
+| `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve kept on the store volume; the oldest results are deleted first when a new result would cross it. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
-| `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
+| `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |

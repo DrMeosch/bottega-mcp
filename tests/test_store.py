@@ -26,8 +26,20 @@ def directory(tmp_path: Path) -> Path:
     return tmp_path / "store"
 
 
-def new_store(directory: Path, *, max_bytes: int = 1000, clock: Clock | None = None) -> MediaStore:
-    return MediaStore(directory, ttl_seconds=60, max_bytes=max_bytes, clock=clock or Clock())
+def new_store(
+    directory: Path,
+    *,
+    max_bytes: int = 1000,
+    min_free_bytes: int = 0,
+    clock: Clock | None = None,
+) -> MediaStore:
+    return MediaStore(
+        directory,
+        ttl_seconds=60,
+        max_bytes=max_bytes,
+        min_free_bytes=min_free_bytes,
+        clock=clock or Clock(),
+    )
 
 
 def put(store: MediaStore, scope: Scope, size: int = 10, *, fill: bytes = b"x"):
@@ -175,6 +187,23 @@ def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, caplog
     [record] = [r for r in caplog.records if r.levelname == "WARNING"]
     assert first.handle in record.getMessage()
     assert "50 seconds" in record.getMessage()
+
+
+def test_free_space_reserve_evicts_old_results_and_logs_a_warning(directory, monkeypatch, caplog):
+    free = 1000
+    store = new_store(directory, max_bytes=0, min_free_bytes=50)
+    first = put(store, ALICE, 60)
+
+    def usage(_):
+        return type("Usage", (), {"free": free if len(store) else 160})()
+
+    monkeypatch.setattr("media_mcp.store.shutil.disk_usage", usage)
+    free = 40
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        second = put(store, BOB, 60)
+    assert store.get(ALICE, first.handle) is None
+    assert store.get(BOB, second.handle) == second
+    assert first.handle in caplog.text
 
 
 def test_a_result_larger_than_the_store_is_refused(directory):

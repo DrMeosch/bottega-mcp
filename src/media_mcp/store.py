@@ -3,7 +3,7 @@
 Each result is two files in the store directory, readable by the server's user only: the content,
 named by its handle, and its metadata (`<handle>.json`: scope, type, size, model, creation order,
 expiry). Memory holds an index of the metadata. Results expire after a TTL, and the oldest results are
-evicted when the files would grow past the byte limit; their files are deleted.
+evicted when a configured byte limit or the free-space reserve would be crossed; their files are deleted.
 
 Results survive a restart until they expire: a store that opens a directory rebuilds its index from the
 metadata files, and deletes expired results and orphans (content without metadata, metadata without
@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import stat
 import time
 from collections import OrderedDict
@@ -92,11 +93,13 @@ class MediaStore:
         *,
         ttl_seconds: float,
         max_bytes: int,
+        min_free_bytes: int = 0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._dir = _open_directory(Path(directory))
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
+        self._min_free_bytes = min_free_bytes
         self._clock = clock
         # In creation order (the persisted sequence), which is the eviction order.
         self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
@@ -142,21 +145,24 @@ class MediaStore:
     ) -> StoredMedia:
         """Store the complete file `temp` (from `temp_file`) as a new result: the file moves into place.
 
-        The oldest results are deleted to make room. StoreFullError when it is larger than the store.
+        The oldest results are deleted to make room. StoreFullError when it is larger than the store or
+        the free-space reserve cannot be maintained.
         """
         size = temp.stat().st_size
-        if size > self._max_bytes:
+        if self._max_bytes and size > self._max_bytes:
             raise StoreFullError(f"{kind} is larger than the result store")
         self.expire()
-        while self._bytes + size > self._max_bytes:
+        while self._entries and self._space_needed(size):
             oldest = self._entries[next(iter(self._entries))]
             logger.warning(
                 "result store is full: deleting %s with %d seconds of retention left; "
-                "raise MEDIA_MCP_STORE_MAX_MB or lower MEDIA_MCP_STORE_TTL_SECONDS",
+                "lower MEDIA_MCP_STORE_MIN_FREE_MB or raise MEDIA_MCP_STORE_MAX_MB",
                 oldest.handle,
                 max(0, round(oldest.expires_at - self._clock())),
             )
             self._drop(oldest.handle)
+        if self._space_needed(size):
+            raise StoreFullError("not enough free space for the result")
         handle = self._new_handle(kind)
         now = self._clock()
         entry = StoredMedia(
@@ -182,6 +188,11 @@ class MediaStore:
             raise
         self._index(entry)
         return entry
+
+    def _space_needed(self, size: int) -> bool:
+        if self._max_bytes and self._bytes + size > self._max_bytes:
+            return True
+        return bool(self._min_free_bytes and shutil.disk_usage(self._dir).free < self._min_free_bytes)
 
     # --- reading ---------------------------------------------------------------------------------------
 
@@ -344,7 +355,7 @@ class MediaStore:
             self._last[entry.scope, entry.kind] = entry.handle
         self._sequence = max((entry.sequence for entry in kept), default=0)
         # A byte limit lowered since the results were made applies to them too.
-        while self._bytes > self._max_bytes:
+        while self._max_bytes and self._bytes > self._max_bytes:
             self._drop(next(iter(self._entries)))
         if self._entries:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)

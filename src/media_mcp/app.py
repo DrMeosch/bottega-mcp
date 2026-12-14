@@ -103,7 +103,10 @@ def create_app(settings: Settings) -> Starlette:
     """
     # Opening the store takes over the results an earlier process left, and deletes expired ones.
     store = MediaStore(
-        settings.store_dir, ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes
+        settings.store_dir,
+        ttl_seconds=settings.store_ttl_seconds,
+        max_bytes=settings.store_max_bytes,
+        min_free_bytes=settings.store_min_free_bytes,
     )
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
