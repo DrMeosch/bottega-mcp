@@ -47,13 +47,15 @@ class ToolResult:
 
 
 class McpClient:
-    def __init__(self, base_url: str, *, token: str | None, chat_id: str | None = None) -> None:
+    def __init__(
+        self, base_url: str, *, token: str | None, chat_id: str | None = None, timeout: float = 30
+    ) -> None:
         headers = {"Accept": "application/json, text/event-stream"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         if chat_id is not None:
             headers["X-OpenWebUI-Chat-Id"] = chat_id
-        self._http = httpx2.Client(base_url=base_url, headers=headers, timeout=30)
+        self._http = httpx2.Client(base_url=base_url, headers=headers, timeout=timeout)
         self._ids = itertools.count(1)
 
     def post(self, payload: dict[str, Any], *, protocol: bool = True) -> httpx2.Response:

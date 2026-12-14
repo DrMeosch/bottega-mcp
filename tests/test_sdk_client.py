@@ -12,8 +12,10 @@ from tests.stubs import ALICE_TOKEN
 
 
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
-def test_sdk_client(started, mode):
-    async def run() -> tuple[set[str], list[str], bool]:
+def test_sdk_client(stack, mode):
+    started = stack.start(public_url="https://media.example.org")
+
+    async def run() -> tuple[set[str], list[str], bool, list[str]]:
         headers = {"Authorization": f"Bearer {ALICE_TOKEN}", "X-OpenWebUI-Chat-Id": "chat-sdk"}
         async with (
             httpx2.AsyncClient(headers=headers, timeout=30) as http,
@@ -22,14 +24,19 @@ def test_sdk_client(started, mode):
             tools = await client.list_tools()
             generated = await client.call_tool("generate_image", {"prompt": "a cat"})
             edited = await client.call_tool("edit_image", {"prompt": "a hat", "image": "last"})
+            video = await client.call_tool("generate_video", {"prompt": "the cat walks", "image": "last"})
+            assert not video.is_error, video.content
             return (
                 {tool.name for tool in tools.tools},
                 [item.type for item in generated.content],
                 bool(edited.is_error),
+                [item.type for item in video.content],
             )
 
-    names, kinds, edit_failed = anyio.run(run)
-    assert names == {"generate_image", "edit_image"}
+    names, kinds, edit_failed, video_kinds = anyio.run(run)
+    assert names == {"generate_image", "edit_image", "generate_video"}
     assert kinds == ["image", "text"]
     assert not edit_failed
-    assert [call["user"] for call in started.gateway.requests] == ["user-alice", "user-alice"]
+    assert video_kinds == ["text"]
+    creates = [call for call in started.gateway.requests if call.get("kind", "create") == "create"]
+    assert [call["user"] for call in creates] == ["user-alice"] * 3

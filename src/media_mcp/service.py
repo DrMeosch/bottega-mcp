@@ -1,4 +1,4 @@
-"""The two tools: resolve inputs, route to a model with one fallback, store and return the result."""
+"""The tools: resolve inputs, route to a model with one fallback, store and return the result."""
 
 from __future__ import annotations
 
@@ -18,14 +18,15 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 
 from . import images
 from .config import Settings
-from .gateway import Gateway, GatewayError, InputImage
+from .gateway import Gateway, GatewayError, InputImage, Video
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
-from .store import ImageStore, Scope, StoredImage, StoreFullError
+from .store import MediaStore, Scope, StoredMedia, StoreFullError
 
 logger = logging.getLogger(__name__)
 
 Aspect = Literal["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"]
 Quality = Literal["standard", "high"]
+VideoAspect = Literal["16:9", "9:16"]
 
 # Aspect ratio -> OpenAI-style size. The sizes are the 1K resolutions of Gemini image models; gateways
 # such as LiteLLM map a WIDTHxHEIGHT size to the nearest aspect ratio the model supports.
@@ -42,7 +43,12 @@ ASPECT_SIZES: dict[str, str] = {
     "21:9": "1584x672",
 }
 
+# Aspect ratio -> OpenAI-style video size. 720p in both orientations: the sizes the OpenAI videos API
+# and LiteLLM's Veo mapping both accept.
+VIDEO_SIZES: dict[str, str] = {"16:9": "1280x720", "9:16": "720x1280"}
+
 HANDLE = re.compile(r"^img_[0-9a-f]{10}$")
+VIDEO_HANDLE = re.compile(r"^vid_[0-9a-f]{10}$")
 MAX_PROMPT_CHARS = 32_000
 
 
@@ -74,16 +80,16 @@ class ModelResult:
 
 
 class LinkSigner:
-    """Signed, expiring download links for full images (only when a public URL is configured)."""
+    """Signed, expiring download links to stored results (only when a public URL is configured)."""
 
     def __init__(self, public_url: str, secret: bytes) -> None:
         self._public_url = public_url.rstrip("/")
         self._secret = secret
 
-    def url(self, image: StoredImage) -> str:
-        expires = int(time.time() + max(0.0, image.expires_at - time.monotonic()))
+    def url(self, entry: StoredMedia) -> str:
+        expires = int(time.time() + max(0.0, entry.expires_at - time.monotonic()))
         return (
-            f"{self._public_url}/images/{image.handle}?exp={expires}&sig={self._sign(image.handle, expires)}"
+            f"{self._public_url}/images/{entry.handle}?exp={expires}&sig={self._sign(entry.handle, expires)}"
         )
 
     def verify(self, handle: str, expires: str, signature: str) -> bool:
@@ -104,6 +110,12 @@ def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route
     return Route(primary, _other(settings.fallback_model, primary))
 
 
+def video_route(settings: Settings) -> Route:
+    if not settings.video_model:
+        raise ToolError("Video generation is not enabled on this server.")
+    return Route(settings.video_model, _other(settings.video_fallback_model, settings.video_model))
+
+
 def _other(fallback: str | None, primary: str) -> str | None:
     return fallback if fallback and fallback != primary else None
 
@@ -113,7 +125,7 @@ class MediaService:
         self,
         settings: Settings,
         *,
-        store: ImageStore,
+        store: MediaStore,
         openwebui: OpenWebUI,
         gateway: Gateway,
         links: LinkSigner | None = None,
@@ -125,7 +137,7 @@ class MediaService:
         self._links = links
 
     @property
-    def store(self) -> ImageStore:
+    def store(self) -> MediaStore:
         return self._store
 
     async def generate(
@@ -158,7 +170,7 @@ class MediaService:
             def call(model: str) -> Awaitable[bytes]:
                 return self._gateway.generate(model=model, prompt=prompt, size=size, user=caller.user.id)
 
-        result = await self._run("generate_image", route, call)
+        result = await self._run_image("generate_image", route, call)
         return await self._respond(caller, result, verb="Created")
 
     async def edit(
@@ -202,8 +214,61 @@ class MediaService:
                 model=model, prompt=prompt, images=inputs, mask=mask_png, size=None, user=caller.user.id
             )
 
-        result = await self._run("edit_image", route, call)
+        result = await self._run_image("edit_image", route, call)
         return await self._respond(caller, result, verb="Edited")
+
+    async def generate_video(
+        self,
+        caller: Caller,
+        *,
+        prompt: str,
+        image: str | None = None,
+        aspect: str | None = None,
+        seconds: int | None = None,
+    ) -> list[ContentBlock]:
+        if self._links is None:
+            raise ToolError("Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
+        route = video_route(self._settings)
+        prompt = _check_prompt(prompt)
+        size = VIDEO_SIZES.get(aspect) if aspect else None
+        if aspect and size is None:
+            raise ToolError(f"aspect must be one of {', '.join(VIDEO_SIZES)}")
+        max_seconds = self._settings.video_max_seconds
+        if seconds is not None and not 1 <= seconds <= max_seconds:
+            raise ToolError(f"seconds must be between 1 and {max_seconds}")
+        start: InputImage | None = None
+        if image and image.strip():
+            data = await self._load(caller, image, "image")
+            frame = await anyio.to_thread.run_sync(
+                lambda: images.for_gateway(data, formats=images.VIDEO_FRAME_FORMATS)
+            )
+            start = InputImage(frame.data, frame.mime_type)
+
+        def call(model: str) -> Awaitable[Video]:
+            return self._gateway.generate_video(
+                model=model,
+                prompt=prompt,
+                size=size,
+                seconds=seconds,
+                image=start,
+                user=caller.user.id,
+                time_limit=self._settings.video_timeout,
+                poll_interval=self._settings.video_poll_interval,
+            )
+
+        video, model, note = await self._run("generate_video", "Video", route, call)
+        try:
+            stored = self._store.put(
+                caller.scope, video.data, kind="video", mime_type=video.mime_type, model=model
+            )
+        except StoreFullError:
+            raise ToolError("The result video is too large to keep.") from None
+        line = f"Created video {stored.handle} with {stored.model}"
+        if note:
+            line += f" ({note})"
+        line += "."
+        line += f" Video link for the user: {self._links.url(stored)}"
+        return [TextContent(type="text", text=line)]
 
     def _check_count(self, count: int) -> None:
         if count > self._settings.max_input_images:
@@ -223,6 +288,8 @@ class MediaService:
                     "Use an image handle or the file URL of an image in the chat."
                 )
             return stored.data
+        if VIDEO_HANDLE.match(ref):
+            raise ToolError(f"{what}: {ref} is a video. Only images can be used here.")
         if HANDLE.match(ref):
             stored = self._store.get(caller.scope, ref)
             if stored is None:
@@ -247,29 +314,37 @@ class MediaService:
             raise ToolError(f"{what}: file {file_id} is {exc}") from None
         return data
 
-    async def _run(self, tool: str, route: Route, call: Callable[[str], Awaitable[bytes]]) -> ModelResult:
+    async def _run_image(
+        self, tool: str, route: Route, call: Callable[[str], Awaitable[bytes]]
+    ) -> ModelResult:
+        (data, info), model, note = await self._run(
+            tool, "Image", route, lambda model: self._attempt(model, call)
+        )
+        return ModelResult(data, info, model, note)
+
+    async def _run[T](
+        self, tool: str, kind: str, route: Route, call: Callable[[str], Awaitable[T]]
+    ) -> tuple[T, str, str | None]:
+        """Call the primary model, and the fallback once after a failure: (result, model, note)."""
         started = time.monotonic()
         try:
-            data, info = await self._attempt(route.primary, call)
-            result = ModelResult(data, info, route.primary, None)
+            result = await call(route.primary)
         except GatewayError as first:
             if route.fallback is None:
                 self._log(tool, route.primary, "failed", started, first)
-                raise ToolError(f"Image request failed: {route.primary}: {first.reason}") from None
+                raise ToolError(f"{kind} request failed: {route.primary}: {first.reason}") from None
             try:
-                data, info = await self._attempt(route.fallback, call)
+                result = await call(route.fallback)
             except GatewayError as second:
                 self._log(tool, route.fallback, "failed", started, second, first_failure=first)
                 raise ToolError(
-                    f"Image request failed: {route.primary}: {first.reason}; "
+                    f"{kind} request failed: {route.primary}: {first.reason}; "
                     f"fallback {route.fallback}: {second.reason}"
                 ) from None
-            note = f"fallback after {route.primary} failed: {first.reason}"
-            result = ModelResult(data, info, route.fallback, note)
             self._log(tool, route.fallback, "ok", started, first_failure=first)
-            return result
+            return result, route.fallback, f"fallback after {route.primary} failed: {first.reason}"
         self._log(tool, route.primary, "ok", started)
-        return result
+        return result, route.primary, None
 
     async def _attempt(
         self, model: str, call: Callable[[str], Awaitable[bytes]]
@@ -305,12 +380,14 @@ class MediaService:
             line += f" ({result.note})"
         line += "."
         if small is None:
-            shown = images.EncodedImage(result.data, result.info.mime_type, stored.width, stored.height)
+            shown = images.EncodedImage(
+                result.data, result.info.mime_type, result.info.width, result.info.height
+            )
         else:
             shown = small
             line += (
                 f" Showing a {small.width}x{small.height} preview of the"
-                f" {stored.width}x{stored.height} image; edits use the full image."
+                f" {result.info.width}x{result.info.height} image; edits use the full image."
             )
             if self._links is not None:
                 line += f" Full image: {self._links.url(stored)}"

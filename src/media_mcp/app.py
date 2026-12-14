@@ -1,10 +1,12 @@
 """The ASGI application: MCP over Streamable HTTP behind Open WebUI session auth."""
 
-from __future__ import annotations
+# No `from __future__ import annotations` here: the tool signatures use values from the settings
+# (the bound of `seconds`), which only Python's own deferred annotations can see.
 
 import contextlib
 import json
 import logging
+import re
 import secrets
 from collections.abc import AsyncIterator
 from typing import Annotated
@@ -22,12 +24,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from . import __version__
+from . import __version__, images, videos
 from .config import Settings
 from .gateway import Gateway
 from .openwebui import AuthError, OpenWebUI
-from .service import Aspect, Caller, LinkSigner, MediaService, Quality
-from .store import ImageStore
+from .service import Aspect, Caller, LinkSigner, MediaService, Quality, VideoAspect
+from .store import MediaStore
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,11 @@ CALLER_KEY = "media_mcp_caller"
 INSTRUCTIONS = (
     "Image tools. Use generate_image to create a new image and edit_image to change an image that is "
     "already in the chat. Every result ends with a handle (img_...) that later calls can use."
+)
+
+VIDEO_INSTRUCTIONS = (
+    " Use generate_video only when the user asks for a video; it takes minutes, and its result is a "
+    "link to the video (handle vid_...), not an image."
 )
 
 GENERATE_DESCRIPTION = """Generate a new image from a text description.
@@ -64,6 +71,20 @@ the user supplied a mask image: transparent (or white) pixels mark the region to
 
 The result is shown to the user. The text result names the new image's handle (img_...)."""
 
+VIDEO_DESCRIPTION = """Generate a short video clip from a text description, optionally starting from an image.
+
+Use this only when the user asks for a video, clip or animation. For a still picture use generate_image. \
+Generating a video takes several minutes and costs much more than an image, so make one call per request.
+
+Describe the whole clip in the prompt: subject, action, setting, camera movement, style, and any sound \
+or speech. To animate an image that is already in the chat, pass it as `image`: `last` for the most \
+recent image this tool server made in this chat, its handle (img_...), or the Open WebUI file URL of an \
+image the user attached (/api/v1/files/<id>/content). The clip then starts from that image.
+
+The video is not shown in the chat by itself. The text result names the video's handle (vid_...) and \
+a link to the video: give that link to the user as a markdown link. \
+Videos cannot be passed to the image tools."""
+
 ImageRef = Annotated[
     str,
     Field(
@@ -89,18 +110,25 @@ def create_app(settings: Settings) -> Starlette:
         follow_redirects=False,
     )
     openwebui = OpenWebUI(openwebui_client, max_file_bytes=settings.max_image_bytes)
+    gateway = Gateway(
+        gateway_client, max_image_bytes=settings.max_image_bytes, max_video_bytes=settings.max_video_bytes
+    )
     links = None
     if settings.public_url:
         links = LinkSigner(settings.public_url, secrets.token_bytes(32))
     service = MediaService(
         settings,
-        store=ImageStore(ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes),
+        store=MediaStore(ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes),
         openwebui=openwebui,
-        gateway=Gateway(gateway_client, max_image_bytes=settings.max_image_bytes),
+        gateway=gateway,
         links=links,
     )
 
-    mcp = MCPServer("media-mcp", version=__version__, instructions=INSTRUCTIONS, log_level=settings.log_level)
+    video_enabled = bool(settings.video_model and settings.public_url)
+    if settings.video_model and not settings.public_url:
+        logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
+    instructions = INSTRUCTIONS + (VIDEO_INSTRUCTIONS if video_enabled else "")
+    mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     @mcp.tool(
         name="generate_image",
@@ -150,6 +178,46 @@ def create_app(settings: Settings) -> Starlette:
             _caller(ctx), prompt=prompt, image=image, reference_images=reference_images, mask=mask
         )
 
+    if video_enabled:
+
+        @mcp.tool(
+            name="generate_video",
+            description=VIDEO_DESCRIPTION,
+            structured_output=False,
+            annotations=ToolAnnotations(
+                title="Generate video", read_only_hint=False, destructive_hint=False, open_world_hint=True
+            ),
+        )
+        async def generate_video(
+            prompt: Annotated[str, Field(description="What happens in the clip, in detail")],
+            ctx: Context,
+            image: Annotated[
+                str | None,
+                Field(
+                    description=(
+                        "Optional starting frame: `last`, an image handle (img_...), "
+                        "or an Open WebUI file URL (/api/v1/files/<id>/content)"
+                    )
+                ),
+            ] = None,
+            aspect: Annotated[
+                VideoAspect | None,
+                Field(description="Aspect ratio, width:height. Default: the model's default (usually 16:9)"),
+            ] = None,
+            seconds: Annotated[
+                int | None,
+                Field(
+                    ge=1,
+                    le=settings.video_max_seconds,
+                    description="Length in seconds. Default: the model's default. Models accept only some "
+                    "lengths (for example 4, 6 or 8)",
+                ),
+            ] = None,
+        ) -> list[ContentBlock]:
+            return await service.generate_video(
+                _caller(ctx), prompt=prompt, image=image, aspect=aspect, seconds=seconds
+            )
+
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
@@ -166,18 +234,18 @@ def create_app(settings: Settings) -> Starlette:
         handle = request.path_params["handle"]
         expires = request.query_params.get("exp", "")
         signature = request.query_params.get("sig", "")
-        image = service.store.get_unscoped(handle)
-        if links is None or image is None or not links.verify(handle, expires, signature):
+        entry = service.store.get_unscoped(handle)
+        if links is None or entry is None or not links.verify(handle, expires, signature):
             return JSONResponse({"error": "not found"}, status_code=404)
-        return Response(
-            image.data,
-            media_type=image.mime_type,
-            headers={
-                "Cache-Control": "private, no-store",
-                "Content-Disposition": f'inline; filename="{handle}"',
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        extension = {**images.EXTENSIONS, **videos.EXTENSIONS}.get(entry.mime_type)
+        filename = f"{handle}.{extension}" if extension else handle
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        }
+        return _ranged(request, entry.data, media_type=entry.mime_type, headers=headers)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -195,6 +263,34 @@ def create_app(settings: Settings) -> Starlette:
 
 
 CHAT_ID_HEADER = "X-OpenWebUI-Chat-Id"
+
+# One byte range, as browsers request to play and seek in a video: start-end, start- or -suffix.
+_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+def _ranged(request: Request, data: bytes, *, media_type: str, headers: dict[str, str]) -> Response:
+    """The whole body, or the one byte range the request asks for (HTTP 206)."""
+    match = _RANGE.fullmatch(request.headers.get("range", "").strip())
+    if match is None or match.group(1) == match.group(2) == "":
+        return Response(data, media_type=media_type, headers=headers)
+    size = len(data)
+    if match.group(1):
+        start = int(match.group(1))
+        if match.group(2) and int(match.group(2)) < start:  # not a valid range: ignored, as HTTP says
+            return Response(data, media_type=media_type, headers=headers)
+        end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+    else:
+        start, end = max(0, size - int(match.group(2))), size - 1
+    if start >= size or end < start:
+        return Response(
+            status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"}, media_type=media_type
+        )
+    return Response(
+        data[start : end + 1],
+        status_code=206,
+        media_type=media_type,
+        headers={**headers, "Content-Range": f"bytes {start}-{end}/{size}"},
+    )
 
 
 def _caller(ctx: Context) -> Caller:

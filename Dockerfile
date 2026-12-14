@@ -34,7 +34,7 @@ CMD ["python", "-m", "pytest", "-p", "no:cacheprovider"]
 
 FROM base AS runtime
 LABEL org.opencontainers.image.title="media-mcp" \
-      org.opencontainers.image.description="MCP server that generates and edits images through an OpenAI-compatible gateway, for Open WebUI" \
+      org.opencontainers.image.description="MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway, for Open WebUI" \
       org.opencontainers.image.licenses="MIT"
 COPY --from=deps /opt/venv /opt/venv
 COPY src/media_mcp /app/media_mcp

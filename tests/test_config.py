@@ -22,6 +22,9 @@ def test_minimal_configuration():
     assert settings.high_quality_model == "some-model"
     assert settings.mask_model is None
     assert settings.fallback_model is None
+    # no video model in code: without one the video tool is not offered
+    assert settings.video_model is None
+    assert settings.video_fallback_model is None
     assert settings.gateway_api_key is None
     assert settings.public_url is None
 
@@ -42,6 +45,10 @@ def test_required_settings(name):
         ("MEDIA_MCP_STORE_TTL_SECONDS", "0"),
         ("MEDIA_MCP_PORT", "-1"),
         ("MEDIA_MCP_MAX_IMAGE_MB", "4096"),
+        ("MEDIA_MCP_MAX_VIDEO_MB", "4096"),
+        ("MEDIA_MCP_VIDEO_TIMEOUT_SECONDS", "0"),
+        ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
+        ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
     ],
 )
 def test_invalid_values(name, value):
@@ -58,11 +65,17 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_MASK_MODEL": "m",
         "MEDIA_MCP_MASK_FALLBACK_MODEL": "mf",
         "MEDIA_MCP_FALLBACK_MODEL": "f",
+        "MEDIA_MCP_VIDEO_MODEL": "v",
+        "MEDIA_MCP_VIDEO_FALLBACK_MODEL": "vf",
+        "MEDIA_MCP_VIDEO_TIMEOUT_SECONDS": "300",
+        "MEDIA_MCP_VIDEO_POLL_SECONDS": "5",
+        "MEDIA_MCP_VIDEO_MAX_SECONDS": "12",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
         "MEDIA_MCP_MAX_IMAGE_MB": "8",
         "MEDIA_MCP_MAX_INPUT_IMAGES": "4",
+        "MEDIA_MCP_MAX_VIDEO_MB": "32",
         "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
         "MEDIA_MCP_PREVIEW_MAX_KB": "256",
         "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
@@ -75,6 +88,9 @@ def test_every_setting_is_read_and_documented():
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
     assert settings.store_max_bytes == 64 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024
+    assert (settings.video_model, settings.video_fallback_model) == ("v", "vf")
+    assert (settings.video_timeout, settings.video_poll_interval, settings.video_max_seconds) == (300, 5, 12)
+    assert settings.max_video_bytes == 32 * 1024 * 1024
     assert settings.preview_max_bytes == 256 * 1024
     assert settings.public_url == "https://media.example.org"
     assert settings.port == 9000
@@ -102,3 +118,4 @@ def test_example_configuration_is_valid():
     assert settings.default_model
     assert settings.quality_model
     assert settings.mask_model
+    assert settings.video_model

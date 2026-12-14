@@ -1,15 +1,18 @@
-"""Client for an OpenAI-compatible image API: /images/generations and /images/edits."""
+"""Client for an OpenAI-compatible media API: /images/generations, /images/edits and /videos."""
 
 from __future__ import annotations
 
 import base64
 import binascii
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from urllib.parse import quote
 
+import anyio
 import httpx2
 
-from . import images
+from . import images, videos
 
 logger = logging.getLogger(__name__)
 
@@ -20,19 +23,37 @@ class InputImage:
     mime_type: str
 
 
+@dataclass(frozen=True)
+class Video:
+    data: bytes
+    mime_type: str
+
+
+# States of a video job, as in the OpenAI videos API (queued, in_progress, completed, failed) and
+# LiteLLM (processing). Any state that is neither done nor failed counts as still running.
+VIDEO_DONE = "completed"
+VIDEO_FAILED = frozenset({"failed", "cancelled", "canceled", "expired"})
+# A video job runs for minutes, so a status check or download that fails for a reason that may pass
+# is tried again (MAX_VIDEO_TRIES times in a row in total) instead of giving up on the job.
+RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+MAX_VIDEO_TRIES = 3
+
+
 class GatewayError(Exception):
     """One model call failed. The message is short and safe to show to the chat."""
 
-    def __init__(self, reason: str, *, status: int | None = None) -> None:
+    def __init__(self, reason: str, *, status: int | None = None, retryable: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.retryable = retryable
 
 
 class Gateway:
-    def __init__(self, client: httpx2.AsyncClient, *, max_image_bytes: int) -> None:
+    def __init__(self, client: httpx2.AsyncClient, *, max_image_bytes: int, max_video_bytes: int) -> None:
         self._client = client
         self._max_image_bytes = max_image_bytes
+        self._max_video_bytes = max_video_bytes
 
     async def generate(self, *, model: str, prompt: str, size: str | None, user: str) -> bytes:
         body: dict[str, object] = {"model": model, "prompt": prompt, "n": 1, "user": user}
@@ -65,15 +86,117 @@ class Gateway:
         response = await self._post("images/edits", data=fields, files=files)
         return self._first_image(response)
 
-    async def _post(self, path: str, **kwargs: object) -> httpx2.Response:
+    async def generate_video(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        size: str | None,
+        seconds: int | None,
+        image: InputImage | None,
+        user: str,
+        time_limit: float,
+        poll_interval: float,
+    ) -> Video:
+        """Start a video job, wait for it, and download the video, all within `time_limit` seconds."""
         try:
-            response = await self._client.post(path, **kwargs)  # type: ignore[arg-type]
-        except httpx2.TimeoutException:
-            raise GatewayError("the gateway timed out") from None
+            with anyio.fail_after(time_limit):
+                return await self._video(
+                    model=model,
+                    prompt=prompt,
+                    size=size,
+                    seconds=seconds,
+                    image=image,
+                    user=user,
+                    poll_interval=poll_interval,
+                )
+        except TimeoutError:
+            raise GatewayError(f"no video after {time_limit:g} seconds") from None
+
+    async def _video(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        size: str | None,
+        seconds: int | None,
+        image: InputImage | None,
+        user: str,
+        poll_interval: float,
+    ) -> Video:
+        fields: dict[str, str] = {"model": model, "prompt": prompt, "user": user}
+        if size:
+            fields["size"] = size
+        if seconds is not None:
+            fields["seconds"] = str(seconds)
+        if image is None:
+            response = await self._post("videos", json=fields)
+        else:
+            # The starting frame goes as a file, like the OpenAI SDK sends input_reference.
+            upload = (f"start.{_ext(image.mime_type)}", image.data, image.mime_type)
+            response = await self._post("videos", data=fields, files=[("input_reference", upload)])
+        job = _json_object(response)
+        video_id = job.get("id")
+        if not isinstance(video_id, str) or not video_id.strip(".") or len(video_id) > 4096:
+            raise GatewayError("the gateway answered without a video id")
+        # The id is opaque (LiteLLM's are base64), so it is escaped as one path segment.
+        path = "videos/" + quote(video_id, safe="")
+        while (status := job.get("status")) != VIDEO_DONE:
+            if status in VIDEO_FAILED:
+                raise GatewayError(_failure_text(job))
+            await anyio.sleep(poll_interval)
+            job = _json_object(await self._retrying(lambda: self._request("GET", path), poll_interval))
+        return await self._retrying(lambda: self._download(path + "/content"), poll_interval)
+
+    async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float) -> T:
+        """Run a status check or download, again after a failure that may pass (never a create)."""
+        tries = 1
+        while True:
+            try:
+                return await call()
+            except GatewayError as exc:
+                if not exc.retryable or tries >= MAX_VIDEO_TRIES:
+                    raise
+                logger.info("video gateway call failed, trying again: %s", exc.reason)
+            tries += 1
+            await anyio.sleep(pause)
+
+    async def _download(self, path: str) -> Video:
+        chunks: list[bytes] = []
+        size = 0
+        try:
+            async with self._client.stream("GET", path) as response:
+                if not response.is_success:
+                    await response.aread()
+                    raise _status_error(response)
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > self._max_video_bytes:
+                    raise GatewayError("the model returned a video that is too large")
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > self._max_video_bytes:
+                        raise GatewayError("the model returned a video that is too large")
+                    chunks.append(chunk)
         except httpx2.HTTPError as exc:
-            raise GatewayError(f"the gateway could not be reached ({type(exc).__name__})") from None
-        if response.status_code != 200:
-            raise GatewayError(_error_text(response), status=response.status_code)
+            raise _transport_error(exc) from None
+        data = b"".join(chunks)
+        if not data:
+            raise GatewayError("the model returned no video")
+        mime_type = videos.mime_type(data)
+        if mime_type is None:
+            raise GatewayError("the model returned data that is not a video")
+        return Video(data, mime_type)
+
+    async def _post(self, path: str, **kwargs: object) -> httpx2.Response:
+        return await self._request("POST", path, **kwargs)
+
+    async def _request(self, method: str, path: str, **kwargs: object) -> httpx2.Response:
+        try:
+            response = await self._client.request(method, path, **kwargs)  # type: ignore[arg-type]
+        except httpx2.HTTPError as exc:
+            raise _transport_error(exc) from None
+        if not response.is_success:
+            raise _status_error(response)
         return response
 
     def _first_image(self, response: httpx2.Response) -> bytes:
@@ -93,6 +216,37 @@ class Gateway:
         if len(data) > self._max_image_bytes:
             raise GatewayError("the model returned an image that is too large")
         return data
+
+
+def _json_object(response: httpx2.Response) -> dict[str, object]:
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise GatewayError("the gateway answered with something that is not JSON")
+    return body
+
+
+def _failure_text(job: dict[str, object]) -> str:
+    error = job.get("error")
+    detail = error.get("message") if isinstance(error, dict) else error
+    detail = " ".join(str(detail or "").split())[:200]
+    return "the video failed" + (f": {detail}" if detail else "")
+
+
+def _transport_error(exc: httpx2.HTTPError) -> GatewayError:
+    if isinstance(exc, httpx2.TimeoutException):
+        return GatewayError("the gateway timed out", retryable=True)
+    return GatewayError(f"the gateway could not be reached ({type(exc).__name__})", retryable=True)
+
+
+def _status_error(response: httpx2.Response) -> GatewayError:
+    return GatewayError(
+        _error_text(response),
+        status=response.status_code,
+        retryable=response.status_code in RETRYABLE_STATUSES,
+    )
 
 
 def _ext(mime_type: str) -> str:

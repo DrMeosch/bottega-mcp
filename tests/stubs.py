@@ -1,6 +1,7 @@
 """Offline stand-ins for Open WebUI and the model gateway.
 
-They draw small PNGs locally and record every request, so tests can check what the server sent.
+They draw small PNGs (and fake MP4 files) locally and record every request, so tests can check what
+the server sent.
 Run both for a manual or container end-to-end check:
 
     python -m tests.stubs --openwebui-port 8081 --gateway-port 8082
@@ -210,23 +211,55 @@ class OpenWebUIStub:
 
 @dataclass
 class Behaviour:
-    """How the stub answers for one model: ok, http (with status), empty, or garbage."""
+    """How the stub answers for one model.
+
+    mode: ok, http (the request fails with `status`), empty, or garbage; for video models also
+    failed (the job fails) and stuck (the job never finishes).
+    """
 
     mode: str = "ok"
     status: int = 500
     size: tuple[int, int] | None = None
     as_url: bool = False
     noise: bool = False
+    # Video jobs: status checks that answer "in_progress" before "completed", status checks that
+    # first fail with `poll_status`, and the size of the video.
+    polls: int = 2
+    poll_errors: int = 0
+    poll_status: int = 503
+    video_bytes: int = 4096
+
+
+def mp4(size: int, model: str = "") -> bytes:
+    """Bytes that start like an MP4 file (an ftyp box), filled up to `size`."""
+    head = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+    fill = bytes(_color_for(model)) * size
+    return (head + fill)[:size]
+
+
+@dataclass
+class VideoJob:
+    model: str
+    behaviour: Behaviour
+    polls: int = 0
+    poll_errors: int = 0
+    status: str = "queued"
 
 
 @dataclass
 class GatewayStub:
     behaviours: dict[str, Behaviour] = field(default_factory=dict)
     requests: list[dict[str, object]] = field(default_factory=list)
+    jobs: dict[str, VideoJob] = field(default_factory=dict)
 
     def reset(self) -> None:
         self.behaviours = {}
         self.requests = []
+        self.jobs = {}
+
+    def video_calls(self, kind: str | None = None) -> list[dict[str, object]]:
+        """Requests to the videos API: kind create, status or content."""
+        return [r for r in self.requests if "kind" in r and (kind is None or r["kind"] == kind)]
 
     def calls(self, path: str | None = None) -> list[dict[str, object]]:
         return [r for r in self.requests if path is None or r["path"].endswith(path)]
@@ -273,25 +306,120 @@ class GatewayStub:
             }
             return self._answer(request, record, default_size=sizes[0] if sizes else (256, 256))
 
+        async def create_video(request: Request) -> Response:
+            raw = await request.body()
+            reference: bytes | None = None
+            reference_type: str | None = None
+            if request.headers.get("content-type", "").startswith("multipart/"):
+                async with request.form() as form:
+                    values = {key: form.get(key) for key in ("model", "prompt", "user", "size", "seconds")}
+                    upload = form.get("input_reference")
+                    if upload is not None and not isinstance(upload, str):
+                        reference, reference_type = await upload.read(), upload.content_type
+            else:
+                body = await request.json()
+                values = {key: body.get(key) for key in ("model", "prompt", "user", "size", "seconds")}
+            record = {
+                "kind": "create",
+                "path": request.url.path,
+                **values,
+                "input_reference": reference,
+                "input_reference_type": reference_type,
+                "content_type": request.headers.get("content-type"),
+                "headers": dict(request.headers),
+                "raw": raw,
+            }
+            self.requests.append(record)
+            if (refused := self._refused(request)) is not None:
+                return refused
+            model = str(values["model"])
+            behaviour = self.behaviours.get(model, Behaviour())
+            if behaviour.mode == "http":
+                return _failure(model, behaviour.status)
+            # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
+            video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
+            self.jobs[video_id] = VideoJob(model, behaviour)
+            return JSONResponse(self._video_object(video_id))
+
+        async def video_status(request: Request) -> Response:
+            video_id = request.path_params["video_id"]
+            job = self.jobs.get(video_id)
+            self.requests.append(
+                {"kind": "status", "path": request.url.path, "video_id": video_id, "model": job and job.model}
+            )
+            if (refused := self._refused(request)) is not None:
+                return refused
+            if job is None:
+                return JSONResponse({"error": {"message": "video not found"}}, status_code=404)
+            if job.poll_errors < job.behaviour.poll_errors:
+                job.poll_errors += 1
+                return _failure(job.model, job.behaviour.poll_status)
+            job.polls += 1
+            if job.behaviour.mode == "failed":
+                job.status = "failed"
+            elif job.behaviour.mode != "stuck":
+                job.status = "completed" if job.polls > job.behaviour.polls else "in_progress"
+            return JSONResponse(self._video_object(video_id))
+
+        async def video_content(request: Request) -> Response:
+            video_id = request.path_params["video_id"]
+            job = self.jobs.get(video_id)
+            self.requests.append(
+                {
+                    "kind": "content",
+                    "path": request.url.path,
+                    "video_id": video_id,
+                    "model": job and job.model,
+                }
+            )
+            if (refused := self._refused(request)) is not None:
+                return refused
+            if job is None or job.status != "completed":
+                return JSONResponse({"error": {"message": "video is not ready"}}, status_code=404)
+            if job.behaviour.mode == "empty":
+                return Response(b"", media_type="video/mp4")
+            if job.behaviour.mode == "garbage":
+                return Response(b"<html>not a video</html>", media_type="video/mp4")
+            return Response(mp4(job.behaviour.video_bytes, job.model), media_type="video/mp4")
+
         return Starlette(
             routes=[
                 Route("/v1/images/generations", generations, methods=["POST"]),
                 Route("/v1/images/edits", edits, methods=["POST"]),
+                Route("/v1/videos", create_video, methods=["POST"]),
+                Route("/v1/videos/{video_id}", video_status, methods=["GET"]),
+                Route("/v1/videos/{video_id}/content", video_content, methods=["GET"]),
             ]
         )
+
+    def _refused(self, request: Request) -> Response | None:
+        if request.headers.get("authorization") != f"Bearer {TEST_GATEWAY_KEY}":
+            return JSONResponse({"error": {"message": "Invalid key"}}, status_code=401)
+        return None
+
+    def _video_object(self, video_id: str) -> dict[str, object]:
+        job = self.jobs[video_id]
+        error = {"code": "stub_failed", "message": f"stub failure for {job.model}"}
+        return {
+            "id": video_id,
+            "object": "video",
+            "model": job.model,
+            "status": job.status,
+            "progress": 100 if job.status == "completed" else 0,
+            "created_at": 0,
+            "error": error if job.status == "failed" else None,
+        }
 
     def _answer(
         self, request: Request, record: dict[str, object], *, default_size: tuple[int, int]
     ) -> Response:
         self.requests.append(record)
-        if request.headers.get("authorization") != f"Bearer {TEST_GATEWAY_KEY}":
-            return JSONResponse({"error": {"message": "Invalid key"}}, status_code=401)
+        if (refused := self._refused(request)) is not None:
+            return refused
         model = str(record["model"])
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return JSONResponse(
-                {"error": {"message": f"stub failure for {model}"}}, status_code=behaviour.status
-            )
+            return _failure(model, behaviour.status)
         if behaviour.mode == "empty":
             return JSONResponse({"created": 0, "data": []})
         if behaviour.mode == "garbage":
@@ -301,6 +429,10 @@ class GatewayStub:
             return JSONResponse({"created": 0, "data": [{"url": "https://images.example.org/result.png"}]})
         data = noisy_png(width, height) if behaviour.noise else png(width, height, _color_for(model))
         return JSONResponse({"created": 0, "data": [{"b64_json": base64.b64encode(data).decode()}]})
+
+
+def _failure(model: str, status: int) -> Response:
+    return JSONResponse({"error": {"message": f"stub failure for {model}"}}, status_code=status)
 
 
 def _parse_size(value: object) -> tuple[int, int] | None:

@@ -1,7 +1,7 @@
 [project]
 name = "media-mcp"
 version = "0.1.0"
-description = "MCP server that generates and edits images through an OpenAI-compatible gateway, for Open WebUI"
+description = "MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway, for Open WebUI"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

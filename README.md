@@ -1,18 +1,20 @@
 # media-mcp
 
-MCP server that generates and edits images through an OpenAI-compatible gateway, for Open WebUI.
+MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway,
+for Open WebUI.
 
-Open WebUI's chat model calls two tools, `generate_image` and `edit_image`. The server sends each request
-to an image model behind your gateway (for example LiteLLM), returns the image into the chat, and gives it
-a short handle so that later turns can keep editing it. It can read images the user attached in Open WebUI,
-route masked edits to a mask-capable model, and fall back to a second model when the first one fails.
+Open WebUI's chat model calls the tools `generate_image` and `edit_image`, and `generate_video` when a video
+model is configured. The server sends each request to a model behind your gateway (for example LiteLLM),
+returns the image into the chat (or a link to the video), and gives the result a short handle so that later
+turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
+mask-capable model, and fall back to a second model when the first one fails.
 
 - Transport: MCP Streamable HTTP at `/mcp` (stateless; JSON responses).
 - Auth: Open WebUI tool server auth type **session**. The user's own Open WebUI token is checked on every
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
   Open WebUI API keys (`sk-...`) are not.
-- State: results live in memory for a limited time. Nothing is written to disk.
+- State: results (images and videos) live in memory for a limited time. Nothing is written to disk.
 
 ## Tools
 
@@ -38,6 +40,21 @@ Changes an image that is already in the chat.
 | `reference_images` | Optional other images to combine with it. The image to change is always sent first. |
 | `mask` | Optional mask image. Transparent pixels mark the region to change; a mask without transparency is read as black and white, where white marks the region. It is converted to the OpenAI form (an RGBA PNG of the image's size) and the edit goes to the mask model. |
 
+### `generate_video(prompt, image?, aspect?, seconds?)`
+
+Creates a short video clip from a description, optionally starting from an image. Offered only when
+`MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_PUBLIC_URL` are both set.
+
+| Argument | Meaning |
+|---|---|
+| `prompt` | What happens in the clip: subject, action, camera movement, style, sound. |
+| `image` | Optional starting frame (see "Image references"). It is sent as PNG or JPEG. |
+| `aspect` | `16:9` or `9:16`, sent as the size `1280x720` or `720x1280`. Without it, the model's default is used. |
+| `seconds` | Length of the clip, from 1 to `MEDIA_MCP_VIDEO_MAX_SECONDS`. Models accept only some lengths (Veo: 4, 6 or 8); without it, the model's default is used. |
+
+A video takes minutes. The call returns when the video is ready, the job failed, or
+`MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed.
+
 ### Image references
 
 `image`, `reference_images` and `mask` accept:
@@ -48,6 +65,9 @@ Changes an image that is already in the chat.
 - an Open WebUI file URL, `/api/v1/files/<id>/content` (optionally with scheme and host), which is how Open WebUI shows attached images to
   the chat model. The host part of an absolute URL is ignored: files are always read from
   `MEDIA_MCP_OPENWEBUI_URL`, with the user's token.
+
+A video handle (`vid_...`) is not an image reference: the tools refuse it, and `last` always means the
+last image, even after a video.
 
 ### Results
 
@@ -64,6 +84,15 @@ sends every earlier tool image to the chat model again on each turn, so a previe
 The full image stays in the store under its handle, and edits always use the full image. When
 `MEDIA_MCP_PUBLIC_URL` is set, the line also carries a signed, expiring download link to the full image.
 
+A video result is one line of text, without an image: Open WebUI cannot show a video from a tool result.
+The line carries a signed, expiring link to the video, which the chat model gives to the user; the
+link plays the video in the browser. Without a public URL the tool is not offered, and the server
+logs a warning at startup.
+
+```
+Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
+```
+
 ## Routing
 
 All model names come from configuration:
@@ -73,15 +102,26 @@ All model names come from configuration:
 | no mask | `MEDIA_MCP_DEFAULT_MODEL` | `MEDIA_MCP_FALLBACK_MODEL` |
 | `quality: high` | `MEDIA_MCP_QUALITY_MODEL` (or the default model when unset) | `MEDIA_MCP_FALLBACK_MODEL` |
 | with a mask | `MEDIA_MCP_MASK_MODEL` (masked edits are refused when unset) | `MEDIA_MCP_MASK_FALLBACK_MODEL` |
+| video | `MEDIA_MCP_VIDEO_MODEL` (the video tool is not offered when unset, or without `MEDIA_MCP_PUBLIC_URL`) | `MEDIA_MCP_VIDEO_FALLBACK_MODEL` |
 
 A request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
-result, or a result that is not a readable image. The result text names the model that answered and why
-the first one was not used. When both fail, the tool returns an error naming both reasons.
+result, or a result that is not a readable image (for videos: a failed job, no video after
+`MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, or a result that is not an MP4, QuickTime or WebM file). The result text
+names the model that answered and why the first one was not used. When both fail, the tool returns an
+error naming both reasons.
 
 Requests go to the gateway's OpenAI-style `POST {MEDIA_MCP_GATEWAY_URL}/images/generations` (JSON) and
 `POST {MEDIA_MCP_GATEWAY_URL}/images/edits` (multipart: `image` or `image[]`, and `mask`, as in the
 OpenAI API). The Open WebUI user id goes in the `user` field, so the gateway can track spend per user.
 Results are read from `b64_json` (or a `data:` URL); a result that is only a plain URL counts as unusable.
+
+Videos use the gateway's OpenAI-style videos API, as LiteLLM serves it: `POST {MEDIA_MCP_GATEWAY_URL}/videos`
+starts a job (JSON with `model`, `prompt`, `user`, and `size` and `seconds` when given; multipart with the
+starting frame as `input_reference` when there is one), `GET /videos/{id}` is checked every
+`MEDIA_MCP_VIDEO_POLL_SECONDS` until the job is `completed` or `failed`, and `GET /videos/{id}/content`
+downloads the video. A status check or download that fails with a network error, a timeout, HTTP 408, 429
+or 5xx is tried again (three tries in a row) before the job counts as failed; the job itself is never
+started twice for one model.
 
 ## Open WebUI setup
 
@@ -95,6 +135,11 @@ Results are read from `b64_json` (or a `data:` URL); a result that is only a pla
    (`X-OpenWebUI-Chat-Id`). Handles and `last` are then scoped per chat instead of per user.
 5. Consider turning off Open WebUI's built-in image generation for those models, so the chat model sees
    one set of image tools.
+6. With video generation: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice
+   that when the fallback runs). Open WebUI stops a tool call after `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER`
+   seconds (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset; no limit when neither is set), so set it
+   longer than that, and allow it in any proxy between Open WebUI and this server. `MEDIA_MCP_PUBLIC_URL`
+   must be set too, or the video tool is not offered.
 
 ## Run
 
@@ -121,15 +166,21 @@ results are kept in that process's memory.
 | `MEDIA_MCP_MASK_MODEL` | none | Mask-capable model for masked edits. Without it, masked edits are refused. |
 | `MEDIA_MCP_MASK_FALLBACK_MODEL` | none | Fallback for masked edits. |
 | `MEDIA_MCP_FALLBACK_MODEL` | none | Fallback for requests without a mask. |
+| `MEDIA_MCP_VIDEO_MODEL` | none | Video model. The `generate_video` tool is offered only when this and `MEDIA_MCP_PUBLIC_URL` are set. |
+| `MEDIA_MCP_VIDEO_FALLBACK_MODEL` | none | Fallback for videos. |
+| `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` | `600` | Longest time one model may take for a video: start, wait and download. |
+| `MEDIA_MCP_VIDEO_POLL_SECONDS` | `10` | How often a video job's status is checked. |
+| `MEDIA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours). |
 | `MEDIA_MCP_STORE_MAX_MB` | `512` | Memory limit of the result store; the oldest results are dropped first. |
-| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. |
+| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
+| `MEDIA_MCP_MAX_VIDEO_MB` | `64` | Largest result video. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
-| `MEDIA_MCP_PUBLIC_URL` | none | URL at which browsers reach this server. Enables download links to full images. |
+| `MEDIA_MCP_PUBLIC_URL` | none | URL at which browsers reach this server. Enables download links to full images and videos; required for `generate_video`. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -146,12 +197,16 @@ results are kept in that process's memory.
   only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
   anywhere else, never logs it and keeps no copy of it.
 - **Keep the server on an internal network.** It should be reachable by Open WebUI only, not from the
-  internet. If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` through your reverse proxy.
-- **Download links are bearer links.** Anyone with a link can download that image until it expires
-  (at most `MEDIA_MCP_STORE_TTL_SECONDS`). They are only made when `MEDIA_MCP_PUBLIC_URL` is set.
+  internet. If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` through your reverse proxy (it
+  serves the download links of both images and videos, with byte ranges so that browsers can seek in a
+  video).
+- **Download links are bearer links.** Anyone with a link can download that image or video until it
+  expires (at most `MEDIA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
+  be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
+  model, which sees them, passes them on to the user.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them.
-- **No long-term data.** Images are held in memory, bounded in size and time, and lost on restart.
-  Logs record the tool, model, outcome and duration, never prompts, images or tokens.
+- **No long-term data.** Images and videos are held in memory, bounded in size and time, and lost on
+  restart. Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.
 
