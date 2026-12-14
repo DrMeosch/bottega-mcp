@@ -4,6 +4,7 @@
 !pyproject.toml
 !README.md
 !examples/
+!skills/
 !src/
 !tests/
 **/__pycache__
