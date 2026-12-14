@@ -22,7 +22,7 @@ from . import images
 from .config import Settings
 from .gateway import Gateway, GatewayError, InputImage, Video
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
-from .store import MediaStore, Scope, StoredMedia, StoreFullError
+from .store import MediaStore, Scope, StoreDirectoryError, StoredMedia, StoreFullError
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ def _disk_errors(tool: str) -> Iterator[None]:
     """Report a failure to write a result to the store as a tool error with a reason."""
     try:
         yield
-    except OSError as exc:
+    except (OSError, StoreDirectoryError) as exc:
         logger.error("tool=%s outcome=failed store_error=%s", tool, exc)
         raise ToolError("The server could not store the result (the disk may be full).") from None
 

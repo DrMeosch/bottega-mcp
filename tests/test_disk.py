@@ -165,3 +165,15 @@ def test_a_store_that_cannot_be_written_is_a_clear_tool_error(linked, tool):
     result = alice.call(tool, prompt="x")
     assert result.is_error
     assert "could not store the result" in result.text
+
+
+def test_a_store_directory_replaced_by_a_symlink_is_not_used(linked, tmp_path):
+    alice = linked.client(ALICE_TOKEN)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    linked.store_dir.rmdir()
+    linked.store_dir.symlink_to(elsewhere)
+    result = alice.call("generate_image", prompt="x")
+    assert result.is_error
+    assert "could not store the result" in result.text
+    assert list(elsewhere.iterdir()) == []
