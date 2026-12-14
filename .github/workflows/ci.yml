@@ -1,0 +1,114 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install dependencies (pinned, hash-checked)
+        run: python -m pip install --require-hashes --no-deps -r requirements-dev.txt
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Test
+        run: python -m pytest -p no:cacheprovider
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.1"
+          enable-cache: false
+      - name: Requirements files match pyproject.toml
+        run: |
+          uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.14 -q \
+            -o requirements.txt
+          uv pip compile pyproject.toml --group dev --generate-hashes --universal --python-version 3.14 -q \
+            -c requirements.txt -o requirements-dev.txt
+          git diff --exit-code -- requirements.txt requirements-dev.txt
+
+  image:
+    name: container image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the test suite in the test image
+        run: |
+          docker build --target test -t media-mcp-test .
+          docker run --rm media-mcp-test
+      - name: Build the runtime image and check its health
+        run: |
+          docker build --target runtime -t media-mcp .
+          docker run -d --name media-mcp-check \
+            -e MEDIA_MCP_GATEWAY_URL=http://127.0.0.1:9/v1 \
+            -e MEDIA_MCP_DEFAULT_MODEL=check \
+            -e MEDIA_MCP_OPENWEBUI_URL=http://127.0.0.1:9 \
+            media-mcp
+          for _ in $(seq 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' media-mcp-check)
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          docker logs media-mcp-check
+          test "$status" = healthy
+          test "$(docker inspect --format '{{.Config.User}}' media-mcp)" = app
+          docker rm -f media-mcp-check
+
+  publish:
+    name: publish image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image name and tags
+        id: names
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "image=${image}"
+            echo "tags=${image}:latest,${image}:${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.names.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

@@ -1,0 +1,354 @@
+"""The two tools: resolve inputs, route to a model with one fallback, store and return the result."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Literal
+
+import anyio
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ContentBlock, ImageContent, TextContent
+
+from . import images
+from .config import Settings
+from .gateway import Gateway, GatewayError, InputImage
+from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
+from .store import ImageStore, Scope, StoredImage, StoreFullError
+
+logger = logging.getLogger(__name__)
+
+Aspect = Literal["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"]
+Quality = Literal["standard", "high"]
+
+# Aspect ratio -> OpenAI-style size. The sizes are the 1K resolutions of Gemini image models; gateways
+# such as LiteLLM map a WIDTHxHEIGHT size to the nearest aspect ratio the model supports.
+ASPECT_SIZES: dict[str, str] = {
+    "1:1": "1024x1024",
+    "16:9": "1376x768",
+    "9:16": "768x1376",
+    "4:3": "1200x896",
+    "3:4": "896x1200",
+    "3:2": "1264x848",
+    "2:3": "848x1264",
+    "4:5": "928x1152",
+    "5:4": "1152x928",
+    "21:9": "1584x672",
+}
+
+HANDLE = re.compile(r"^img_[0-9a-f]{10}$")
+MAX_PROMPT_CHARS = 32_000
+
+
+@dataclass(frozen=True)
+class Caller:
+    """The authenticated user of one MCP request."""
+
+    user: User
+    token: str = field(repr=False)
+    chat_id: str | None = None
+
+    @property
+    def scope(self) -> Scope:
+        return Scope(user_id=self.user.id, chat_id=self.chat_id)
+
+
+@dataclass(frozen=True)
+class Route:
+    primary: str
+    fallback: str | None
+
+
+@dataclass(frozen=True)
+class ModelResult:
+    data: bytes
+    info: images.ImageInfo
+    model: str
+    note: str | None
+
+
+class LinkSigner:
+    """Signed, expiring download links for full images (only when a public URL is configured)."""
+
+    def __init__(self, public_url: str, secret: bytes) -> None:
+        self._public_url = public_url.rstrip("/")
+        self._secret = secret
+
+    def url(self, image: StoredImage) -> str:
+        expires = int(time.time() + max(0.0, image.expires_at - time.monotonic()))
+        return (
+            f"{self._public_url}/images/{image.handle}?exp={expires}&sig={self._sign(image.handle, expires)}"
+        )
+
+    def verify(self, handle: str, expires: str, signature: str) -> bool:
+        if not expires.isdigit() or int(expires) < time.time():
+            return False
+        return hmac.compare_digest(self._sign(handle, int(expires)), signature)
+
+    def _sign(self, handle: str, expires: int) -> str:
+        return hmac.new(self._secret, f"{handle}:{expires}".encode(), hashlib.sha256).hexdigest()
+
+
+def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route:
+    if masked:
+        if not settings.mask_model:
+            raise ToolError("Masked edits are not enabled on this server. Edit without a mask instead.")
+        return Route(settings.mask_model, _other(settings.mask_fallback_model, settings.mask_model))
+    primary = settings.high_quality_model if quality == "high" else settings.default_model
+    return Route(primary, _other(settings.fallback_model, primary))
+
+
+def _other(fallback: str | None, primary: str) -> str | None:
+    return fallback if fallback and fallback != primary else None
+
+
+class MediaService:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        store: ImageStore,
+        openwebui: OpenWebUI,
+        gateway: Gateway,
+        links: LinkSigner | None = None,
+    ) -> None:
+        self._settings = settings
+        self._store = store
+        self._openwebui = openwebui
+        self._gateway = gateway
+        self._links = links
+
+    @property
+    def store(self) -> ImageStore:
+        return self._store
+
+    async def generate(
+        self,
+        caller: Caller,
+        *,
+        prompt: str,
+        aspect: str | None = None,
+        quality: str | None = None,
+        reference_images: list[str] | None = None,
+    ) -> list[ContentBlock]:
+        prompt = _check_prompt(prompt)
+        size = ASPECT_SIZES.get(aspect) if aspect else None
+        if aspect and size is None:
+            raise ToolError(f"aspect must be one of {', '.join(ASPECT_SIZES)}")
+        refs = reference_images or []
+        self._check_count(len(refs))
+        references = await self._load_all(caller, [(ref, "reference_images") for ref in refs])
+        route = route_for(self._settings, quality=quality, masked=False)
+
+        if references:
+            inputs = await anyio.to_thread.run_sync(_gateway_inputs, references)
+
+            def call(model: str) -> Awaitable[bytes]:
+                return self._gateway.edit(
+                    model=model, prompt=prompt, images=inputs, mask=None, size=size, user=caller.user.id
+                )
+        else:
+
+            def call(model: str) -> Awaitable[bytes]:
+                return self._gateway.generate(model=model, prompt=prompt, size=size, user=caller.user.id)
+
+        result = await self._run("generate_image", route, call)
+        return await self._respond(caller, result, verb="Created")
+
+    async def edit(
+        self,
+        caller: Caller,
+        *,
+        prompt: str,
+        image: str,
+        reference_images: list[str] | None = None,
+        mask: str | None = None,
+    ) -> list[ContentBlock]:
+        prompt = _check_prompt(prompt)
+        if not image or not image.strip():
+            raise ToolError("image is required: a handle (img_...), `last`, or an Open WebUI file URL")
+        refs = reference_images or []
+        self._check_count(1 + len(refs))
+        route = route_for(self._settings, quality=None, masked=bool(mask))
+        loaded = await self._load_all(
+            caller,
+            [
+                (image, "image"),
+                *((ref, "reference_images") for ref in refs),
+                *([(mask, "mask")] if mask else []),
+            ],
+        )
+        base_and_refs = loaded[: 1 + len(refs)]
+        inputs = await anyio.to_thread.run_sync(_gateway_inputs, base_and_refs)
+        mask_png: bytes | None = None
+        if mask:
+            base = inputs[0]
+            info = await anyio.to_thread.run_sync(images.inspect, base.data)
+            try:
+                mask_png = await anyio.to_thread.run_sync(
+                    lambda: images.mask_for(loaded[-1], width=info.width, height=info.height)
+                )
+            except images.InvalidImageError as exc:
+                raise ToolError(f"mask: {exc}") from None
+
+        def call(model: str) -> Awaitable[bytes]:
+            return self._gateway.edit(
+                model=model, prompt=prompt, images=inputs, mask=mask_png, size=None, user=caller.user.id
+            )
+
+        result = await self._run("edit_image", route, call)
+        return await self._respond(caller, result, verb="Edited")
+
+    def _check_count(self, count: int) -> None:
+        if count > self._settings.max_input_images:
+            raise ToolError(f"Too many input images: at most {self._settings.max_input_images} per call.")
+
+    async def _load_all(self, caller: Caller, refs: list[tuple[str, str]]) -> list[bytes]:
+        """Load (reference, parameter name) pairs in order."""
+        return [await self._load(caller, ref, what) for ref, what in refs]
+
+    async def _load(self, caller: Caller, ref: str, what: str) -> bytes:
+        ref = (ref or "").strip()
+        if ref == "last":
+            stored = self._store.last(caller.scope)
+            if stored is None:
+                raise ToolError(
+                    "There is no earlier image from this server in this chat (or it has expired). "
+                    "Use an image handle or the file URL of an image in the chat."
+                )
+            return stored.data
+        if HANDLE.match(ref):
+            stored = self._store.get(caller.scope, ref)
+            if stored is None:
+                raise ToolError(
+                    f"Image {ref} is not available: it has expired or belongs to another chat. "
+                    "Ask the user to attach the image again, or use its file URL."
+                )
+            return stored.data
+        file_id = file_id_from_url(ref)
+        if file_id is None:
+            raise ToolError(
+                f"{what}: {ref[:80]!r} is not an image reference. Use a handle (img_...), `last`, "
+                "or an Open WebUI file URL (/api/v1/files/<id>/content)."
+            )
+        try:
+            data = await self._openwebui.fetch_file(caller.token, file_id)
+        except FileFetchError as exc:
+            raise ToolError(f"{what}: {exc}") from None
+        try:
+            await anyio.to_thread.run_sync(images.inspect, data)
+        except images.InvalidImageError as exc:
+            raise ToolError(f"{what}: file {file_id} is {exc}") from None
+        return data
+
+    async def _run(self, tool: str, route: Route, call: Callable[[str], Awaitable[bytes]]) -> ModelResult:
+        started = time.monotonic()
+        try:
+            data, info = await self._attempt(route.primary, call)
+            result = ModelResult(data, info, route.primary, None)
+        except GatewayError as first:
+            if route.fallback is None:
+                self._log(tool, route.primary, "failed", started, first)
+                raise ToolError(f"Image request failed: {route.primary}: {first.reason}") from None
+            try:
+                data, info = await self._attempt(route.fallback, call)
+            except GatewayError as second:
+                self._log(tool, route.fallback, "failed", started, second, first_failure=first)
+                raise ToolError(
+                    f"Image request failed: {route.primary}: {first.reason}; "
+                    f"fallback {route.fallback}: {second.reason}"
+                ) from None
+            note = f"fallback after {route.primary} failed: {first.reason}"
+            result = ModelResult(data, info, route.fallback, note)
+            self._log(tool, route.fallback, "ok", started, first_failure=first)
+            return result
+        self._log(tool, route.primary, "ok", started)
+        return result
+
+    async def _attempt(
+        self, model: str, call: Callable[[str], Awaitable[bytes]]
+    ) -> tuple[bytes, images.ImageInfo]:
+        data = await call(model)
+        try:
+            info = await anyio.to_thread.run_sync(images.inspect, data)
+        except images.InvalidImageError:
+            raise GatewayError("the model returned data that is not a readable image") from None
+        return data, info
+
+    async def _respond(self, caller: Caller, result: ModelResult, *, verb: str) -> list[ContentBlock]:
+        try:
+            stored = self._store.put(
+                caller.scope,
+                result.data,
+                mime_type=result.info.mime_type,
+                width=result.info.width,
+                height=result.info.height,
+                model=result.model,
+            )
+        except StoreFullError:
+            raise ToolError("The result image is too large to keep.") from None
+        small = await anyio.to_thread.run_sync(
+            lambda: images.preview(
+                result.data,
+                max_side=self._settings.preview_max_side,
+                max_bytes=self._settings.preview_max_bytes,
+            )
+        )
+        line = f"{verb} image {stored.handle} with {stored.model}"
+        if result.note:
+            line += f" ({result.note})"
+        line += "."
+        if small is None:
+            shown = images.EncodedImage(result.data, result.info.mime_type, stored.width, stored.height)
+        else:
+            shown = small
+            line += (
+                f" Showing a {small.width}x{small.height} preview of the"
+                f" {stored.width}x{stored.height} image; edits use the full image."
+            )
+            if self._links is not None:
+                line += f" Full image: {self._links.url(stored)}"
+        return [
+            ImageContent(type="image", data=base64.b64encode(shown.data).decode(), mime_type=shown.mime_type),
+            TextContent(type="text", text=line),
+        ]
+
+    @staticmethod
+    def _log(
+        tool: str,
+        model: str,
+        outcome: str,
+        started: float,
+        error: GatewayError | None = None,
+        *,
+        first_failure: GatewayError | None = None,
+    ) -> None:
+        logger.info(
+            "%s model=%s outcome=%s seconds=%.1f%s%s",
+            tool,
+            model,
+            outcome,
+            time.monotonic() - started,
+            f" error={error.reason!r}" if error else "",
+            f" after_primary_error={first_failure.reason!r}" if first_failure else "",
+        )
+
+
+def _check_prompt(prompt: str) -> str:
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise ToolError("prompt is required")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise ToolError(f"prompt is too long (at most {MAX_PROMPT_CHARS} characters)")
+    return prompt
+
+
+def _gateway_inputs(datas: list[bytes]) -> list[InputImage]:
+    converted = [images.for_gateway(data) for data in datas]
+    return [InputImage(image.data, image.mime_type) for image in converted]
