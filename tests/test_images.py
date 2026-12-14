@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+import io
+
+import pytest
+from PIL import Image
+
+from media_mcp import images
+from tests.stubs import mask_png, png
+
+
+def encode(image: Image.Image, fmt: str) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+def test_inspect():
+    info = images.inspect(png(30, 20))
+    assert (info.format, info.mime_type, info.width, info.height) == ("PNG", "image/png", 30, 20)
+
+
+@pytest.mark.parametrize("data", [b"", b"hello", png(10, 10)[:40]])
+def test_inspect_rejects_non_images(data):
+    with pytest.raises(images.InvalidImageError):
+        images.inspect(data)
+
+
+def test_for_gateway_keeps_png_and_converts_other_formats():
+    data = png(10, 10)
+    assert images.for_gateway(data).data == data
+    gif = encode(Image.new("P", (12, 8)), "GIF")
+    converted = images.for_gateway(gif)
+    assert converted.mime_type == "image/png"
+    assert images.inspect(converted.data).format == "PNG"
+
+
+def test_preview_keeps_transparency_as_png():
+    data = png(400, 100, alpha=True)
+    small = images.preview(data, max_side=100, max_bytes=1024 * 1024)
+    assert small is not None
+    assert (small.mime_type, small.width, small.height) == ("image/png", 100, 25)
+
+
+def test_no_preview_within_limits():
+    assert images.preview(png(100, 100), max_side=100, max_bytes=1024 * 1024) is None
+
+
+def test_mask_from_black_and_white():
+    mask = images.mask_for(mask_png(50, 20), width=100, height=40)
+    with Image.open(io.BytesIO(mask)) as image:
+        assert (image.mode, image.size) == ("RGBA", (100, 40))
+        assert image.getchannel("A").getpixel((5, 5)) == 0
+        assert image.getchannel("A").getpixel((95, 5)) == 255
+
+
+def test_mask_with_transparency_is_kept():
+    source = Image.new("RGBA", (10, 10), (255, 255, 255, 255))
+    source.paste((0, 0, 0, 0), (0, 0, 3, 10))
+    mask = images.mask_for(encode(source, "PNG"), width=10, height=10)
+    with Image.open(io.BytesIO(mask)) as image:
+        assert image.getchannel("A").getpixel((1, 5)) == 0
+        assert image.getchannel("A").getpixel((8, 5)) == 255

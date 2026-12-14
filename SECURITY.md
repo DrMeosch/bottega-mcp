@@ -1,0 +1,24 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub's private vulnerability reporting:
+open the repository's **Security** tab and choose **Report a vulnerability**.
+Do not open a public issue for a security problem.
+
+Please include what is affected, how to reproduce it, and the impact you expect.
+You will get an answer as soon as possible; fixes are released as a new container image.
+
+## Supported versions
+
+Only the latest image (`ghcr.io/drmeosch/media-mcp:latest`) receives fixes.
+
+## Security model in short
+
+- The server receives the signed-in user's Open WebUI token with every request (tool server auth
+  type `session`). It checks the token against Open WebUI, uses it only to read that user's files from
+  Open WebUI, never sends it anywhere else and never logs it.
+- It must run on an internal network next to Open WebUI, not exposed to the internet.
+- Images are kept in memory only, per user (and per chat), for a limited time.
+
+See the README's security notes for details.

@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import pathlib
+
+import pytest
+
+from media_mcp.config import ConfigError, Settings
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+MINIMAL = {
+    "MEDIA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
+    "MEDIA_MCP_DEFAULT_MODEL": "some-model",
+    "MEDIA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
+}
+
+
+def test_minimal_configuration():
+    settings = Settings.from_env(MINIMAL)
+    assert settings.gateway_url == "http://gateway:4000/v1"
+    assert settings.openwebui_url == "http://open-webui:8080"
+    assert settings.default_model == "some-model"
+    assert settings.high_quality_model == "some-model"
+    assert settings.mask_model is None
+    assert settings.fallback_model is None
+    assert settings.gateway_api_key is None
+    assert settings.public_url is None
+
+
+@pytest.mark.parametrize("name", sorted(MINIMAL))
+def test_required_settings(name):
+    env = {key: value for key, value in MINIMAL.items() if key != name}
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env(env)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MEDIA_MCP_GATEWAY_URL", "gateway:4000"),
+        ("MEDIA_MCP_PUBLIC_URL", "ftp://x"),
+        ("MEDIA_MCP_STORE_TTL_SECONDS", "soon"),
+        ("MEDIA_MCP_STORE_TTL_SECONDS", "0"),
+        ("MEDIA_MCP_PORT", "-1"),
+        ("MEDIA_MCP_CHAT_ID_HEADER", "X Chat"),
+        ("MEDIA_MCP_MAX_IMAGE_MB", "4096"),
+    ],
+)
+def test_invalid_values(name, value):
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env({**MINIMAL, name: value})
+
+
+def test_every_setting_is_read_and_documented():
+    env = {
+        **MINIMAL,
+        "MEDIA_MCP_GATEWAY_API_KEY": "dummy",
+        "MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS": "30",
+        "MEDIA_MCP_QUALITY_MODEL": "q",
+        "MEDIA_MCP_MASK_MODEL": "m",
+        "MEDIA_MCP_MASK_FALLBACK_MODEL": "mf",
+        "MEDIA_MCP_FALLBACK_MODEL": "f",
+        "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
+        "MEDIA_MCP_CHAT_ID_HEADER": "X-Chat",
+        "MEDIA_MCP_AUTH_CACHE_SECONDS": "0",
+        "MEDIA_MCP_STORE_TTL_SECONDS": "60",
+        "MEDIA_MCP_STORE_MAX_MB": "64",
+        "MEDIA_MCP_MAX_IMAGE_MB": "8",
+        "MEDIA_MCP_MAX_INPUT_IMAGES": "4",
+        "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
+        "MEDIA_MCP_PREVIEW_MAX_KB": "256",
+        "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
+        "MEDIA_MCP_LINK_SECRET": "dummy-secret",
+        "MEDIA_MCP_HOST": "127.0.0.1",
+        "MEDIA_MCP_PORT": "9000",
+        "MEDIA_MCP_LOG_LEVEL": "debug",
+    }
+    settings = Settings.from_env(env)
+    assert settings.gateway_timeout == 30
+    assert settings.high_quality_model == "q"
+    assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
+    assert settings.chat_id_header == "X-Chat"
+    assert settings.auth_cache_seconds == 0
+    assert settings.store_max_bytes == 64 * 1024 * 1024
+    assert settings.max_image_bytes == 8 * 1024 * 1024
+    assert settings.preview_max_bytes == 256 * 1024
+    assert settings.public_url == "https://media.example.org"
+    assert settings.port == 9000
+    assert settings.log_level == "DEBUG"
+    readme = (ROOT / "README.md").read_text()
+    for name in env:
+        assert f"`{name}`" in readme, f"{name} is not documented in the README"
+
+
+def test_secrets_are_not_in_the_repr():
+    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value"})
+    assert "dummy-key-value" not in repr(settings)
+
+
+def test_example_configuration_is_valid():
+    env: dict[str, str] = {}
+    for line in (ROOT / "examples" / "media-mcp.env").read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name, _, value = line.partition("=")
+            env[name] = value
+    assert all(name.startswith("MEDIA_MCP_") for name in env)
+    settings = Settings.from_env(env)
+    # the example routes every case to a model
+    assert settings.default_model
+    assert settings.quality_model
+    assert settings.mask_model

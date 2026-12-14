@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+
+# python:3.14-slim, pinned by digest (multi-arch index)
+ARG PYTHON_IMAGE=python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+
+FROM ${PYTHON_IMAGE} AS base
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PATH=/opt/venv/bin:$PATH
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin app
+
+# Runtime dependencies only, installed from pinned versions with verified hashes.
+FROM base AS deps
+COPY requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/venv \
+    && pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements.txt
+
+# Test image: the runtime dependencies plus pytest and ruff, with the tests. Not published.
+FROM base AS test
+COPY requirements-dev.txt /tmp/requirements-dev.txt
+RUN python -m venv /opt/venv \
+    && pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-dev.txt
+WORKDIR /src
+COPY pyproject.toml README.md ./
+COPY examples ./examples
+COPY src ./src
+COPY tests ./tests
+USER app
+ENV PYTHONPATH=/src/src:/src
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider"]
+
+FROM base AS runtime
+LABEL org.opencontainers.image.title="media-mcp" \
+      org.opencontainers.image.description="MCP server that generates and edits images through an OpenAI-compatible gateway, for Open WebUI" \
+      org.opencontainers.image.licenses="MIT"
+COPY --from=deps /opt/venv /opt/venv
+COPY src/media_mcp /app/media_mcp
+ENV PYTHONPATH=/app \
+    MEDIA_MCP_PORT=8000
+WORKDIR /app
+USER app
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --start-interval=2s --retries=3 \
+    CMD ["python", "-m", "media_mcp.healthcheck"]
+CMD ["python", "-m", "media_mcp"]
