@@ -197,8 +197,8 @@ per store directory.
 Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
 roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
 nonzero `MEDIA_MCP_STORE_MAX_MB` can impose an additional cap. When it is full, the oldest results are deleted
-even if they have not expired; a warning naming each one is logged when a new result makes room, but not when
-a lowered limit applies at startup. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
+even if they have not expired; a warning naming each one is logged. A new result is never refused because of the free-space reserve:
+if deleting results cannot restore it, the result is kept and a warning is logged. `0` turns the reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
 match the disk.
 
 ## Configuration
@@ -224,7 +224,7 @@ match the disk.
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
 | `MEDIA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
-| `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve kept on the store volume; the oldest results are deleted first when a new result would cross it. |
+| `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
 | `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |

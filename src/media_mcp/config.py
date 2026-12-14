@@ -99,7 +99,7 @@ class Settings:
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 0, minimum=0),
-            store_min_free_bytes=reader.megabytes("STORE_MIN_FREE_MB", 5120),
+            store_min_free_bytes=reader.megabytes("STORE_MIN_FREE_MB", 5120, minimum=0),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
             max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),

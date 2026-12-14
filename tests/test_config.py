@@ -26,11 +26,9 @@ def test_minimal_configuration():
     assert settings.video_model is None
     assert settings.video_fallback_model is None
     assert settings.gateway_api_key is None
-    assert settings.store_ttl_seconds > 0
-    assert settings.store_max_bytes >= 0
-    assert settings.store_min_free_bytes > 0
+    assert settings.store_ttl_seconds == 7 * 24 * 3600
     without_ttl = {k: v for k, v in vars(settings).items() if k != "store_ttl_seconds"}
-    assert Settings(**without_ttl).store_ttl_seconds > 0
+    assert Settings(**without_ttl).store_ttl_seconds == 7 * 24 * 3600
     assert settings.public_url is None
 
 
@@ -155,3 +153,8 @@ def test_example_configuration_is_valid():
     assert settings.quality_model
     assert settings.mask_model
     assert settings.video_model
+
+
+def test_free_space_reserve_can_be_turned_off():
+    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_STORE_MIN_FREE_MB": "0"})
+    assert settings.store_min_free_bytes == 0

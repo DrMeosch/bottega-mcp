@@ -189,21 +189,44 @@ def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, caplog
     assert "50 seconds" in record.getMessage()
 
 
-def test_free_space_reserve_evicts_old_results_and_logs_a_warning(directory, monkeypatch, caplog):
-    free = 1000
+def stub_free(monkeypatch, store, free):
+    monkeypatch.setattr(
+        "media_mcp.store.shutil.disk_usage", lambda _: type("Usage", (), {"free": free(store)})()
+    )
+
+
+def test_free_space_reserve_evicts_oldest_results_just_enough(directory, monkeypatch, caplog):
     store = new_store(directory, max_bytes=0, min_free_bytes=50)
     first = put(store, ALICE, 60)
-
-    def usage(_):
-        return type("Usage", (), {"free": free if len(store) else 160})()
-
-    monkeypatch.setattr("media_mcp.store.shutil.disk_usage", usage)
-    free = 40
+    second = put(store, ALICE, 60)
+    # Free space is 40 until the first result is gone, then 100: one deletion covers the shortfall of 10.
+    stub_free(monkeypatch, store, lambda s: 40 if s.get(ALICE, first.handle) else 100)
     with caplog.at_level("WARNING", logger="media_mcp.store"):
-        second = put(store, BOB, 60)
+        third = put(store, BOB, 60)
     assert store.get(ALICE, first.handle) is None
-    assert store.get(BOB, second.handle) == second
+    assert store.get(ALICE, second.handle) == second
+    assert store.get(BOB, third.handle) == third
     assert first.handle in caplog.text
+    assert "MEDIA_MCP_STORE_MAX_MB" not in caplog.text
+
+
+def test_free_space_reserve_that_deleting_cannot_restore_keeps_everything(directory, monkeypatch, caplog):
+    store = new_store(directory, max_bytes=0, min_free_bytes=1000)
+    kept = [put(store, ALICE, 60), put(store, BOB, 60)]
+    stub_free(monkeypatch, store, lambda s: 10)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        new = put(store, ALICE, 60)
+    assert all(store.get(entry.scope, entry.handle) == entry for entry in [*kept, new])
+    assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+
+
+def test_free_space_reserve_of_zero_is_off(directory, monkeypatch):
+    store = new_store(directory, max_bytes=0, min_free_bytes=0)
+    first = put(store, ALICE, 60)
+    stub_free(monkeypatch, store, lambda s: 0)
+    second = put(store, ALICE, 60)
+    assert store.get(ALICE, first.handle) == first
+    assert store.get(ALICE, second.handle) == second
 
 
 def test_a_result_larger_than_the_store_is_refused(directory):

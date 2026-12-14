@@ -145,24 +145,16 @@ class MediaStore:
     ) -> StoredMedia:
         """Store the complete file `temp` (from `temp_file`) as a new result: the file moves into place.
 
-        The oldest results are deleted to make room. StoreFullError when it is larger than the store or
-        the free-space reserve cannot be maintained.
+        The oldest results are deleted to make room. StoreFullError only when it is larger than the whole
+        store (an explicit size cap). The free-space reserve never refuses a result.
         """
         size = temp.stat().st_size
         if self._max_bytes and size > self._max_bytes:
             raise StoreFullError(f"{kind} is larger than the result store")
         self.expire()
-        while self._entries and self._space_needed(size):
-            oldest = self._entries[next(iter(self._entries))]
-            logger.warning(
-                "result store is full: deleting %s with %d seconds of retention left; "
-                "lower MEDIA_MCP_STORE_MIN_FREE_MB or raise MEDIA_MCP_STORE_MAX_MB",
-                oldest.handle,
-                max(0, round(oldest.expires_at - self._clock())),
-            )
-            self._drop(oldest.handle)
-        if self._space_needed(size):
-            raise StoreFullError("not enough free space for the result")
+        while self._max_bytes and self._bytes + size > self._max_bytes:
+            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
+        self._keep_reserve()
         handle = self._new_handle(kind)
         now = self._clock()
         entry = StoredMedia(
@@ -189,10 +181,39 @@ class MediaStore:
         self._index(entry)
         return entry
 
-    def _space_needed(self, size: int) -> bool:
-        if self._max_bytes and self._bytes + size > self._max_bytes:
-            return True
-        return bool(self._min_free_bytes and shutil.disk_usage(self._dir).free < self._min_free_bytes)
+    def _keep_reserve(self) -> None:
+        """Delete the oldest results to bring free space (it already counts the new file) up to the reserve.
+
+        Nothing is deleted when all kept results together cannot cover the shortfall: the new result is kept.
+        """
+        if not self._min_free_bytes:
+            return
+        free = shutil.disk_usage(self._dir).free
+        shortfall = self._min_free_bytes - free
+        if shortfall <= 0:
+            return
+        if shortfall > self._bytes:
+            logger.warning(
+                "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
+                "cannot fix it; keeping the new result",
+                free,
+                self._min_free_bytes,
+            )
+            return
+        while shortfall > 0:
+            first = self._entries[next(iter(self._entries))]
+            shortfall -= first.size
+            self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
+
+    def _evict_oldest(self, hint: str) -> None:
+        oldest = self._entries[next(iter(self._entries))]
+        logger.warning(
+            "result store is full: deleting %s with %d seconds of retention left; %s",
+            oldest.handle,
+            max(0, round(oldest.expires_at - self._clock())),
+            hint,
+        )
+        self._drop(oldest.handle)
 
     # --- reading ---------------------------------------------------------------------------------------
 
@@ -356,7 +377,7 @@ class MediaStore:
         self._sequence = max((entry.sequence for entry in kept), default=0)
         # A byte limit lowered since the results were made applies to them too.
         while self._max_bytes and self._bytes > self._max_bytes:
-            self._drop(next(iter(self._entries)))
+            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
         if self._entries:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)
 
