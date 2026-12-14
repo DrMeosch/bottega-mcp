@@ -234,7 +234,7 @@ class MediaStore:
         return key
 
     def _keep_key(self) -> None:
-        """Write the link key back when its file is gone, so results on disk keep the key that signs their links."""
+        """Write the link key back if its file is gone, so results on disk keep the key that signs them."""
         if self._key is not None and not (self._dir / LINK_KEY_FILE).exists():
             self._write_atomically(self._dir / LINK_KEY_FILE, self._key)
 
