@@ -226,6 +226,8 @@ class MediaService:
         aspect: str | None = None,
         seconds: int | None = None,
     ) -> list[ContentBlock]:
+        if self._links is None:
+            raise ToolError("Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
         route = video_route(self._settings)
         prompt = _check_prompt(prompt)
         size = VIDEO_SIZES.get(aspect) if aspect else None
@@ -265,13 +267,7 @@ class MediaService:
         if note:
             line += f" ({note})"
         line += "."
-        if self._links is None:
-            line += (
-                " The video can't be shown or downloaded: this server has no public URL configured"
-                " (MEDIA_MCP_PUBLIC_URL)."
-            )
-        else:
-            line += f" Video link for the user: {self._links.url(stored)}"
+        line += f" Video link for the user: {self._links.url(stored)}"
         return [TextContent(type="text", text=line)]
 
     def _check_count(self, count: int) -> None:

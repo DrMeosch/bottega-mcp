@@ -126,8 +126,8 @@ def test_every_mcp_method_needs_the_token(started):
     assert started.gateway.requests == []
 
 
-def test_valid_token_is_accepted(started):
-    client = started.client(ALICE_TOKEN)
+def test_valid_token_is_accepted(stack):
+    client = stack.start(public_url="https://media.example.org").client(ALICE_TOKEN)
     result = client.initialize()
     assert result["serverInfo"]["name"] == "media-mcp"
     assert {tool["name"] for tool in client.list_tools()} == {

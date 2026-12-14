@@ -12,7 +12,9 @@ from tests.stubs import ALICE_TOKEN
 
 
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
-def test_sdk_client(started, mode):
+def test_sdk_client(stack, mode):
+    started = stack.start(public_url="https://media.example.org")
+
     async def run() -> tuple[set[str], list[str], bool, list[str]]:
         headers = {"Authorization": f"Bearer {ALICE_TOKEN}", "X-OpenWebUI-Chat-Id": "chat-sdk"}
         async with (

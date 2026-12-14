@@ -81,8 +81,8 @@ or speech. To animate an image that is already in the chat, pass it as `image`: 
 recent image this tool server made in this chat, its handle (img_...), or the Open WebUI file URL of an \
 image the user attached (/api/v1/files/<id>/content). The clip then starts from that image.
 
-The video is not shown in the chat by itself. The text result names the video's handle (vid_...) and, \
-when the server has a public URL, a link to the video: give that link to the user as a markdown link. \
+The video is not shown in the chat by itself. The text result names the video's handle (vid_...) and \
+a link to the video: give that link to the user as a markdown link. \
 Videos cannot be passed to the image tools."""
 
 ImageRef = Annotated[
@@ -124,7 +124,10 @@ def create_app(settings: Settings) -> Starlette:
         links=links,
     )
 
-    instructions = INSTRUCTIONS + (VIDEO_INSTRUCTIONS if settings.video_model else "")
+    video_enabled = bool(settings.video_model and settings.public_url)
+    if settings.video_model and not settings.public_url:
+        logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
+    instructions = INSTRUCTIONS + (VIDEO_INSTRUCTIONS if video_enabled else "")
     mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     @mcp.tool(
@@ -175,7 +178,7 @@ def create_app(settings: Settings) -> Starlette:
             _caller(ctx), prompt=prompt, image=image, reference_images=reference_images, mask=mask
         )
 
-    if settings.video_model:
+    if video_enabled:
 
         @mcp.tool(
             name="generate_video",

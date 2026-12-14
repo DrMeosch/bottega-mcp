@@ -4,7 +4,9 @@
 
 Runs the MCP handshake, lists the tools, generates an image, edits it with `last`, and makes a masked
 edit of a file attached in the stub Open WebUI. When the server offers generate_video, it also makes a
-video from the last image. Exits non-zero on the first failure.
+video from the last image. The video step waits for the job to finish;
+start the server with MEDIA_MCP_VIDEO_POLL_SECONDS=1 to make it quick against the stubs.
+Exits non-zero on the first failure.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ def main() -> int:
     refused = httpx2.post(args.url + "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     check("request without a token is refused", refused.status_code == 401, f"HTTP {refused.status_code}")
 
-    client = McpClient(args.url, token=ALICE_TOKEN, chat_id="smoke-chat")
+    client = McpClient(args.url, token=ALICE_TOKEN, chat_id="smoke-chat", timeout=900)
     info = client.initialize()
     check("initialize", info["serverInfo"]["name"] == "media-mcp", info["protocolVersion"])
     names = sorted(tool["name"] for tool in client.list_tools())

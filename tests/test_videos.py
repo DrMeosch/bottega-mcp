@@ -23,6 +23,11 @@ PUBLIC_URL = "https://media.example.org"
 
 
 @pytest.fixture
+def started(stack):
+    return stack.start(public_url=PUBLIC_URL)
+
+
+@pytest.fixture
 def alice(started):
     client = started.client(ALICE_TOKEN, chat_id="chat-1")
     client.initialize()
@@ -105,12 +110,14 @@ def test_generate_creates_waits_and_downloads(started, alice):
     assert {call["video_id"] for call in [*statuses, content]} == {job_id}
 
 
-def test_without_a_public_url_the_result_says_the_video_cannot_be_shown(started, alice):
-    result = alice.call("generate_video", prompt="x")
-    assert not result.is_error
-    assert "can't be shown" in result.text
-    assert "MEDIA_MCP_PUBLIC_URL" in result.text
-    assert "http" not in result.text
+def test_without_a_public_url_video_generation_is_not_offered(stack, caplog):
+    with caplog.at_level("WARNING"):
+        stack.start(public_url=None)
+    client = stack.client(ALICE_TOKEN)
+    info = client.initialize()
+    assert "generate_video" not in {tool["name"] for tool in client.list_tools()}
+    assert "video" not in info.get("instructions", "").lower()
+    assert "MEDIA_MCP_PUBLIC_URL" in caplog.text
 
 
 @pytest.mark.parametrize(("aspect", "size"), [("16:9", "1280x720"), ("9:16", "720x1280")])
@@ -231,7 +238,7 @@ def test_failure_falls_back_once_and_says_so(started, alice, behaviour, reason):
 
 
 def test_a_job_that_never_finishes_times_out(stack):
-    stack.start(video_timeout=0.5)
+    stack.start(public_url=PUBLIC_URL, video_timeout=0.5)
     stack.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
     result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
     assert not result.is_error, result.text
@@ -260,7 +267,7 @@ def test_both_failing_is_an_error_naming_both(started, alice):
 
 @pytest.mark.parametrize("fallback", [None, "video-default"])
 def test_no_fallback_when_none_is_configured(stack, fallback):
-    stack.start(video_fallback_model=fallback)
+    stack.start(public_url=PUBLIC_URL, video_fallback_model=fallback)
     stack.gateway.behaviours["video-default"] = Behaviour(mode="failed")
     result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
     assert result.is_error
@@ -269,7 +276,7 @@ def test_no_fallback_when_none_is_configured(stack, fallback):
 
 
 def test_the_image_fallback_is_never_used_for_videos(stack):
-    stack.start(video_fallback_model=None)
+    stack.start(public_url=PUBLIC_URL, video_fallback_model=None)
     stack.gateway.behaviours["video-default"] = Behaviour(mode="http", status=402)
     result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
     assert result.is_error
@@ -278,7 +285,7 @@ def test_the_image_fallback_is_never_used_for_videos(stack):
 
 
 def test_gateway_auth_errors_are_not_echoed(stack):
-    stack.start(gateway_api_key="wrong-key", video_fallback_model=None)
+    stack.start(public_url=PUBLIC_URL, gateway_api_key="wrong-key", video_fallback_model=None)
     result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
     assert result.is_error
     assert "HTTP 401" in result.text
@@ -305,7 +312,7 @@ def test_callers_without_a_valid_token_are_refused(started, token):
 
 
 def test_a_video_over_the_size_limit_is_refused(stack):
-    stack.start(max_video_bytes=2048)
+    stack.start(public_url=PUBLIC_URL, max_video_bytes=2048)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=4096)
     stack.gateway.behaviours["video-fallback"] = Behaviour(video_bytes=2048)
     result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
@@ -316,7 +323,7 @@ def test_a_video_over_the_size_limit_is_refused(stack):
 
 def test_a_video_larger_than_the_store_is_not_kept(stack):
     # Only reachable when the store is smaller than the video limit; the configuration refuses that.
-    stack.start(store_max_bytes=1024, max_video_bytes=4096, video_fallback_model=None)
+    stack.start(public_url=PUBLIC_URL, store_max_bytes=1024, max_video_bytes=4096, video_fallback_model=None)
     result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
     assert result.is_error
     assert "too large to keep" in result.text

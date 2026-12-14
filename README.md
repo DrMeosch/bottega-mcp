@@ -43,7 +43,7 @@ Changes an image that is already in the chat.
 ### `generate_video(prompt, image?, aspect?, seconds?)`
 
 Creates a short video clip from a description, optionally starting from an image. Offered only when
-`MEDIA_MCP_VIDEO_MODEL` is set.
+`MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_PUBLIC_URL` are both set.
 
 | Argument | Meaning |
 |---|---|
@@ -85,13 +85,12 @@ The full image stays in the store under its handle, and edits always use the ful
 `MEDIA_MCP_PUBLIC_URL` is set, the line also carries a signed, expiring download link to the full image.
 
 A video result is one line of text, without an image: Open WebUI cannot show a video from a tool result.
-When `MEDIA_MCP_PUBLIC_URL` is set, the line carries a signed, expiring link to the video, which the
-chat model gives to the user; the link plays the video in the browser. Without a public URL, the line
-says that the video can't be shown or downloaded.
+The line carries a signed, expiring link to the video, which the chat model gives to the user; the
+link plays the video in the browser. Without a public URL the tool is not offered, and the server
+logs a warning at startup.
 
 ```
 Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
-Created video vid_5c2e9a71f0 with model-v. The video can't be shown or downloaded: this server has no public URL configured (MEDIA_MCP_PUBLIC_URL).
 ```
 
 ## Routing
@@ -103,7 +102,7 @@ All model names come from configuration:
 | no mask | `MEDIA_MCP_DEFAULT_MODEL` | `MEDIA_MCP_FALLBACK_MODEL` |
 | `quality: high` | `MEDIA_MCP_QUALITY_MODEL` (or the default model when unset) | `MEDIA_MCP_FALLBACK_MODEL` |
 | with a mask | `MEDIA_MCP_MASK_MODEL` (masked edits are refused when unset) | `MEDIA_MCP_MASK_FALLBACK_MODEL` |
-| video | `MEDIA_MCP_VIDEO_MODEL` (the video tool is not offered when unset) | `MEDIA_MCP_VIDEO_FALLBACK_MODEL` |
+| video | `MEDIA_MCP_VIDEO_MODEL` (the video tool is not offered when unset, or without `MEDIA_MCP_PUBLIC_URL`) | `MEDIA_MCP_VIDEO_FALLBACK_MODEL` |
 
 A request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
 result, or a result that is not a readable image (for videos: a failed job, no video after
@@ -139,8 +138,8 @@ started twice for one model.
 6. With video generation: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice
    that when the fallback runs). Open WebUI stops a tool call after `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER`
    seconds (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset; no limit when neither is set), so set it
-   longer than that, and allow it in any proxy between Open WebUI and this server. Set
-   `MEDIA_MCP_PUBLIC_URL` so that users get a link to the video.
+   longer than that, and allow it in any proxy between Open WebUI and this server. `MEDIA_MCP_PUBLIC_URL`
+   must be set too, or the video tool is not offered.
 
 ## Run
 
@@ -167,7 +166,7 @@ results are kept in that process's memory.
 | `MEDIA_MCP_MASK_MODEL` | none | Mask-capable model for masked edits. Without it, masked edits are refused. |
 | `MEDIA_MCP_MASK_FALLBACK_MODEL` | none | Fallback for masked edits. |
 | `MEDIA_MCP_FALLBACK_MODEL` | none | Fallback for requests without a mask. |
-| `MEDIA_MCP_VIDEO_MODEL` | none | Video model. Without it, the `generate_video` tool is not offered. |
+| `MEDIA_MCP_VIDEO_MODEL` | none | Video model. The `generate_video` tool is offered only when this and `MEDIA_MCP_PUBLIC_URL` are set. |
 | `MEDIA_MCP_VIDEO_FALLBACK_MODEL` | none | Fallback for videos. |
 | `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` | `600` | Longest time one model may take for a video: start, wait and download. |
 | `MEDIA_MCP_VIDEO_POLL_SECONDS` | `10` | How often a video job's status is checked. |
@@ -181,7 +180,7 @@ results are kept in that process's memory.
 | `MEDIA_MCP_MAX_VIDEO_MB` | `64` | Largest result video. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
-| `MEDIA_MCP_PUBLIC_URL` | none | URL at which browsers reach this server. Enables download links to full images and videos. |
+| `MEDIA_MCP_PUBLIC_URL` | none | URL at which browsers reach this server. Enables download links to full images and videos; required for `generate_video`. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
