@@ -214,7 +214,7 @@ server per store directory.
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
-| `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours); expired files are deleted. |
+| `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
 | `MEDIA_MCP_STORE_MAX_MB` | `4096` | Disk limit of the result files; the oldest results are deleted first. A video that is still downloading counts once it is complete. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
@@ -247,12 +247,13 @@ server per store directory.
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them.
-- **No long-term data.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
+- **Retention.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
   chat, type, size, model, expiry) and the link signing key, all readable by the server's user only. They
-  are bounded in total size and kept until they expire, also across a restart, and deleted when they expire
-  or are evicted; a result that expired while the server was stopped is deleted at the next startup. Anyone
-  who can read the directory can read the results and make download links, so keep its volume private to
-  the server.
+  are bounded in total size. Results are kept on disk for the retention period (7 days by default), across
+  restarts, and deleted when they
+  expire or are evicted; a result that expired while the server was stopped is deleted at the next startup.
+  Anyone who can read the directory can read the results and make download links, so keep its volume private
+  to the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.
