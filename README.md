@@ -206,7 +206,7 @@ shutdown it deletes its own.
 | `MEDIA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
-| `MEDIA_MCP_STORE_DIR` | `media-mcp` in the system's temporary directory (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
+| `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours); expired files are deleted. |
 | `MEDIA_MCP_STORE_MAX_MB` | `4096` | Disk limit of the result files; the oldest results are deleted first. A video that is still downloading counts once it is complete. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |

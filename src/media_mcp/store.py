@@ -106,6 +106,7 @@ class MediaStore:
 
         Pass it to `add` once it is complete. Whatever is not added is deleted when the block ends.
         """
+        self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         while True:
             path = self._dir / f"{secrets.token_hex(8)}.part"
             try:

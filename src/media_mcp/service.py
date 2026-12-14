@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -24,6 +25,17 @@ from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
 from .store import MediaStore, Scope, StoredMedia, StoreFullError
 
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _disk_errors(tool: str) -> Iterator[None]:
+    """Report a failure to write a result to the store as a tool error with a reason."""
+    try:
+        yield
+    except OSError as exc:
+        logger.error("tool=%s outcome=failed store_error=%s", tool, exc)
+        raise ToolError("The server could not store the result (the disk may be full).") from None
+
 
 Aspect = Literal["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"]
 Quality = Literal["standard", "high"]
@@ -245,7 +257,7 @@ class MediaService:
             )
             start = InputImage(frame.data, frame.mime_type)
 
-        with self._store.temp_file() as destination:
+        with _disk_errors("generate_video"), self._store.temp_file() as destination:
 
             async def call(model: str) -> Video:
                 try:
@@ -262,7 +274,8 @@ class MediaService:
                     )
                 except GatewayError:
                     # Free the disk a failed download used while the fallback runs.
-                    os.truncate(destination, 0)
+                    with contextlib.suppress(OSError):
+                        os.truncate(destination, 0)
                     raise
 
             video, model, note = await self._run("generate_video", "Video", route, call)
@@ -376,7 +389,7 @@ class MediaService:
         return data, info
 
     async def _respond(self, caller: Caller, result: ModelResult, *, verb: str) -> list[ContentBlock]:
-        with self._store.temp_file() as temp:
+        with _disk_errors("respond"), self._store.temp_file() as temp:
             await anyio.to_thread.run_sync(temp.write_bytes, result.data)
             try:
                 stored = self._store.add(

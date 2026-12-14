@@ -147,3 +147,21 @@ def test_leftovers_are_deleted_at_startup(stack):
     assert files(stack) == {}
     result = stack.client(ALICE_TOKEN).call("edit_image", prompt="x", image="img_0123456789")
     assert result.is_error
+
+
+def test_a_missing_store_directory_is_created_again(linked):
+    alice = linked.client(ALICE_TOKEN)
+    linked.store_dir.rmdir()
+    result = alice.call("generate_image", prompt="x")
+    assert not result.is_error, result.text
+    assert stat.S_IMODE(linked.store_dir.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("tool", ["generate_image", "generate_video"])
+def test_a_store_that_cannot_be_written_is_a_clear_tool_error(linked, tool):
+    alice = linked.client(ALICE_TOKEN)
+    linked.store_dir.rmdir()
+    linked.store_dir.write_bytes(b"not a directory")
+    result = alice.call(tool, prompt="x")
+    assert result.is_error
+    assert "could not store the result" in result.text

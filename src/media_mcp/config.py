@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import re
-import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -20,8 +19,8 @@ class ConfigError(ValueError):
 
 
 def default_store_dir() -> str:
-    """The store directory when none is configured: media-mcp in the system's temporary directory."""
-    return os.path.join(tempfile.gettempdir(), "media-mcp")
+    """The store directory when none is configured: on disk (/var/tmp is not a tmpfs, which is memory)."""
+    return "/var/tmp/media-mcp"  # noqa: S108 - the store checks that it owns the directory
 
 
 @dataclass(frozen=True, kw_only=True)

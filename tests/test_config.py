@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pathlib
-import tempfile
 
 import pytest
 
@@ -69,9 +68,9 @@ def test_one_result_must_fit_in_the_store(name):
     assert Settings.from_env({**fitting, name: "64"})
 
 
-def test_the_store_directory_defaults_to_the_temporary_directory():
+def test_the_store_directory_defaults_to_a_disk_backed_directory():
     settings = Settings.from_env(MINIMAL)
-    assert pathlib.Path(settings.store_dir).parent == pathlib.Path(tempfile.gettempdir())
+    assert pathlib.Path(settings.store_dir) == pathlib.Path("/var/tmp/media-mcp")  # noqa: S108
 
 
 def test_every_setting_is_read_and_documented():
