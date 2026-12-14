@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+import tempfile
 
 import pytest
 
@@ -44,8 +45,7 @@ def test_required_settings(name):
         ("MEDIA_MCP_STORE_TTL_SECONDS", "soon"),
         ("MEDIA_MCP_STORE_TTL_SECONDS", "0"),
         ("MEDIA_MCP_PORT", "-1"),
-        ("MEDIA_MCP_MAX_IMAGE_MB", "4096"),
-        ("MEDIA_MCP_MAX_VIDEO_MB", "4096"),
+        ("MEDIA_MCP_STORE_DIR", "relative/store"),
         ("MEDIA_MCP_VIDEO_TIMEOUT_SECONDS", "0"),
         ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
         ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
@@ -54,6 +54,24 @@ def test_required_settings(name):
 def test_invalid_values(name, value):
     with pytest.raises(ConfigError, match=name):
         Settings.from_env({**MINIMAL, name: value})
+
+
+@pytest.mark.parametrize("name", ["MEDIA_MCP_MAX_IMAGE_MB", "MEDIA_MCP_MAX_VIDEO_MB"])
+def test_one_result_must_fit_in_the_store(name):
+    fitting = {
+        **MINIMAL,
+        "MEDIA_MCP_STORE_MAX_MB": "64",
+        "MEDIA_MCP_MAX_IMAGE_MB": "8",
+        "MEDIA_MCP_MAX_VIDEO_MB": "8",
+    }
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env({**fitting, name: "65"})
+    assert Settings.from_env({**fitting, name: "64"})
+
+
+def test_the_store_directory_defaults_to_the_temporary_directory():
+    settings = Settings.from_env(MINIMAL)
+    assert pathlib.Path(settings.store_dir).parent == pathlib.Path(tempfile.gettempdir())
 
 
 def test_every_setting_is_read_and_documented():
@@ -71,6 +89,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_VIDEO_POLL_SECONDS": "5",
         "MEDIA_MCP_VIDEO_MAX_SECONDS": "12",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
+        "MEDIA_MCP_STORE_DIR": "/srv/media-store",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
         "MEDIA_MCP_MAX_IMAGE_MB": "8",
@@ -86,6 +105,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.gateway_timeout == 30
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
+    assert settings.store_dir == "/srv/media-store"
     assert settings.store_max_bytes == 64 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024
     assert (settings.video_model, settings.video_fallback_model) == ("v", "vf")

@@ -22,12 +22,12 @@ SNAKE_CASE = re.compile(r"`([a-z]+(?:_[a-z]+)+)`")
 
 
 @pytest.fixture(scope="module")
-def tools(servers, stub_urls) -> dict[str, dict]:
+def tools(servers, stub_urls, tmp_path_factory) -> dict[str, dict]:
     """Every tool of a server with all of them enabled (video included)."""
     openwebui, openwebui_url, gateway, gateway_url = stub_urls
     openwebui.reset()
     gateway.reset()
-    stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers)
+    stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers, tmp_path_factory.mktemp("store"))
     stack.start(public_url="https://media.example.org")
     try:
         client = stack.client(ALICE_TOKEN)

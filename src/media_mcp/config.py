@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -16,6 +17,11 @@ PREFIX = "MEDIA_MCP_"
 
 class ConfigError(ValueError):
     """A required setting is missing or a value is invalid."""
+
+
+def default_store_dir() -> str:
+    """The store directory when none is configured: media-mcp in the system's temporary directory."""
+    return os.path.join(tempfile.gettempdir(), "media-mcp")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -43,12 +49,13 @@ class Settings:
     openwebui_url: str
     openwebui_timeout: float = 30.0
 
-    # Result store
+    # Result store: one file per result in store_dir, store_max_bytes of files at most
+    store_dir: str = field(default_factory=default_store_dir)
     store_ttl_seconds: float = 6 * 3600.0
-    store_max_bytes: int = 512 * 1024 * 1024
+    store_max_bytes: int = 4096 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
     max_input_images: int = 14
-    max_video_bytes: int = 64 * 1024 * 1024
+    max_video_bytes: int = 1024 * 1024 * 1024
 
     # Preview returned to the chat when the full image is large
     preview_max_side: int = 1024
@@ -85,17 +92,20 @@ class Settings:
             video_max_seconds=int(reader.number("VIDEO_MAX_SECONDS", 8, minimum=1)),
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
+            store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 6 * 3600.0),
-            store_max_bytes=reader.megabytes("STORE_MAX_MB", 512),
+            store_max_bytes=reader.megabytes("STORE_MAX_MB", 4096),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
-            max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 64),
+            max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
             preview_max_bytes=int(reader.number("PREVIEW_MAX_KB", 768, minimum=16) * 1024),
             public_url=reader.url("PUBLIC_URL"),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
+        if not os.path.isabs(settings.store_dir):
+            raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
         if settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
         if settings.max_video_bytes > settings.store_max_bytes:

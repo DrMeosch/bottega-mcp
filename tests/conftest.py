@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import pathlib
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -20,6 +21,7 @@ class Stack:
     gateway: GatewayStub
     gateway_url: str
     servers: ServerThread
+    store_dir: pathlib.Path
     url: str = ""
     settings: Settings | None = None
     _server: object = None
@@ -41,6 +43,7 @@ class Stack:
             "video_poll_interval": 0.01,
             "video_timeout": 10.0,
             "openwebui_url": self.openwebui_url,
+            "store_dir": str(self.store_dir),
             # Results are shown in full unless a test lowers these.
             "preview_max_side": 4096,
             "preview_max_bytes": 64 * 1024 * 1024,
@@ -82,11 +85,13 @@ def stub_urls(servers: ServerThread) -> Iterator[tuple[OpenWebUIStub, str, Gatew
 
 
 @pytest.fixture
-def stack(servers: ServerThread, stub_urls: tuple[OpenWebUIStub, str, GatewayStub, str]) -> Iterator[Stack]:
+def stack(
+    servers: ServerThread, stub_urls: tuple[OpenWebUIStub, str, GatewayStub, str], tmp_path: pathlib.Path
+) -> Iterator[Stack]:
     openwebui, openwebui_url, gateway, gateway_url = stub_urls
     openwebui.reset()
     gateway.reset()
-    stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers)
+    stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers, tmp_path / "store")
     yield stack
     stack.stop()
 

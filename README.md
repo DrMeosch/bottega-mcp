@@ -14,7 +14,8 @@ mask-capable model, and fall back to a second model when the first one fails.
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
   Open WebUI API keys (`sk-...`) are not.
-- State: results (images and videos) live in memory for a limited time. Nothing is written to disk.
+- State: results (images and videos) are kept as files in a temporary directory (`MEDIA_MCP_STORE_DIR`) for a
+  limited time; memory holds only their index. Results do not survive a restart.
 
 ## Tools
 
@@ -156,6 +157,11 @@ started twice for one model.
    seconds (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset; no limit when neither is set), so set it
    longer than that, and allow it in any proxy between Open WebUI and this server. `MEDIA_MCP_PUBLIC_URL`
    must be set too, or the video tool is not offered.
+7. For download links (`MEDIA_MCP_PUBLIC_URL`): give this server's `/images/` an address on a reverse proxy
+   that the user's browser reaches, for example the proxy in front of Open WebUI, and set
+   `MEDIA_MCP_PUBLIC_URL` to it. With a host name (`https://media.example.org`) the proxy forwards
+   `/images/...` as it is; with a path (`https://chat.example.org/media`) it forwards
+   `/media/images/...` as `/images/...`. The address does not need to be reachable from the internet.
 
 ## Run
 
@@ -163,12 +169,23 @@ started twice for one model.
 docker run -d --name media-mcp --network <open-webui-network> \
   --env-file media-mcp.env \
   -e MEDIA_MCP_GATEWAY_API_KEY \
+  -v media-mcp-store:/var/cache/media-mcp \
   ghcr.io/drmeosch/media-mcp:latest
 ```
 
 [`examples/media-mcp.env`](examples/media-mcp.env) is an example configuration. The image runs as a
-non-root user, listens on port 8000 and has a health check (`GET /healthz`). Run one process per store:
-results are kept in that process's memory.
+non-root user, listens on port 8000 and has a health check (`GET /healthz`).
+
+Results are files in `MEDIA_MCP_STORE_DIR`, which the image sets to `/var/cache/media-mcp`, a directory
+that belongs to the image's user. Mount a volume there (as above) so that results go to the host's disk
+rather than the container's writable layer; do not mount a `tmpfs`, which is memory. A video is streamed
+to its file as it downloads, and download links are read from the file, so a result never has to fit in
+memory. Files are readable by the server's user only. The directory must belong to that user; the server
+creates it (owner-only) when it is missing.
+
+Run one process per store directory: the process keeps the index of its results in memory, and at startup
+it deletes the result files an earlier process left in the directory (other files are left alone). On
+shutdown it deletes its own.
 
 ## Configuration
 
@@ -189,14 +206,15 @@ results are kept in that process's memory.
 | `MEDIA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
-| `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours). |
-| `MEDIA_MCP_STORE_MAX_MB` | `512` | Memory limit of the result store; the oldest results are dropped first. |
+| `MEDIA_MCP_STORE_DIR` | `media-mcp` in the system's temporary directory (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
+| `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours); expired files are deleted. |
+| `MEDIA_MCP_STORE_MAX_MB` | `4096` | Disk limit of the result files; the oldest results are deleted first. A video that is still downloading counts once it is complete. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
-| `MEDIA_MCP_MAX_VIDEO_MB` | `64` | Largest result video. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
+| `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
-| `MEDIA_MCP_PUBLIC_URL` | none | URL at which browsers reach this server. Enables download links to full images and videos; required for `generate_video`. |
+| `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -212,17 +230,19 @@ results are kept in that process's memory.
   pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). The token is used
   only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
   anywhere else, never logs it and keeps no copy of it.
-- **Keep the server on an internal network.** It should be reachable by Open WebUI only, not from the
-  internet. If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` through your reverse proxy (it
-  serves the download links of both images and videos, with byte ranges so that browsers can seek in a
-  video).
+- **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
+  If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
+  proxy (it serves the download links of both images and videos, with byte ranges so that browsers can
+  seek in a video). That address does not need to be reachable from the internet.
 - **Download links are bearer links.** Anyone with a link can download that image or video until it
   expires (at most `MEDIA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them.
-- **No long-term data.** Images and videos are held in memory, bounded in size and time, and lost on
-  restart. Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
+- **No long-term data.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, readable by the server's
+  user only, bounded in total size and deleted when they expire, when they are evicted, on shutdown, and
+  at the next startup if the process stopped without cleaning up. They are not available after a restart.
+  Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.
 
