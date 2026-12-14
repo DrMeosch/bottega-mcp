@@ -26,6 +26,9 @@ def test_minimal_configuration():
     assert settings.video_model is None
     assert settings.video_fallback_model is None
     assert settings.gateway_api_key is None
+    assert settings.store_ttl_seconds == 7 * 24 * 3600
+    assert settings.store_max_bytes > 0
+    assert Settings(**{**vars(settings)}).store_ttl_seconds == 7 * 24 * 3600
     assert settings.public_url is None
 
 

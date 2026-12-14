@@ -53,7 +53,7 @@ class Settings:
     # Result store: one file per result in store_dir, store_max_bytes of files at most
     store_dir: str = field(default_factory=default_store_dir)
     store_ttl_seconds: float = 604800.0
-    store_max_bytes: int = 4096 * 1024 * 1024
+    store_max_bytes: int = 20480 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
     max_input_images: int = 14
     max_video_bytes: int = 1024 * 1024 * 1024
@@ -97,7 +97,7 @@ class Settings:
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
-            store_max_bytes=reader.megabytes("STORE_MAX_MB", 4096),
+            store_max_bytes=reader.megabytes("STORE_MAX_MB", 20480),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
             max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),

@@ -165,6 +165,18 @@ def test_oldest_entries_are_evicted_to_stay_within_the_byte_limit(directory):
     assert sum((directory / handle).stat().st_size for handle in (second.handle, third.handle)) <= 100
 
 
+def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, caplog):
+    clock = Clock()
+    store = new_store(directory, max_bytes=100, clock=clock)
+    first = put(store, ALICE, 60)
+    clock.now += 10
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        put(store, ALICE, 60)
+    [record] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert first.handle in record.getMessage()
+    assert "50 seconds" in record.getMessage()
+
+
 def test_a_result_larger_than_the_store_is_refused(directory):
     store = new_store(directory, max_bytes=100)
     kept = put(store, BOB, 50)

@@ -149,7 +149,14 @@ class MediaStore:
             raise StoreFullError(f"{kind} is larger than the result store")
         self.expire()
         while self._bytes + size > self._max_bytes:
-            self._drop(next(iter(self._entries)))
+            oldest = self._entries[next(iter(self._entries))]
+            logger.warning(
+                "result store is full: deleting %s with %d seconds of retention left; "
+                "raise MEDIA_MCP_STORE_MAX_MB or lower MEDIA_MCP_STORE_TTL_SECONDS",
+                oldest.handle,
+                max(0, round(oldest.expires_at - self._clock())),
+            )
+            self._drop(oldest.handle)
         handle = self._new_handle(kind)
         now = self._clock()
         entry = StoredMedia(
