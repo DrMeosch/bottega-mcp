@@ -195,8 +195,8 @@ server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNI
 server per store directory.
 
 Sizing: the store needs roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default).
-When it is full, the oldest results are deleted even if they have not expired, and a warning naming each one
-is logged. Lower the TTL, or raise `MEDIA_MCP_STORE_MAX_MB` to match the disk.
+When it is full, the oldest results are deleted even if they have not expired; a warning naming each one is
+logged when a new result makes room, but not when a lowered limit applies at startup. Lower the TTL, or raise `MEDIA_MCP_STORE_MAX_MB` to match the disk.
 
 ## Configuration
 
@@ -254,8 +254,7 @@ is logged. Lower the TTL, or raise `MEDIA_MCP_STORE_MAX_MB` to match the disk.
 - **Retention.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
   chat, type, size, model, expiry) and the link signing key, all readable by the server's user only. They
   are bounded in total size. Results are kept on disk for the retention period (7 days by default), across
-  restarts, and deleted when they
-  expire or are evicted; a result that expired while the server was stopped is deleted at the next startup.
+  restarts, and deleted when they expire or are evicted; a result that expired while the server was stopped is deleted at the next startup.
   Anyone who can read the directory can read the results and make download links, so keep its volume private
   to the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
