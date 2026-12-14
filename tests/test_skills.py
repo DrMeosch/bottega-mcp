@@ -25,6 +25,8 @@ SNAKE_CASE = re.compile(r"`([a-z]+(?:_[a-z]+)+)`")
 def tools(servers, stub_urls) -> dict[str, dict]:
     """Every tool of a server with all of them enabled (video included)."""
     openwebui, openwebui_url, gateway, gateway_url = stub_urls
+    openwebui.reset()
+    gateway.reset()
     stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers)
     stack.start(public_url="https://media.example.org")
     try:
@@ -73,7 +75,8 @@ def test_skill_front_matter(path: Path):
     assert set(fields) == {"name", "description"}
     assert fields["name"] == path.parent.name
     assert SKILL_NAME.fullmatch(fields["name"])
-    assert fields["description"].startswith("Use when ")
+    assert len(fields["name"]) <= 64
+    assert 0 < len(fields["description"]) <= 1024
 
 
 @pytest.mark.parametrize("path", SKILL_FILES, ids=lambda path: path.parent.name)
