@@ -6,12 +6,19 @@ Model names have no defaults in code: the deployment chooses them.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+logger = logging.getLogger(__name__)
+
 PREFIX = "MEDIA_MCP_"
+# The largest image shown in the chat. A tool answer is one SSE event, and Open WebUI's MCP client
+# rejects an event over 1 MiB. Base64 grows the image by 4/3, so 700 KiB of image is about 933 KiB,
+# which leaves room for the JSON-RPC envelope and the text parts.
+MAX_PREVIEW_BYTES = 700 * 1024
 # A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
 MIN_LINK_KEY_CHARS = 32
 
@@ -60,7 +67,7 @@ class Settings:
 
     # Preview returned to the chat when the full image is large
     preview_max_side: int = 1024
-    preview_max_bytes: int = 768 * 1024
+    preview_max_bytes: int = MAX_PREVIEW_BYTES
 
     # Optional download links to full images and to videos, signed with this key (made and kept in
     # store_dir when unset)
@@ -70,6 +77,15 @@ class Settings:
     # Server
     port: int = 8000
     log_level: str = "INFO"
+
+    def __post_init__(self) -> None:
+        if self.preview_max_bytes > MAX_PREVIEW_BYTES:
+            logger.warning(
+                "%sPREVIEW_MAX_KB is too large for a tool answer to fit in one SSE event; using %d",
+                PREFIX,
+                MAX_PREVIEW_BYTES // 1024,
+            )
+            object.__setattr__(self, "preview_max_bytes", MAX_PREVIEW_BYTES)
 
     @property
     def high_quality_model(self) -> str:
@@ -102,7 +118,9 @@ class Settings:
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
             max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
-            preview_max_bytes=int(reader.number("PREVIEW_MAX_KB", 768, minimum=16) * 1024),
+            preview_max_bytes=int(
+                reader.number("PREVIEW_MAX_KB", MAX_PREVIEW_BYTES / 1024, minimum=16) * 1024
+            ),
             public_url=reader.url("PUBLIC_URL"),
             link_signing_key=reader.text("LINK_SIGNING_KEY"),
             port=int(reader.number("PORT", 8000, minimum=1)),

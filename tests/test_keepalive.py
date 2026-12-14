@@ -58,7 +58,7 @@ def test_open_webuis_client_gets_the_result_of_a_long_call(slow, mode):
         async with (
             httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=READ_TIMEOUT)) as http,
             Client(
-                streamable_http_client(slow.url + "/mcp", http_client=http, max_sse_event_size=None),
+                streamable_http_client(slow.url + "/mcp", http_client=http),
                 mode=mode,
                 read_timeout_seconds=30,
             ) as client,
@@ -71,6 +71,28 @@ def test_open_webuis_client_gets_the_result_of_a_long_call(slow, mode):
     is_error, kinds = anyio.run(run)
     assert not is_error
     assert kinds == ["image", "text"]
+
+
+def test_a_near_limit_image_arrives_through_the_sse_event_limit(stack, monkeypatch):
+    """The answer with the largest shown image still fits the client's default 1 MiB SSE event limit."""
+    monkeypatch.setattr(EventSourceResponse, "DEFAULT_PING_INTERVAL", 0.5)
+    started = stack.start(preview_max_side=4096, preview_max_bytes=64 * 1024 * 1024)
+    started.gateway.behaviours["model-default"] = Behaviour(size=(1100, 1100), noise=True)
+
+    async def run() -> tuple[bool, list[str], int]:
+        headers = {"Authorization": f"Bearer {ALICE_TOKEN}"}
+        async with (
+            httpx2.AsyncClient(headers=headers) as http,
+            Client(streamable_http_client(started.url + "/mcp", http_client=http), mode="legacy") as client,
+        ):
+            result = await client.call_tool("generate_image", {"prompt": "x"})
+            size = len(result.content[0].data)
+            return bool(result.is_error), [item.type for item in result.content], size
+
+    is_error, kinds, size = anyio.run(run)
+    assert not is_error
+    assert kinds == ["image", "text"]
+    assert size > 512 * 1024
 
 
 def test_keep_alive_comes_well_within_open_webuis_read_timeout():
