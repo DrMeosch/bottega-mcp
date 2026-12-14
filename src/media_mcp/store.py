@@ -98,11 +98,12 @@ class MediaStore:
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
         self._clock = clock
-        # In expiry order, which is also age order: every result gets the same TTL.
+        # In creation order (the persisted sequence), which is the eviction order.
         self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
         self._last: dict[tuple[Scope, Kind], str] = {}
         self._bytes = 0
         self._sequence = 0
+        self._key: bytes | None = None
         self._load()
 
     @property
@@ -121,6 +122,7 @@ class MediaStore:
         Pass it to `add` once it is complete. Whatever is not added is deleted when the block ends.
         """
         _open_directory(self._dir)
+        self._keep_key()
         path = _create_exclusive(self._dir)
         try:
             yield path
@@ -216,6 +218,7 @@ class MediaStore:
             with _open_no_follow(path) as file:
                 key = file.read(LINK_KEY_BYTES + 1)
             if len(key) == LINK_KEY_BYTES:
+                self._key = key
                 return key
             logger.warning("%s is damaged; download links made before are no longer valid", LINK_KEY_FILE)
         except FileNotFoundError:
@@ -227,18 +230,22 @@ class MediaStore:
             self._write_atomically(path, key)
         except OSError as exc:
             raise StoreDirectoryError(f"{path}: {exc.strerror or exc}") from None
+        self._key = key
         return key
+
+    def _keep_key(self) -> None:
+        """Write the link key back when its file is gone, so results on disk keep the key that signs their links."""
+        if self._key is not None and not (self._dir / LINK_KEY_FILE).exists():
+            self._write_atomically(self._dir / LINK_KEY_FILE, self._key)
 
     # --- housekeeping ----------------------------------------------------------------------------------
 
     def expire(self) -> None:
         """Delete the results whose time is up."""
         now = self._clock()
-        while self._entries:
-            handle, entry = next(iter(self._entries.items()))
-            if entry.expires_at > now:
-                break
-            self._drop(handle)
+        for handle, entry in list(self._entries.items()):
+            if entry.expires_at <= now:
+                self._drop(handle)
 
     def _live(self, handle: str) -> StoredMedia | None:
         entry = self._entries.get(handle)
@@ -322,7 +329,7 @@ class MediaStore:
                     self._remove(name, handle)
                 else:
                     kept.append(entry)
-        for entry in sorted(kept, key=lambda entry: (entry.expires_at, entry.sequence)):
+        for entry in sorted(kept, key=lambda entry: entry.sequence):
             self._index(entry)
         # `last` is the most recently made result of each scope and kind.
         self._last = {}

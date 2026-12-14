@@ -281,6 +281,39 @@ def test_a_lower_byte_limit_evicts_the_oldest_kept_results(directory):
     assert store.size_bytes == 80
 
 
+def test_eviction_after_a_restart_follows_creation_order_when_the_clock_stepped_back(directory):
+    clock = Clock()
+    old = new_store(directory, max_bytes=100, clock=clock)
+    first = put(old, ALICE, 40)
+    clock.now -= 10
+    second = put(old, BOB, 40)
+    store = reopen(directory, max_bytes=100, clock=clock)
+    third = put(store, ALICE, 40)
+    assert store.get(ALICE, first.handle) is None
+    assert files(directory) == stored(second, third)
+
+
+def test_expire_deletes_a_result_that_is_older_in_time_but_newer_in_creation(directory):
+    clock = Clock()
+    store = new_store(directory, clock=clock)
+    first = put(store, ALICE)
+    clock.now -= 30
+    second = put(store, BOB)
+    clock.now = first.created_at + 70
+    assert second.expires_at < clock.now < first.expires_at + 100
+    clock.now = second.expires_at + 1
+    store.expire()
+    assert files(directory) == stored(first)
+
+
+def test_the_link_key_file_is_written_back_when_a_result_is_stored(directory):
+    store = new_store(directory)
+    key = store.link_key()
+    (directory / "link-signing.key").unlink()
+    put(store, ALICE)
+    assert reopen(directory).link_key() == key
+
+
 def test_a_result_written_after_a_restart_keeps_the_others(directory):
     clock = Clock()
     image = put(new_store(directory, clock=clock), ALICE)
