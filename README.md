@@ -9,7 +9,9 @@ returns the image into the chat (or a link to the video), and gives the result a
 turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
 mask-capable model, and fall back to a second model when the first one fails.
 
-- Transport: MCP Streamable HTTP at `/mcp` (stateless; JSON responses).
+- Transport: MCP Streamable HTTP at `/mcp` (stateless; SSE responses with keep-alive). A call is answered
+  as an SSE stream that sends a keep-alive comment every 15 seconds until the result is ready (with
+  protocol version 2026-07-28, a call that ends within 15 seconds is answered with plain JSON).
 - Auth: Open WebUI tool server auth type **session**. The user's own Open WebUI token is checked on every
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
@@ -153,11 +155,15 @@ started twice for one model.
    (`X-OpenWebUI-Chat-Id`). Handles and `last` are then scoped per chat instead of per user.
 5. Consider turning off Open WebUI's built-in image generation for those models, so the chat model sees
    one set of image tools.
-6. With video generation: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice
-   that when the fallback runs). Open WebUI stops a tool call after `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER`
-   seconds (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset; no limit when neither is set), so set it
-   longer than that, and allow it in any proxy between Open WebUI and this server. `MEDIA_MCP_PUBLIC_URL`
-   must be set too, or the video tool is not offered.
+6. Long calls: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice that when the
+   fallback runs), and an image call up to `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` (also twice with the
+   fallback). Open WebUI's MCP client gives up only after 300 seconds without any data, and the keep-alive
+   comments of the answer stream reset that wait, so Open WebUI keeps the call open as long as the call
+   runs. `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER` (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset) does not
+   lengthen that wait: when set, it limits the whole tool call, so leave both unset or set it longer than
+   the longest call. A proxy between Open WebUI and this server must pass streamed responses through
+   without buffering them and must not cut a response that stays open this long. For video generation,
+   `MEDIA_MCP_PUBLIC_URL` must be set too, or the video tool is not offered.
 7. For download links (`MEDIA_MCP_PUBLIC_URL`): give this server's `/images/` an address on a reverse proxy
    that the user's browser reaches, for example the proxy in front of Open WebUI, and set
    `MEDIA_MCP_PUBLIC_URL` to it. With a host name (`https://media.example.org`) the proxy forwards
