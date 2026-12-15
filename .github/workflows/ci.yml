@@ -17,6 +17,23 @@ jobs:
     name: lint and test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # A disposable database for the tests that need one (each test uses a schema of its own).
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+        env:
+          POSTGRES_USER: media
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: media
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U media"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      MEDIA_MCP_TEST_DATABASE_URL: postgresql://media:test-only-password@127.0.0.1:5432/media
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,19 +69,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Start a disposable database
+        run: |
+          docker network create media-mcp-ci
+          docker run -d --name media-mcp-db --network media-mcp-ci \
+            -e POSTGRES_USER=media -e POSTGRES_PASSWORD=test-only-password -e POSTGRES_DB=media \
+            postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
       - name: Run the test suite in the test image
         run: |
           docker build --target test -t media-mcp-test .
-          docker run --rm media-mcp-test
+          docker run --rm --network media-mcp-ci -e CI=1 \
+            -e MEDIA_MCP_TEST_DATABASE_URL=postgresql://media:test-only-password@media-mcp-db:5432/media \
+            media-mcp-test
       - name: Build the runtime image and check its health
         run: |
           docker build --target runtime -t media-mcp .
-          docker run -d --name media-mcp-check \
+          docker run -d --name media-mcp-check --network media-mcp-ci \
             -e MEDIA_MCP_GATEWAY_URL=http://127.0.0.1:9/v1 \
             -e MEDIA_MCP_DEFAULT_MODEL=check \
             -e MEDIA_MCP_OPENWEBUI_URL=http://127.0.0.1:9 \
+            -e MEDIA_MCP_DATABASE_URL=postgresql://media:test-only-password@media-mcp-db:5432/media \
             media-mcp
-          for _ in $(seq 30); do
+          for _ in $(seq 60); do
             status=$(docker inspect --format '{{.State.Health.Status}}' media-mcp-check)
             [ "$status" = healthy ] && break
             sleep 2

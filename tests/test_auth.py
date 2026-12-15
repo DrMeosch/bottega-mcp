@@ -118,6 +118,9 @@ def test_api_keys_are_refused_without_a_call_to_open_webui(started):
     assert started.openwebui.requests == []
 
 
+JOB_TOOLS = {"check_job", "cancel_job", "list_jobs", "delete_jobs", "list_results"}
+
+
 def test_every_mcp_method_needs_the_token(started):
     client = started.client(None)
     for method in ("initialize", "tools/list", "tools/call"):
@@ -134,6 +137,7 @@ def test_valid_token_is_accepted(stack):
         "generate_image",
         "edit_image",
         "generate_video",
+        *JOB_TOOLS,
     }
 
 

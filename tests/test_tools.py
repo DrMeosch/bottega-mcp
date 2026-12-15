@@ -23,9 +23,21 @@ def test_tool_list_describes_when_to_use_each_tool(alice):
     assert "last" in edit["description"]
     assert "/api/v1/files/" in edit["description"]
     assert generate["inputSchema"]["required"] == ["prompt"]
-    assert set(generate["inputSchema"]["properties"]) == {"prompt", "aspect", "quality", "reference_images"}
+    assert set(generate["inputSchema"]["properties"]) == {
+        "prompt",
+        "aspect",
+        "quality",
+        "reference_images",
+        "background",
+    }
     assert sorted(edit["inputSchema"]["required"]) == ["image", "prompt"]
-    assert set(edit["inputSchema"]["properties"]) == {"prompt", "image", "reference_images", "mask"}
+    assert set(edit["inputSchema"]["properties"]) == {
+        "prompt",
+        "image",
+        "reference_images",
+        "mask",
+        "background",
+    }
     for tool in (generate, edit):
         assert "ctx" not in tool["inputSchema"]["properties"]
         assert "outputSchema" not in tool

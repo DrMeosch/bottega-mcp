@@ -233,6 +233,10 @@ class Behaviour:
     chunked: bool = False
     # Image requests: seconds the stub waits before it answers.
     delay: float = 0.0
+    # Video jobs: seconds after the start before the job can complete (besides `polls`).
+    seconds: float = 0.0
+    # What the call cost, sent in LiteLLM's cost header (None: no header).
+    cost: str | None = None
 
 
 def mp4(size: int, model: str = "") -> bytes:
@@ -251,6 +255,7 @@ class VideoJob:
     status: str = "queued"
     # Bytes of the video that were handed to the connection.
     sent: int = 0
+    started: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -290,6 +295,7 @@ class GatewayStub:
                 "headers": dict(request.headers),
                 "raw": raw,
             }
+            self.requests.append(record)
             await asyncio.sleep(self.behaviours.get(str(body.get("model")), Behaviour()).delay)
             return self._answer(request, record, default_size=_parse_size(body.get("size")) or (256, 256))
 
@@ -312,6 +318,7 @@ class GatewayStub:
                 "headers": dict(request.headers),
                 "raw": raw,
             }
+            self.requests.append(record)
             return self._answer(request, record, default_size=sizes[0] if sizes else (256, 256))
 
         async def create_video(request: Request) -> Response:
@@ -347,7 +354,7 @@ class GatewayStub:
             # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
             video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
             self.jobs[video_id] = VideoJob(model, behaviour)
-            return JSONResponse(self._video_object(video_id))
+            return JSONResponse(self._video_object(video_id), headers=_cost_header(behaviour))
 
         async def video_status(request: Request) -> Response:
             video_id = request.path_params["video_id"]
@@ -366,7 +373,8 @@ class GatewayStub:
             if job.behaviour.mode == "failed":
                 job.status = "failed"
             elif job.behaviour.mode != "stuck":
-                job.status = "completed" if job.polls > job.behaviour.polls else "in_progress"
+                due = time.monotonic() - job.started >= job.behaviour.seconds
+                job.status = "completed" if job.polls > job.behaviour.polls and due else "in_progress"
             return JSONResponse(self._video_object(video_id))
 
         async def video_content(request: Request) -> Response:
@@ -434,7 +442,6 @@ class GatewayStub:
     def _answer(
         self, request: Request, record: dict[str, object], *, default_size: tuple[int, int]
     ) -> Response:
-        self.requests.append(record)
         if (refused := self._refused(request)) is not None:
             return refused
         model = str(record["model"])
@@ -449,7 +456,14 @@ class GatewayStub:
         if behaviour.as_url:
             return JSONResponse({"created": 0, "data": [{"url": "https://images.example.org/result.png"}]})
         data = noisy_png(width, height) if behaviour.noise else png(width, height, _color_for(model))
-        return JSONResponse({"created": 0, "data": [{"b64_json": base64.b64encode(data).decode()}]})
+        return JSONResponse(
+            {"created": 0, "data": [{"b64_json": base64.b64encode(data).decode()}]},
+            headers=_cost_header(behaviour),
+        )
+
+
+def _cost_header(behaviour: Behaviour) -> dict[str, str]:
+    return {} if behaviour.cost is None else {"x-litellm-response-cost": behaviour.cost}
 
 
 def _failure(model: str, status: int) -> Response:
@@ -513,13 +527,24 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--openwebui-port", type=int, default=8081)
     parser.add_argument("--gateway-port", type=int, default=8082)
+    parser.add_argument(
+        "--slow-video",
+        action="append",
+        default=[],
+        metavar="MODEL=SECONDS",
+        help="Video jobs of MODEL complete only after SECONDS (repeatable)",
+    )
     args = parser.parse_args()
     openwebui, gateway = OpenWebUIStub(), GatewayStub()
+    openwebui_app, gateway_app = openwebui.app(), gateway.app()
+    for item in args.slow_video:
+        model, _, seconds = item.partition("=")
+        gateway.behaviours[model] = Behaviour(seconds=float(seconds))
 
     async def serve() -> None:
         servers = [
-            uvicorn.Server(uvicorn.Config(openwebui.app(), host=args.host, port=args.openwebui_port)),
-            uvicorn.Server(uvicorn.Config(gateway.app(), host=args.host, port=args.gateway_port)),
+            uvicorn.Server(uvicorn.Config(openwebui_app, host=args.host, port=args.openwebui_port)),
+            uvicorn.Server(uvicorn.Config(gateway_app, host=args.host, port=args.gateway_port)),
         ]
         await asyncio.gather(*(server.serve() for server in servers))
 

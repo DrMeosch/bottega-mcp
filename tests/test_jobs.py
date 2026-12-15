@@ -1,0 +1,719 @@
+"""Jobs: every tool call is a job that outlives its request, can be checked, listed, cancelled and deleted,
+and a video the model already makes is finished after a restart of the server."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import re
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+from decimal import Decimal
+from typing import Any
+
+import httpx2
+import psycopg
+import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+from media_mcp import jobs
+from media_mcp.db import UNAVAILABLE, Database
+from media_mcp.jobs import JobRunner
+from tests.mcp_client import McpClient, ToolResult
+from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, TEST_GATEWAY_KEY, Behaviour
+
+PUBLIC_URL = "https://media.example.org"
+JOB_ID = re.compile(r"\bjob_[A-Za-z0-9_-]{22}\b")
+VIDEO_HANDLE = re.compile(r"\bvid_[0-9a-f]{10}\b")
+
+
+@pytest.fixture
+def started(stack):
+    return stack.start(public_url=PUBLIC_URL)
+
+
+@pytest.fixture
+def alice(started):
+    return connect(started, ALICE_TOKEN, chat_id="chat-1")
+
+
+@pytest.fixture
+def bob(started):
+    return connect(started, BOB_TOKEN)
+
+
+def connect(stack, token: str, chat_id: str | None = None) -> McpClient:
+    client = stack.client(token, chat_id=chat_id)
+    client.initialize()
+    return client
+
+
+def job_of(result: ToolResult) -> str:
+    match = JOB_ID.search(result.text)
+    assert match, result.text
+    return match.group(0)
+
+
+def error_of(result: ToolResult) -> str:
+    """The message of a tool error, without the SDK's "Error executing tool" prefix."""
+    assert result.is_error, result.text
+    return re.sub(r"^Error executing tool \w+: ", "", result.text)
+
+
+def listed(client: McpClient, tool: str, **arguments: Any) -> dict[str, Any]:
+    result = client.call(tool, **arguments)
+    assert not result.is_error, result.text
+    return json.loads(result.text)
+
+
+def query(stack, sql: str, *params: object) -> list[tuple[Any, ...]]:
+    with psycopg.connect(stack.database_url, autocommit=True) as connection:
+        cursor = connection.execute(sql, params)
+        return cursor.fetchall() if cursor.description else []
+
+
+def job_row(stack, job_id: str) -> dict[str, Any]:
+    with psycopg.connect(stack.database_url) as connection:
+        cursor = connection.execute("SELECT * FROM job WHERE id = %s", (job_id,))
+        row = cursor.fetchone()
+        assert row is not None, job_id
+        return dict(zip([column.name for column in cursor.description or []], row, strict=True))
+
+
+def eventually[T](check: Callable[[], T], seconds: float = 15) -> T:
+    deadline = time.monotonic() + seconds
+    while True:
+        value = check()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError(f"not within {seconds} seconds: {value!r}")
+        time.sleep(0.05)
+
+
+def video_started(stack, job_id: str) -> str:
+    """Wait until the job recorded the gateway's video id, and return it."""
+    return eventually(lambda: job_row(stack, job_id)["gateway_video_id"])
+
+
+# --- waiting and answering ----------------------------------------------------------------------------------
+
+
+def test_a_call_answers_with_its_result_and_is_recorded_as_a_job(started, alice):
+    result = alice.call("generate_image", prompt="a lighthouse at dusk")
+    assert not result.is_error, result.text
+    assert len(result.images) == 1
+    page = listed(alice, "list_jobs")
+    assert page["next_before"] is None
+    [item] = page["jobs"]
+    assert JOB_ID.fullmatch(item["job_id"])
+    assert item["tool"] == "generate_image"
+    assert item["state"] == "succeeded"
+    assert item["result"] == result.handle
+    assert item["prompt"] == "a lighthouse at dusk"
+    assert item["chat_id"] == "chat-1"
+    assert item["finished_at"] >= item["created_at"]
+
+
+def test_background_answers_with_a_job_id_and_check_job_with_the_same_result(started, alice):
+    direct = alice.call("generate_image", prompt="a red kite", aspect="16:9")
+    started_job = alice.call("generate_image", prompt="a red kite", aspect="16:9", background=True)
+    assert not started_job.is_error, started_job.text
+    assert not started_job.images
+    job_id = job_of(started_job)
+    assert "check_job" in started_job.text
+
+    checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not checked.is_error, checked.text
+    assert checked.content[0]["text"] == f"Job {job_id} (generate_image) succeeded."
+    # Then what the call itself answers: the picture, and the line with its handle.
+    assert [item["type"] for item in checked.content[1:]] == [item["type"] for item in direct.content]
+    assert checked.image_size() == direct.image_size()
+    assert checked.handle != direct.handle
+    assert checked.content[-1]["text"] == direct.content[-1]["text"].replace(direct.handle, checked.handle)
+    # A result made in the background is `last` like any other.
+    edited = alice.call("edit_image", prompt="add a moon", image="last")
+    assert not edited.is_error, edited.text
+    [(arguments,)] = query(started, "SELECT arguments FROM job WHERE tool = 'edit_image'")
+    assert arguments["image"] == checked.handle
+
+
+def test_a_call_longer_than_the_job_wait_answers_with_its_job_id(stack):
+    started = stack.start(job_wait_seconds=0)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=1)
+    alice = connect(started, ALICE_TOKEN)
+    result = alice.call("generate_image", prompt="a slow lighthouse")
+    assert not result.is_error, result.text
+    assert not result.images
+    job_id = job_of(result)
+    assert "still running" in result.text
+    assert "check_job" in result.text
+
+    early = alice.call("check_job", job_id=job_id, wait_seconds=0)
+    assert not early.is_error, early.text
+    assert early.text == f"Job {job_id} (generate_image) running. Check again in a minute."
+    done = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not done.is_error, done.text
+    assert len(done.images) == 1
+
+
+def test_a_failed_job_reports_its_error_through_check_job(started, alice):
+    for model in ("model-default", "model-fallback"):
+        started.gateway.behaviours[model] = Behaviour(mode="http", status=500)
+    direct = alice.call("generate_image", prompt="a lighthouse")
+    assert direct.is_error
+
+    job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
+    checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert error_of(checked) == f"Job {job_id} (generate_image) failed: {error_of(direct)}"
+    [failed, _] = listed(alice, "list_jobs", state="failed")["jobs"]
+    assert failed["job_id"] == job_id
+    assert failed["error"] == error_of(direct)
+    assert "result" not in failed
+
+
+def test_a_call_that_is_refused_before_it_starts_is_no_job(started, alice):
+    result = alice.call("edit_image", prompt="add a moon", image="last")
+    assert result.is_error
+    assert listed(alice, "list_jobs")["jobs"] == []
+
+
+def test_a_job_records_its_arguments_without_image_bytes_or_tokens(started, alice):
+    first = alice.call("generate_image", prompt="a boat")
+    result = alice.call(
+        "edit_image",
+        prompt="make it blue",
+        image=f"/api/v1/files/{ALICE_FILE}/content",
+        reference_images=["last"],
+    )
+    assert not result.is_error, result.text
+    [(arguments,)] = query(started, "SELECT arguments FROM job WHERE tool = 'edit_image'")
+    assert arguments == {
+        "prompt": "make it blue",
+        "image": f"file:{ALICE_FILE}",
+        "reference_images": [first.handle],
+    }
+    assert ALICE_TOKEN not in json.dumps(arguments)
+
+
+def test_the_cost_the_gateway_reports_is_recorded(started, alice):
+    started.gateway.behaviours["model-default"] = Behaviour(cost="0.04")
+    started.gateway.behaviours["video-default"] = Behaviour(cost="0.5")
+    image = alice.call("generate_image", prompt="a lighthouse")
+    plain = alice.call("generate_image", prompt="a lighthouse", quality="high")
+    video = alice.call("generate_video", prompt="waves")
+    assert not video.is_error, video.text
+    costs = dict(query(started, "SELECT handle, cost FROM result"))
+    video_handle = VIDEO_HANDLE.search(video.text)
+    assert video_handle
+    assert costs == {image.handle: Decimal("0.04"), plain.handle: None, video_handle.group(0): Decimal("0.5")}
+
+
+# --- jobs are the user's own --------------------------------------------------------------------------------
+
+
+def test_jobs_are_private_to_their_user(started, alice, bob):
+    job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
+    assert not alice.call("check_job", job_id=job_id, wait_seconds=30).is_error
+
+    for tool, arguments in (
+        ("check_job", {"job_id": job_id}),
+        ("cancel_job", {"job_id": job_id}),
+    ):
+        result = bob.call(tool, **arguments)
+        assert error_of(result) == f"You have no job {job_id}: the id is wrong, or the job was deleted."
+    assert bob.call("delete_jobs", job_ids=[job_id]).text == "Deleted 0 jobs."
+    assert listed(bob, "list_jobs")["jobs"] == []
+    assert listed(bob, "list_results")["results"] == []
+    assert [item["job_id"] for item in listed(alice, "list_jobs")["jobs"]] == [job_id]
+
+
+@pytest.mark.parametrize("tool", ["check_job", "cancel_job"])
+def test_a_malformed_job_id_is_explained(started, alice, tool):
+    result = alice.call(tool, job_id="img_0123456789")
+    assert "is not a job id" in error_of(result)
+
+
+# --- cancelling ---------------------------------------------------------------------------------------------
+
+
+def test_cancelling_a_video_the_model_already_makes(started, alice):
+    started.gateway.behaviours["video-default"] = Behaviour(seconds=60)
+    job_id = job_of(alice.call("generate_video", prompt="waves", background=True))
+    video_started(started, job_id)
+
+    cancelled = alice.call("cancel_job", job_id=job_id)
+    assert not cancelled.is_error, cancelled.text
+    assert cancelled.text == (
+        f"Cancelled job {job_id} (generate_video). "
+        "The model had already started the video, so it may still be billed."
+    )
+    checked = alice.call("check_job", job_id=job_id)
+    assert checked.text == f"Job {job_id} (generate_video) cancelled."
+    polls = len(started.gateway.video_calls("status"))
+    time.sleep(0.3)
+    assert len(started.gateway.video_calls("status")) == polls
+    assert len(started.gateway.video_calls("create")) == 1
+    again = alice.call("cancel_job", job_id=job_id)
+    assert again.text == f"Job {job_id} (generate_video) had already ended: cancelled. Nothing was cancelled."
+    assert listed(alice, "list_results")["results"] == []
+
+
+def test_cancelling_an_image_call(started, alice):
+    started.gateway.behaviours["model-default"] = Behaviour(delay=30)
+    job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
+    eventually(lambda: started.gateway.calls("/v1/images/generations"))
+    cancelled = alice.call("cancel_job", job_id=job_id)
+    assert cancelled.text == f"Cancelled job {job_id} (generate_image)."
+    assert job_row(started, job_id)["state"] == "cancelled"
+
+
+# --- listing and deleting -----------------------------------------------------------------------------------
+
+
+def test_list_jobs_pages_newest_first_and_filters_by_state(started, alice):
+    ids = [job_of(alice.call("generate_image", prompt=f"picture {n}", background=True)) for n in range(5)]
+    for job_id in ids:
+        assert not alice.call("check_job", job_id=job_id, wait_seconds=30).is_error
+
+    seen: list[str] = []
+    before = None
+    while True:
+        page = listed(alice, "list_jobs", limit=2, **({"before": before} if before else {}))
+        seen += [item["job_id"] for item in page["jobs"]]
+        before = page["next_before"]
+        if before is None:
+            break
+    assert seen == ids[::-1]
+    assert len(listed(alice, "list_jobs", state="succeeded", limit=100)["jobs"]) == 5
+    assert listed(alice, "list_jobs", state="running")["jobs"] == []
+
+
+def test_delete_jobs_by_id_and_by_age_keeps_running_jobs(started, alice):
+    done = [job_of(alice.call("generate_image", prompt=f"picture {n}", background=True)) for n in range(3)]
+    for job_id in done:
+        alice.call("check_job", job_id=job_id, wait_seconds=30)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=30)
+    running = job_of(alice.call("generate_image", prompt="slow", background=True))
+
+    result = alice.call("delete_jobs", job_ids=[done[0], running])
+    assert result.text == f"Deleted 1 job. Still running, so kept (cancel them first): {running}."
+    assert alice.call("check_job", job_id=done[0]).is_error
+
+    # Finished an hour ago or earlier: none of them.
+    assert alice.call("delete_jobs", finished_older_than_hours=1).text == "Deleted 0 jobs."
+    assert alice.call("delete_jobs", finished_older_than_hours=0).text == "Deleted 2 jobs."
+    assert [item["job_id"] for item in listed(alice, "list_jobs")["jobs"]] == [running]
+    # The results stay: deleting a job deletes only its record.
+    assert len(listed(alice, "list_results")["results"]) == 3
+    assert alice.call("delete_jobs").is_error
+    alice.call("cancel_job", job_id=running)
+
+
+# --- list_results -------------------------------------------------------------------------------------------
+
+
+def test_list_results_shows_earlier_images_and_videos(started, alice, bob):
+    long_prompt = "a lighthouse " * 40
+    image = alice.call("generate_image", prompt=long_prompt)
+    video = alice.call("generate_video", prompt="waves")
+    assert not video.is_error, video.text
+    bob.call("generate_image", prompt="bob's picture")
+
+    items = listed(alice, "list_results")["results"]
+    assert [item["kind"] for item in items] == ["video", "image"]
+    newest, oldest = items
+    assert newest["handle"] == VIDEO_HANDLE.search(video.text).group(0)  # type: ignore[union-attr]
+    assert newest["prompt"] == "waves"
+    assert newest["model"] == "video-default"
+    assert oldest["handle"] == image.handle
+    assert oldest["model"] == "model-default"
+    assert oldest["prompt"].endswith("...")
+    assert long_prompt.startswith(oldest["prompt"].removesuffix("..."))
+    assert len(oldest["prompt"]) < len(long_prompt)
+    for item in items:
+        assert item["expired"] is False
+        assert item["created_at"] < item["expires_at"]
+        path = item["link"].removeprefix(PUBLIC_URL)
+        assert path.startswith(f"/images/{item['handle']}?")
+        assert httpx2.get(started.url + path).status_code == 200
+
+    assert [item["kind"] for item in listed(alice, "list_results", kind="image")["results"]] == ["image"]
+    first = listed(alice, "list_results", limit=1)
+    assert first["next_before"] == newest["handle"]
+    rest = listed(alice, "list_results", limit=1, before=first["next_before"])
+    assert [item["handle"] for item in rest["results"]] == [image.handle]
+    assert listed(alice, "list_results", before=image.handle)["results"] == []
+
+
+def test_list_results_keeps_expired_results_without_a_link(stack):
+    started = stack.start(public_url=PUBLIC_URL, store_ttl_seconds=1)
+    alice = connect(started, ALICE_TOKEN)
+    image = alice.call("generate_image", prompt="a lighthouse")
+    time.sleep(1.2)
+    [item] = listed(alice, "list_results")["results"]
+    assert item["handle"] == image.handle
+    assert item["expired"] is True
+    assert "link" not in item
+    gone = alice.call("edit_image", prompt="add a moon", image=image.handle)
+    assert gone.is_error
+
+
+def test_list_results_without_a_public_url_has_no_links(stack):
+    started = stack.start()
+    alice = connect(started, ALICE_TOKEN)
+    alice.call("generate_image", prompt="a lighthouse")
+    [item] = listed(alice, "list_results")["results"]
+    assert "link" not in item
+    assert item["expired"] is False
+
+
+# --- a client that goes away, a restart ---------------------------------------------------------------------
+
+
+def test_a_client_that_goes_away_does_not_stop_its_call(started):
+    started.gateway.behaviours["model-default"] = Behaviour(delay=2)
+    impatient = McpClient(started.url, token=ALICE_TOKEN, timeout=0.5)
+    try:
+        with pytest.raises(httpx2.TimeoutException):
+            impatient.call("generate_image", prompt="a lighthouse")
+    finally:
+        impatient.close()
+
+    alice = connect(started, ALICE_TOKEN)
+    [running] = listed(alice, "list_jobs", state="running")["jobs"]
+    checked = alice.call("check_job", job_id=running["job_id"], wait_seconds=30)
+    assert not checked.is_error, checked.text
+    assert len(checked.images) == 1
+    assert [item["handle"] for item in listed(alice, "list_results")["results"]] == [checked.handle]
+
+
+def test_a_video_running_at_a_restart_is_finished_by_the_next_start(started, alice):
+    started.gateway.behaviours["video-default"] = Behaviour(seconds=2)
+    job_id = job_of(alice.call("generate_video", prompt="waves", background=True))
+    video_id = video_started(started, job_id)
+
+    begun = time.monotonic()
+    started.stop()
+    # It did not wait for the video: the next start finishes it.
+    assert time.monotonic() - begun < started.settings.shutdown_grace_seconds  # type: ignore[union-attr]
+    row = job_row(started, job_id)
+    assert row["state"] == "running"
+    assert row["gateway_video_id"] == video_id
+    assert row["gateway_model"] == "video-default"
+    assert row["gateway_attempt"] == 1
+
+    started.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not checked.is_error, checked.text
+    assert checked.content[0]["text"] == f"Job {job_id} (generate_video) succeeded."
+    handle = VIDEO_HANDLE.search(checked.text)
+    assert handle
+    assert f"{PUBLIC_URL}/images/{handle.group(0)}?" in checked.text
+    # Never made twice.
+    assert len(started.gateway.video_calls("create")) == 1
+    assert {call["video_id"] for call in started.gateway.video_calls("content")} == {video_id}
+    [result] = listed(alice, "list_results")["results"]
+    assert result["handle"] == handle.group(0)
+    assert result["prompt"] == "waves"
+    assert query(started, "SELECT job_id, chat_id FROM result") == [(job_id, "chat-1")]
+
+
+def test_a_call_ending_within_the_shutdown_grace_is_kept(stack):
+    started = stack.start(shutdown_grace_seconds=10)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=1)
+    alice = connect(started, ALICE_TOKEN)
+    job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
+    eventually(lambda: started.gateway.calls("/v1/images/generations"))
+    started.stop()
+    assert job_row(started, job_id)["state"] == "succeeded"
+
+    started.start()
+    alice = connect(started, ALICE_TOKEN)
+    checked = alice.call("check_job", job_id=job_id)
+    assert len(checked.images) == 1
+
+
+def test_a_call_that_cannot_be_resumed_fails_as_interrupted(stack):
+    started = stack.start(shutdown_grace_seconds=0.2)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=5)
+    alice = connect(started, ALICE_TOKEN)
+    job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
+    eventually(lambda: started.gateway.calls("/v1/images/generations"))
+    started.stop()
+    assert job_row(started, job_id)["state"] == "running"
+
+    started.start()
+    alice = connect(started, ALICE_TOKEN)
+    checked = alice.call("check_job", job_id=job_id)
+    assert error_of(checked) == f"Job {job_id} (generate_image) failed: {jobs.INTERRUPTED}"
+    assert "interrupted by a restart" in checked.text
+
+
+def test_after_a_crash_the_next_start_resumes_what_it_can(started):
+    """A server killed without a shutdown leaves its jobs running in the database."""
+    started.stop()
+    gateway = httpx2.post(
+        f"{started.gateway_url}/v1/videos",
+        json={"model": "video-fallback", "prompt": "waves"},
+        headers={"Authorization": f"Bearer {TEST_GATEWAY_KEY}"},
+    )
+    video_id = gateway.json()["id"]
+    users = "user-alice"
+    jobs_inserted = {
+        "image": ("generate_image", None, None, None),
+        "unstarted": ("generate_video", None, None, None),
+        "video": ("generate_video", video_id, "video-fallback", 2),
+    }
+    ids = {name: f"job_{name:_<22}"[:26] for name in jobs_inserted}
+    for name, (tool, gateway_id, model, attempt) in jobs_inserted.items():
+        query(
+            started,
+            "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
+            "heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, gateway_started_at, "
+            "primary_error, primary_model) "
+            "VALUES (%s, %s, NULL, %s, %s, 'running', now(), now(), now(), %s, %s, %s, now(), %s, %s)",
+            ids[name],
+            users,
+            tool,
+            json.dumps({"prompt": "waves"}),
+            gateway_id,
+            model,
+            attempt,
+            "video-default answered HTTP 500" if attempt == 2 else None,
+            "video-recorded" if attempt == 2 else None,
+        )
+
+    started.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    for name in ("image", "unstarted"):
+        checked = alice.call("check_job", job_id=ids[name])
+        assert error_of(checked).endswith(jobs.INTERRUPTED)
+    video = alice.call("check_job", job_id=ids["video"], wait_seconds=30)
+    assert not video.is_error, video.text
+    assert "fallback after video-recorded failed: video-default answered HTTP 500" in video.text
+    assert [call["model"] for call in started.gateway.video_calls("create")] == ["video-fallback"]
+
+
+def test_a_resumed_video_that_fails_falls_back_like_one_never_interrupted(started):
+    started.stop()
+    started.gateway.behaviours["video-default"] = Behaviour(mode="failed")
+    gateway = httpx2.post(
+        f"{started.gateway_url}/v1/videos",
+        json={"model": "video-default", "prompt": "waves"},
+        headers={"Authorization": f"Bearer {TEST_GATEWAY_KEY}"},
+    )
+    job_id = f"job_{'primary_resumed':_<22}"
+    query(
+        started,
+        "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
+        "heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, gateway_started_at) "
+        "VALUES (%s, 'user-alice', NULL, 'generate_video', %s, 'running', now(), now(), now(), %s, "
+        "'video-default', 1, now())",
+        job_id,
+        json.dumps({"prompt": "waves"}),
+        gateway.json()["id"],
+    )
+
+    started.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    video = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not video.is_error, video.text
+    assert "fallback after video-default failed" in video.text
+    # the first create is this test's own seeding of the primary job; the server made the second
+    assert [call["model"] for call in started.gateway.video_calls("create")] == [
+        "video-default",
+        "video-fallback",
+    ]
+    row = job_row(started, job_id)
+    assert row["state"] == "succeeded"
+    assert (row["gateway_model"], row["gateway_attempt"]) == ("video-fallback", 2)
+
+
+def frame_files(stack):
+    return [path for path in stack.store_dir.iterdir() if path.name.startswith("frame_")]
+
+
+def test_a_chat_file_frame_survives_a_restart_and_is_removed_when_the_job_ends(started, alice):
+    started.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
+    job_id = job_of(
+        alice.call(
+            "generate_video",
+            prompt="waves",
+            image=f"/api/v1/files/{ALICE_FILE}/content",
+            background=True,
+        )
+    )
+    video_id = video_started(started, job_id)
+    [frame] = frame_files(started)
+    assert job_row(started, job_id)["frame_file"] == frame.name
+    assert query(started, "SELECT count(*) FROM result") == [(0,)]
+    started.stop()
+    started.gateway.jobs[video_id].behaviour = Behaviour(mode="failed")
+
+    started.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not checked.is_error, checked.text
+    assert "fallback after video-default failed" in checked.text
+    [fallback] = started.gateway.video_calls("create")[1:]
+    assert fallback["model"] == "video-fallback"
+    assert fallback["input_reference"][:8] == b"\x89PNG\r\n\x1a\n"
+    assert job_row(started, job_id)["state"] == "succeeded"
+    assert frame_files(started) == []
+
+
+def test_a_frame_file_no_running_job_names_is_removed_at_the_start(started):
+    started.stop()
+    orphan = started.store_dir / "frame_job_orphan"
+    orphan.write_bytes(b"x")
+    started.start(public_url=PUBLIC_URL)
+    assert not orphan.exists()
+
+
+# --- the database: a stale job, an outage, readiness --------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_job_whose_server_stopped_beating_is_failed(database_url):
+    db = Database(database_url)
+    await db.open()
+    try:
+        runner = JobRunner(db)
+        async with runner.running(grace_seconds=0):
+            stale = await runner.create(user_id="u", chat_id=None, tool="generate_image", arguments={})
+            fresh = await runner.create(user_id="u", chat_id=None, tool="generate_image", arguments={})
+            async with db.connection() as connection:
+                await connection.execute(
+                    "UPDATE job SET heartbeat_at = now() - make_interval(secs => %s) WHERE id = %s",
+                    (jobs.STALE_SECONDS + 1, stale),
+                )
+            await runner.maintain()
+            lost = await runner.get("u", stale)
+            kept = await runner.get("u", fresh)
+        assert lost is not None
+        assert kept is not None
+        assert (lost.state, lost.error) == ("failed", jobs.LOST)
+        assert kept.state == "running"
+    finally:
+        await db.close()
+
+
+class Proxy:
+    """A TCP proxy to the database that can be cut, as a network failure or a database restart would."""
+
+    def __init__(self, host: str, port: int) -> None:
+        self._target = (host, port)
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        self._up = True
+        self._open: set[socket.socket] = set()
+        self._lock = threading.Lock()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def cut(self) -> None:
+        with self._lock:
+            self._up = False
+            for sock in self._open:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+            self._open.clear()
+
+    def restore(self) -> None:
+        with self._lock:
+            self._up = True
+
+    def close(self) -> None:
+        self.cut()
+        self._listener.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                client, _ = self._listener.accept()
+            except OSError:
+                return
+            with self._lock:
+                if not self._up:
+                    client.close()
+                    continue
+                upstream = socket.create_connection(self._target)
+                self._open |= {client, upstream}
+            for source, target in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._pipe, args=(source, target), daemon=True).start()
+
+    @staticmethod
+    def _pipe(source: socket.socket, target: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := source.recv(65536):
+                target.sendall(data)
+        with contextlib.suppress(OSError):
+            target.shutdown(socket.SHUT_WR)
+
+
+@pytest.fixture
+def proxy(stack) -> Iterator[Proxy]:
+    parts = conninfo_to_dict(stack.database_url)
+    proxy = Proxy(str(parts.get("host") or "localhost"), int(parts.get("port") or 5432))
+    stack.database_url = make_conninfo(stack.database_url, host="127.0.0.1", port=str(proxy.port))
+    yield proxy
+    proxy.close()
+
+
+def ready(stack) -> int:
+    return httpx2.get(stack.url + "/readyz", timeout=10).status_code
+
+
+def test_readiness_follows_the_database_and_health_does_not(stack, proxy):
+    started = stack.start(public_url=PUBLIC_URL)
+    assert ready(started) == 200
+    assert httpx2.get(started.url + "/healthz").json() == {"status": "ok"}
+
+    proxy.cut()
+    assert ready(started) == 503
+    assert httpx2.get(started.url + "/healthz").json() == {"status": "ok"}
+    proxy.restore()
+    eventually(lambda: ready(started) == 200, seconds=30)
+
+
+def test_calls_fail_clearly_while_the_database_is_away_and_work_again_after(stack, proxy):
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    assert not alice.call("generate_image", prompt="before").is_error
+
+    proxy.cut()
+    for tool, arguments in (("generate_image", {"prompt": "during"}), ("list_results", {})):
+        result = alice.call(tool, **arguments)
+        assert error_of(result) == UNAVAILABLE, tool
+    proxy.restore()
+
+    eventually(lambda: ready(started) == 200, seconds=30)
+    after = alice.call("generate_image", prompt="after")
+    assert not after.is_error, after.text
+    assert [item["prompt"] for item in listed(alice, "list_results")["results"]] == ["after", "before"]
+
+
+def test_a_result_made_while_the_database_is_away_is_kept(stack, proxy):
+    started = stack.start(public_url=PUBLIC_URL)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=1)
+    alice = connect(started, ALICE_TOKEN)
+    job_id = job_of(alice.call("generate_image", prompt="through the outage", background=True))
+    proxy.cut()
+    # The call ends while the database is away: its file is written, its row and its end wait.
+    eventually(lambda: [p for p in started.store_dir.iterdir() if p.name.startswith("img_")])
+    time.sleep(0.5)
+    assert alice.call("check_job", job_id=job_id).is_error
+    proxy.restore()
+
+    checked = eventually(lambda: (r := alice.call("check_job", job_id=job_id)) and not r.is_error and r, 30)
+    assert len(checked.images) == 1
+    assert base64.b64decode(checked.images[0]["data"])
+    # Its row is written by the server's next maintenance round.
+    [item] = eventually(lambda: listed(alice, "list_results")["results"], 30)
+    assert item["handle"] == checked.handle
+    assert item["prompt"] == "through the outage"

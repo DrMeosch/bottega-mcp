@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import base64
 import errno
-import json
 import re
 import shutil
 import stat
@@ -13,6 +12,7 @@ import time
 
 import anyio
 import httpx2
+import psycopg
 import pytest
 
 from media_mcp.store import WRITE_MARGIN_BYTES
@@ -198,9 +198,10 @@ def test_expired_results_and_orphans_are_deleted_at_startup(stack):
     kept = stack.client(ALICE_TOKEN).call("generate_image", prompt="kept")
     expired = stack.client(ALICE_TOKEN).call("generate_image", prompt="expired")
     stack.stop()
-    meta_path = stack.store_dir / f"{expired.handle}.json"
-    meta = json.loads(meta_path.read_text())
-    meta_path.write_text(json.dumps({**meta, "expires_at": time.time() - 1}))
+    with psycopg.connect(stack.database_url, autocommit=True) as connection:
+        connection.execute(
+            "UPDATE result SET expires_at = now() - interval '1 second' WHERE handle = %s", (expired.handle,)
+        )
     leftovers = {
         "img_0123456789": b"content without metadata",
         "vid_0123456789.json": b"{}",
@@ -213,7 +214,7 @@ def test_expired_results_and_orphans_are_deleted_at_startup(stack):
     foreign.write_text("not ours")
     stack.start(public_url=PUBLIC_URL)
     names = {path.name for path in stack.store_dir.iterdir()}
-    assert names == {kept.handle, f"{kept.handle}.json", "link-signing.key", foreign.name}
+    assert names == {kept.handle, "link-signing.key", foreign.name}
     alice = stack.client(ALICE_TOKEN)
     assert not alice.call("edit_image", prompt="x", image=kept.handle).is_error
     assert alice.call("edit_image", prompt="x", image="img_0123456789").is_error

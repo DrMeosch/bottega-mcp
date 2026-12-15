@@ -8,6 +8,7 @@ import errno
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import quote
 
@@ -26,12 +27,29 @@ class InputImage:
 
 
 @dataclass(frozen=True)
+class Image:
+    """An image the model returned, and what the gateway says it cost (None when it does not say)."""
+
+    data: bytes
+    cost: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class StartedVideo:
+    """A video job the gateway accepted: its id, and what the gateway says it costs."""
+
+    video_id: str
+    cost: Decimal | None = None
+
+
+@dataclass(frozen=True)
 class Video:
     """A downloaded video: the file it was written to."""
 
     path: Path
     size: int
     mime_type: str
+    cost: Decimal | None = None
 
 
 # States of a video job, as in the OpenAI videos API (queued, in_progress, completed, failed) and
@@ -44,6 +62,9 @@ RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_VIDEO_TRIES = 3
 # Bytes at the start of a video that are enough to recognise its type.
 VIDEO_HEAD_BYTES = 12
+# The header in which LiteLLM reports what a call cost, in US dollars.
+COST_HEADER = "x-litellm-response-cost"
+MAX_VIDEO_ID_CHARS = 4096
 
 
 class GatewayError(Exception):
@@ -62,7 +83,7 @@ class Gateway:
         self._max_image_bytes = max_image_bytes
         self._max_video_bytes = max_video_bytes
 
-    async def generate(self, *, model: str, prompt: str, size: str | None, user: str) -> bytes:
+    async def generate(self, *, model: str, prompt: str, size: str | None, user: str) -> Image:
         body: dict[str, object] = {"model": model, "prompt": prompt, "n": 1, "user": user}
         if size:
             body["size"] = size
@@ -78,7 +99,7 @@ class Gateway:
         mask: bytes | None,
         size: str | None,
         user: str,
-    ) -> bytes:
+    ) -> Image:
         fields: dict[str, str] = {"model": model, "prompt": prompt, "n": "1", "user": user}
         if size:
             fields["size"] = size
@@ -93,7 +114,7 @@ class Gateway:
         response = await self._post("images/edits", data=fields, files=files)
         return self._first_image(response)
 
-    async def generate_video(
+    async def start_video(
         self,
         *,
         model: str,
@@ -102,46 +123,8 @@ class Gateway:
         seconds: int | None,
         image: InputImage | None,
         user: str,
-        time_limit: float,
-        poll_interval: float,
-        destination: Path,
-        make_room: Callable[[int], int],
-    ) -> Video:
-        """Start a video job, wait for it, and download the video, all within `time_limit` seconds.
-
-        The video is streamed into the file `destination`, which the caller creates and deletes.
-        When the disk is full, `make_room(bytes)` deletes old results (returning how many)
-        and the write goes on from the byte where it stopped.
-        """
-        try:
-            with anyio.fail_after(time_limit):
-                return await self._video(
-                    model=model,
-                    prompt=prompt,
-                    size=size,
-                    seconds=seconds,
-                    image=image,
-                    user=user,
-                    poll_interval=poll_interval,
-                    destination=destination,
-                    make_room=make_room,
-                )
-        except TimeoutError:
-            raise GatewayError(f"no video after {time_limit:g} seconds") from None
-
-    async def _video(
-        self,
-        *,
-        model: str,
-        prompt: str,
-        size: str | None,
-        seconds: int | None,
-        image: InputImage | None,
-        user: str,
-        poll_interval: float,
-        destination: Path,
-        make_room: Callable[[int], int],
-    ) -> Video:
+    ) -> StartedVideo:
+        """Start a video job (never tried again: each start may be billed) and return its id."""
         fields: dict[str, str] = {"model": model, "prompt": prompt, "user": user}
         if size:
             fields["size"] = size
@@ -155,18 +138,44 @@ class Gateway:
             response = await self._post("videos", data=fields, files=[("input_reference", upload)])
         job = _json_object(response)
         video_id = job.get("id")
-        if not isinstance(video_id, str) or not video_id.strip(".") or len(video_id) > 4096:
+        if not isinstance(video_id, str) or not video_id.strip(".") or len(video_id) > MAX_VIDEO_ID_CHARS:
             raise GatewayError("the gateway answered without a video id")
+        if job.get("status") in VIDEO_FAILED:
+            raise GatewayError(_failure_text(job))
+        return StartedVideo(video_id, _cost(response, job))
+
+    async def finish_video(
+        self,
+        video_id: str,
+        *,
+        poll_interval: float,
+        destination: Path,
+        make_room: Callable[[int], int],
+    ) -> Video:
+        """Wait for the video job `video_id` to complete, and download the video.
+
+        Also after a restart: the job is only looked at, never started again. The video is streamed into
+        the file `destination`, which the caller creates and deletes. When the disk is full,
+        `make_room(bytes)` deletes old results (returning how many) and the write goes on from the byte
+        where it stopped.
+        """
         # The id is opaque (LiteLLM's are base64), so it is escaped as one path segment.
         path = "videos/" + quote(video_id, safe="")
-        while (status := job.get("status")) != VIDEO_DONE:
+        cost: Decimal | None = None
+        while True:
+            response = await self._retrying(lambda: self._request("GET", path), poll_interval)
+            job = _json_object(response)
+            cost = _cost(response, job) or cost
+            status = job.get("status")
+            if status == VIDEO_DONE:
+                break
             if status in VIDEO_FAILED:
                 raise GatewayError(_failure_text(job))
             await anyio.sleep(poll_interval)
-            job = _json_object(await self._retrying(lambda: self._request("GET", path), poll_interval))
-        return await self._retrying(
+        video = await self._retrying(
             lambda: self._download(path + "/content", destination, make_room), poll_interval
         )
+        return Video(video.path, video.size, video.mime_type, cost)
 
     async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float) -> T:
         """Run a status check or download, again after a failure that may pass (never a create)."""
@@ -226,9 +235,10 @@ class Gateway:
             raise _status_error(response)
         return response
 
-    def _first_image(self, response: httpx2.Response) -> bytes:
+    def _first_image(self, response: httpx2.Response) -> Image:
         try:
-            items = response.json().get("data") or []
+            body = response.json()
+            items = body.get("data") or []
             item = items[0] if items else {}
         except ValueError, AttributeError, TypeError:
             raise GatewayError("the gateway answered with something that is not JSON") from None
@@ -242,7 +252,7 @@ class Gateway:
             raise GatewayError("the model returned no image")
         if len(data) > self._max_image_bytes:
             raise GatewayError("the model returned an image that is too large")
-        return data
+        return Image(data, _cost(response, body))
 
 
 async def _write(file: object, chunk: bytes, make_room: Callable[[int], int]) -> None:
@@ -266,6 +276,24 @@ def _json_object(response: httpx2.Response) -> dict[str, object]:
     if not isinstance(body, dict):
         raise GatewayError("the gateway answered with something that is not JSON")
     return body
+
+
+def _cost(response: httpx2.Response, body: object) -> Decimal | None:
+    """What the call cost as the gateway reports it: LiteLLM's cost header, else a `cost` in the body."""
+    candidates: list[object] = [response.headers.get(COST_HEADER)]
+    if isinstance(body, dict):
+        usage = body.get("usage")
+        candidates += [body.get("cost"), usage.get("cost") if isinstance(usage, dict) else None]
+    for value in candidates:
+        if isinstance(value, bool) or not isinstance(value, str | int | float):
+            continue
+        try:
+            cost = Decimal(str(value).strip())
+        except InvalidOperation:
+            continue
+        if cost.is_finite() and 0 <= cost < 10**9:
+            return cost
+    return None
 
 
 def _failure_text(job: dict[str, object]) -> str:

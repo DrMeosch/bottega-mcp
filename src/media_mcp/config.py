@@ -12,6 +12,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
 logger = logging.getLogger(__name__)
 
 PREFIX = "MEDIA_MCP_"
@@ -19,6 +22,8 @@ PREFIX = "MEDIA_MCP_"
 # rejects an event over 1 MiB. Base64 grows the image by 4/3, so 700 KiB of image is about 933 KiB,
 # which leaves room for the JSON-RPC envelope and the text parts.
 MAX_PREVIEW_BYTES = 700 * 1024
+# Added to the longest call when MEDIA_MCP_JOB_WAIT_SECONDS is unset: reading the inputs, storing.
+JOB_WAIT_MARGIN_SECONDS = 60.0
 # A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
 MIN_LINK_KEY_CHARS = 32
 
@@ -57,6 +62,17 @@ class Settings:
     openwebui_url: str
     openwebui_timeout: float = 30.0
 
+    # PostgreSQL: the index of the results and the record of every tool call (job). The operator creates
+    # the database and its role; the server creates and migrates only its own tables.
+    database_url: str = field(repr=False)
+
+    # Jobs: a call waits this long for its result before it answers with the job id (None: long enough
+    # for a video and its fallback, so that an ordinary call answers with its result as before)
+    job_wait_seconds: float | None = None
+    # At shutdown, calls in flight that cannot be resumed get this long to end (keep it below the
+    # container's stop grace period); videos the gateway already runs are resumed at the next start.
+    shutdown_grace_seconds: float = 8.0
+
     # Result store: one file per result in store_dir, with an optional size cap and free-space reserve
     store_dir: str = field(default_factory=default_store_dir)
     store_ttl_seconds: float = 604800.0
@@ -92,6 +108,14 @@ class Settings:
     def high_quality_model(self) -> str:
         return self.quality_model or self.default_model
 
+    @property
+    def job_wait(self) -> float:
+        """How long a call waits for its job before it answers with the job id."""
+        if self.job_wait_seconds is not None:
+            return self.job_wait_seconds
+        # A video and its fallback each take up to the video timeout; the margin covers the inputs.
+        return 2 * max(self.video_timeout, self.gateway_timeout) + JOB_WAIT_MARGIN_SECONDS
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
@@ -112,6 +136,9 @@ class Settings:
             video_max_seconds=int(reader.number("VIDEO_MAX_SECONDS", 8, minimum=1)),
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
+            database_url=reader.database_url("DATABASE_URL"),
+            job_wait_seconds=reader.optional_number("JOB_WAIT_SECONDS", minimum=0),
+            shutdown_grace_seconds=reader.number("SHUTDOWN_GRACE_SECONDS", 8.0, minimum=0),
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 0, minimum=0),
@@ -158,6 +185,28 @@ class _Reader:
         if not re.match(r"https?://[^/\s]+", value):
             raise ConfigError(f"{PREFIX}{name} must be an http(s) URL")
         return value.rstrip("/")
+
+    def database_url(self, name: str) -> str:
+        value = self.text(name)
+        if value is None:
+            raise ConfigError(
+                f"{PREFIX}{name} is required: the PostgreSQL database that keeps the results and jobs, "
+                "for example postgresql://<role>:<password>@<host>:5432/<database> (see the README, Database)"
+            )
+        if not re.match(r"postgres(?:ql)?://", value):
+            raise ConfigError(f"{PREFIX}{name} must be a postgresql:// URL")
+        try:
+            conninfo_to_dict(value)
+        except psycopg.ProgrammingError:
+            raise ConfigError(
+                f"{PREFIX}{name} is not a valid PostgreSQL URL (its value is not shown)"
+            ) from None
+        return value
+
+    def optional_number(self, name: str, *, minimum: float = 1) -> float | None:
+        if self.text(name) is None:
+            return None
+        return self.number(name, 0.0, minimum=minimum)
 
     def number(self, name: str, default: float, *, minimum: float = 1) -> float:
         value = self.text(name)

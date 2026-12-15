@@ -1,0 +1,644 @@
+"""Jobs: every tool call that makes a result runs as a job, recorded in the table `job`.
+
+A job runs as a task of the job runner, not of the request that started it: a client that disconnects or a
+stream that closes never stops it, only `cancel_job` does. The request waits for the job (up to
+MEDIA_MCP_JOB_WAIT_SECONDS, or not at all with `background`), and its outcome is written to the job's row
+either way, so that `check_job` answers with it later.
+
+While a job runs, its row's heartbeat is renewed every few seconds. A video job records the gateway's
+video id the moment the gateway returns it. When the server stops, the video jobs that have a gateway id
+stay `running`, and the next start resumes them: it polls the gateway job and downloads the video, and
+never starts it again. Other calls in flight get a grace period to end; the next start marks those that
+did not as failed. A running job whose heartbeat is older than STALE_SECONDS (its server is gone) is
+marked failed. An outcome that could not be written (the database was away) is kept in memory and
+written again by the maintenance.
+
+A job belongs to the user who started it; another user is told that there is no such job.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+import secrets
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import anyio
+from anyio.abc import TaskGroup
+from psycopg.types.json import Jsonb
+
+from .db import Database, DatabaseUnavailable, epoch, utc
+
+logger = logging.getLogger(__name__)
+
+State = Literal["running", "succeeded", "failed", "cancelled"]
+ACTIVE: tuple[State, ...] = ("running",)
+FINISHED: tuple[State, ...] = ("succeeded", "failed", "cancelled")
+
+ID_PREFIX = "job_"
+FRAME_PREFIX = "frame_"
+# 16 random bytes, URL-safe base64 without padding: 22 characters.
+ID_PATTERN = re.compile(r"job_[A-Za-z0-9_-]{22}")
+
+# How often a running job's heartbeat is renewed, and how old it may get before the job counts as lost.
+HEARTBEAT_SECONDS = 5.0
+STALE_SECONDS = 60.0
+# How long an outcome that could not be written is kept for another try.
+OUTCOME_KEEP_SECONDS = 3600.0
+# How long the writes at shutdown may take together.
+CLOSE_WRITE_SECONDS = 3.0
+MAX_ERROR_CHARS = 4096
+# How many jobs list_jobs answers by default and at most.
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 100
+
+INTERRUPTED = "interrupted by a restart of the media server; start it again"
+LOST = "the media server stopped answering while this job ran; start it again"
+UNEXPECTED = (
+    "the job failed with an unexpected error; start it again, and tell the operator if it keeps failing"
+)
+
+
+@dataclass(frozen=True)
+class Done:
+    """What a job's work made: the result's handle, and a note for the answer (such as a fallback)."""
+
+    handle: str
+    note: str | None = None
+
+
+class JobFailed(Exception):
+    """The job's work failed; the message is the error the tool answers with."""
+
+
+@dataclass(frozen=True)
+class Job:
+    """A job's row."""
+
+    id: str
+    user_id: str
+    chat_id: str | None
+    tool: str
+    arguments: dict[str, Any]
+    state: State
+    result_handle: str | None
+    result_note: str | None
+    error: str | None
+    created_at: float
+    started_at: float | None
+    finished_at: float | None
+    heartbeat_at: float
+    gateway_video_id: str | None = None
+    gateway_model: str | None = None
+    gateway_attempt: int | None = None
+    gateway_started_at: float | None = None
+    primary_error: str | None = None
+    primary_model: str | None = None
+    frame_file: str | None = None
+
+    @property
+    def finished(self) -> bool:
+        return self.state in FINISHED
+
+
+_COLUMNS = (
+    "id, user_id, chat_id, tool, arguments, state, result_handle, result_note, error, created_at, "
+    "started_at, finished_at, heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, "
+    "gateway_started_at, primary_error, primary_model, frame_file"
+)
+
+
+def _job_of(row: Sequence[Any]) -> Job:
+    (
+        job_id,
+        user_id,
+        chat_id,
+        tool,
+        arguments,
+        state,
+        result_handle,
+        result_note,
+        error,
+        created_at,
+        started_at,
+        finished_at,
+        heartbeat_at,
+        gateway_video_id,
+        gateway_model,
+        gateway_attempt,
+        gateway_started_at,
+        primary_error,
+        primary_model,
+        frame_file,
+    ) = row
+    return Job(
+        id=job_id,
+        user_id=user_id,
+        chat_id=chat_id,
+        tool=tool,
+        arguments=arguments or {},
+        state=state,
+        result_handle=result_handle,
+        result_note=result_note,
+        error=error,
+        created_at=created_at.timestamp(),
+        started_at=epoch(started_at),
+        finished_at=epoch(finished_at),
+        heartbeat_at=heartbeat_at.timestamp(),
+        gateway_video_id=gateway_video_id,
+        gateway_model=gateway_model,
+        gateway_attempt=gateway_attempt,
+        gateway_started_at=epoch(gateway_started_at),
+        primary_error=primary_error,
+        primary_model=primary_model,
+        frame_file=frame_file,
+    )
+
+
+@dataclass(frozen=True)
+class GatewayStart:
+    """A video job the gateway accepted for a job: its id, the model, the try (1 primary, 2 fallback)."""
+
+    video_id: str
+    model: str
+    attempt: int
+    started_at: float
+    primary_error: str | None = None
+    primary_model: str | None = None
+
+
+@dataclass
+class Outcome:
+    """How a job ended."""
+
+    state: State
+    finished_at: float
+    handle: str | None = None
+    note: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Cancellation:
+    """What cancel_job did: the job as it stands after, whether this call cancelled it, and whether the
+    gateway had already started a video for it (which it may bill)."""
+
+    job: Job
+    billed: bool
+    cancelled: bool
+
+
+@dataclass
+class _Active:
+    job_id: str
+    user_id: str
+    scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
+    ended: anyio.Event = field(default_factory=anyio.Event)
+    cancelled: bool = False
+    gateway: GatewayStart | None = None
+    outcome: Outcome | None = None
+
+
+class Progress:
+    """What a job's work reports while it runs."""
+
+    def __init__(self, runner: JobRunner, job_id: str) -> None:
+        self._runner = runner
+        self.job_id = job_id
+
+    async def gateway_started(self, start: GatewayStart) -> None:
+        """Record the gateway's video id at once, so that a restart resumes the video instead of losing it."""
+        await self._runner._gateway_started(self.job_id, start)
+
+
+Work = Callable[[Progress], Awaitable[Done]]
+
+
+class JobRunner:
+    def __init__(
+        self, db: Database, *, clock: Callable[[], float] = time.time, frames_dir: Path | None = None
+    ) -> None:
+        self._db = db
+        self._frames_dir = frames_dir
+        self._clock = clock
+        self._active: dict[str, _Active] = {}
+        # Outcomes and gateway ids not written yet (the database was away).
+        self._outcomes: dict[str, Outcome] = {}
+        self._gateway: dict[str, GatewayStart] = {}
+        self._tasks: TaskGroup | None = None
+        self._stopping = False
+
+    # --- lifecycle -------------------------------------------------------------------------------------
+
+    @contextlib.asynccontextmanager
+    async def running(self, *, grace_seconds: float) -> AsyncIterator[None]:
+        """Run jobs until the block ends. Then the jobs that cannot be resumed get `grace_seconds` to end."""
+        async with anyio.create_task_group() as tasks:
+            self._tasks = tasks
+            try:
+                yield
+            finally:
+                self._stopping = True
+                with anyio.CancelScope(shield=True):
+                    await self._stop(grace_seconds)
+                    tasks.cancel_scope.cancel()
+                self._tasks = None
+
+    async def _stop(self, grace_seconds: float) -> None:
+        # A video the gateway already runs is resumed by the next start: stop waiting for it now.
+        for active in list(self._active.values()):
+            if active.gateway is not None:
+                active.scope.cancel()
+        with anyio.move_on_after(grace_seconds):
+            for active in list(self._active.values()):
+                await active.ended.wait()
+        for active in list(self._active.values()):
+            active.scope.cancel()
+        with anyio.move_on_after(CLOSE_WRITE_SECONDS):
+            await self.flush()
+        left = [job_id for job_id, active in self._active.items() if active.gateway is None]
+        resumable = len(self._active) - len(left)
+        if resumable:
+            logger.info("%d video jobs are resumed at the next start", resumable)
+        if left:
+            logger.warning("%d jobs were stopped by the shutdown before they ended", len(left))
+
+    # --- starting and waiting --------------------------------------------------------------------------
+
+    async def create(
+        self,
+        *,
+        user_id: str,
+        chat_id: str | None,
+        tool: str,
+        arguments: dict[str, Any],
+        frame: bytes | None = None,
+    ) -> str:
+        """Record a new running job and return its id. DatabaseUnavailable when it cannot be recorded.
+
+        `frame` (the image a video starts from) is kept on the store volume until the job ends, so that
+        a restarted server can start the fallback model from it.
+        """
+        job_id = ID_PREFIX + secrets.token_urlsafe(16)
+        frames_dir = self._frames_dir if frame is not None else None
+        frame_file = None if frames_dir is None else FRAME_PREFIX + job_id
+        async with self._db.connection() as connection:
+            await connection.execute(
+                "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
+                "heartbeat_at, frame_file) VALUES (%s, %s, %s, %s, %s, 'running', now(), now(), now(), %s)",
+                (job_id, user_id, chat_id, tool, Jsonb(arguments), frame_file),
+            )
+        if frames_dir is not None and frame_file is not None and frame is not None:
+            try:
+                await anyio.to_thread.run_sync(_write_frame, frames_dir, frame_file, frame)
+            except BaseException:
+                async with self._db.connection() as connection:
+                    await connection.execute("DELETE FROM job WHERE id = %s", (job_id,))
+                raise
+        return job_id
+
+    def _read_frame(self, name: str | None) -> bytes | None:
+        if name is None or self._frames_dir is None:
+            return None
+        try:
+            return (self._frames_dir / name).read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def _remove_frames(self, job_ids: Sequence[str]) -> None:
+        if self._frames_dir is None:
+            return
+        for job_id in job_ids:
+            (self._frames_dir / (FRAME_PREFIX + job_id)).unlink(missing_ok=True)
+
+    async def _sweep_frames(self) -> None:
+        """Remove the frame files that no running job names."""
+        if self._frames_dir is None:
+            return
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT frame_file FROM job WHERE state = ANY(%s) AND frame_file IS NOT NULL", (list(ACTIVE),)
+            )
+            kept = {row[0] for row in await cursor.fetchall()}
+        for path in self._frames_dir.glob(FRAME_PREFIX + "*"):
+            if path.name not in kept:
+                path.unlink(missing_ok=True)
+
+    def launch(self, job_id: str, user_id: str, work: Work, *, gateway: GatewayStart | None = None) -> None:
+        """Run `work` as the job `job_id`, in the runner's task group (not the caller's)."""
+        if self._tasks is None or self._stopping:
+            raise RuntimeError("the job runner is not running")
+        active = _Active(job_id, user_id, gateway=gateway)
+        self._active[job_id] = active
+        self._tasks.start_soon(self._run, active, work, name=f"job {job_id[:12]}")
+
+    async def _run(self, active: _Active, work: Work) -> None:
+        outcome: Outcome | None = None
+        try:
+            with active.scope:
+                try:
+                    done = await work(Progress(self, active.job_id))
+                    outcome = Outcome("succeeded", self._clock(), handle=done.handle, note=done.note)
+                except JobFailed as exc:
+                    outcome = Outcome("failed", self._clock(), error=_clip(str(exc)))
+                except Exception:
+                    logger.exception("job %s failed with an unexpected error", active.job_id[:12])
+                    outcome = Outcome("failed", self._clock(), error=UNEXPECTED)
+            if outcome is None and active.cancelled:
+                outcome = Outcome("cancelled", self._clock())
+            # Else the shutdown stopped it: its row stays running, for the next start.
+            active.outcome = outcome
+            if outcome is not None:
+                with anyio.CancelScope(shield=True), anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
+                    await self._finish(active.job_id, outcome)
+        finally:
+            self._active.pop(active.job_id, None)
+            active.ended.set()
+
+    async def wait(self, job_id: str, seconds: float) -> Outcome | None:
+        """Wait up to `seconds` for a job of this process to end: how it ended, or None if it still runs
+        (or does not run here)."""
+        active = self._active.get(job_id)
+        if active is None:
+            return None
+        with anyio.move_on_after(seconds):
+            await active.ended.wait()
+        return active.outcome
+
+    def gateway_of(self, job_id: str) -> GatewayStart | None:
+        """The gateway job of a job that runs here, also when it is not written yet."""
+        active = self._active.get(job_id)
+        return None if active is None else active.gateway
+
+    # --- reading ---------------------------------------------------------------------------------------
+
+    async def get(self, user_id: str, job_id: str) -> Job | None:
+        """The job `job_id` of `user_id`, or None. DatabaseUnavailable when the database is away."""
+        if not ID_PATTERN.fullmatch(job_id):
+            return None
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                f"SELECT {_COLUMNS} FROM job WHERE id = %s AND user_id = %s",  # noqa: S608 - constant columns
+                (job_id, user_id),
+            )
+            row = await cursor.fetchone()
+        return None if row is None else self._with_pending(_job_of(row))
+
+    async def find(
+        self,
+        user_id: str,
+        *,
+        state: State | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        before: str | None = None,
+    ) -> list[Job]:
+        """The jobs of `user_id`, newest first, after the job `before` when given."""
+        limit = max(1, min(limit, MAX_LIST_LIMIT))
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                f"SELECT {_COLUMNS} FROM job WHERE user_id = %(user)s "  # noqa: S608 - constant columns
+                "AND (%(state)s::text IS NULL OR state = %(state)s) "
+                "AND (%(before)s::text IS NULL OR (created_at, id) < "
+                "(SELECT created_at, id FROM job WHERE id = %(before)s AND user_id = %(user)s)) "
+                "ORDER BY created_at DESC, id DESC LIMIT %(limit)s",
+                {"user": user_id, "state": state, "before": before, "limit": limit},
+            )
+            rows = await cursor.fetchall()
+        return [self._with_pending(_job_of(row)) for row in rows]
+
+    def _with_pending(self, job: Job) -> Job:
+        outcome = self._outcomes.get(job.id)
+        if outcome is None or job.finished:
+            return job
+        return _ended(job, outcome)
+
+    # --- cancelling and deleting -----------------------------------------------------------------------
+
+    async def cancel(self, user_id: str, job_id: str) -> Cancellation | None:
+        """Cancel the job `job_id` of `user_id` if it still runs. None when there is no such job."""
+        job = await self.get(user_id, job_id)
+        if job is None:
+            return None
+        active = self._active.get(job_id)
+        billed = bool(job.gateway_video_id) or (active is not None and active.gateway is not None)
+        if job.finished:
+            return Cancellation(job, billed=billed, cancelled=False)
+        if active is not None and active.user_id == user_id:
+            active.cancelled = True
+            active.scope.cancel()
+            with anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
+                await active.ended.wait()
+        else:
+            await self._finish(job_id, Outcome("cancelled", self._clock()))
+        after = await self.get(user_id, job_id) or job
+        return Cancellation(after, billed=billed, cancelled=after.state == "cancelled")
+
+    async def delete(
+        self, user_id: str, *, job_ids: Sequence[str] = (), finished_before: float | None = None
+    ) -> tuple[list[str], list[str]]:
+        """Delete finished jobs of `user_id`: those named, or those that ended before `finished_before`.
+
+        Returns (deleted ids, ids that still run and were kept).
+        """
+        ids = [job_id for job_id in dict.fromkeys(job_ids) if ID_PATTERN.fullmatch(job_id)]
+        async with self._db.connection() as connection:
+            if ids:
+                cursor = await connection.execute(
+                    "DELETE FROM job WHERE user_id = %s AND id = ANY(%s) AND state = ANY(%s) RETURNING id",
+                    (user_id, ids, list(FINISHED)),
+                )
+                deleted = [row[0] for row in await cursor.fetchall()]
+                cursor = await connection.execute(
+                    "SELECT id FROM job WHERE user_id = %s AND id = ANY(%s) AND state = ANY(%s)",
+                    (user_id, ids, list(ACTIVE)),
+                )
+                kept = [row[0] for row in await cursor.fetchall()]
+            elif finished_before is not None:
+                cursor = await connection.execute(
+                    "DELETE FROM job WHERE user_id = %s AND state = ANY(%s) AND finished_at < %s "
+                    "RETURNING id",
+                    (user_id, list(FINISHED), utc(finished_before)),
+                )
+                deleted = [row[0] for row in await cursor.fetchall()]
+                kept = []
+            else:
+                return [], []
+        for job_id in deleted:
+            self._outcomes.pop(job_id, None)
+        return deleted, kept
+
+    # --- writing ---------------------------------------------------------------------------------------
+
+    async def _finish(self, job_id: str, outcome: Outcome) -> None:
+        """Write the end of a job, or keep it for the maintenance when the database is away."""
+        self._outcomes[job_id] = outcome
+        try:
+            await self._write_outcome(job_id, outcome)
+        except DatabaseUnavailable:
+            logger.warning("the end of job %s waits for the database", job_id[:12])
+        except Exception:
+            logger.exception("the end of job %s could not be written; it is tried again", job_id[:12])
+
+    async def _write_outcome(self, job_id: str, outcome: Outcome) -> None:
+        async with self._db.connection() as connection:
+            # The first end stands: a job that a cancel ended is not marked succeeded after, and back.
+            await connection.execute(
+                "UPDATE job SET state = %s, result_handle = %s, result_note = %s, error = %s, "
+                "finished_at = %s, heartbeat_at = now() WHERE id = %s AND state = ANY(%s)",
+                (
+                    outcome.state,
+                    outcome.handle,
+                    outcome.note,
+                    outcome.error,
+                    utc(outcome.finished_at),
+                    job_id,
+                    list(ACTIVE),
+                ),
+            )
+        self._remove_frames([job_id])
+        self._outcomes.pop(job_id, None)
+
+    async def _gateway_started(self, job_id: str, start: GatewayStart) -> None:
+        active = self._active.get(job_id)
+        if active is not None:
+            active.gateway = start
+        self._gateway[job_id] = start
+        try:
+            await self._write_gateway(job_id, start)
+        except DatabaseUnavailable:
+            logger.warning("the video id of job %s waits for the database", job_id[:12])
+        except Exception:
+            logger.exception("the video id of job %s could not be written; it is tried again", job_id[:12])
+
+    async def _write_gateway(self, job_id: str, start: GatewayStart) -> None:
+        async with self._db.connection() as connection:
+            await connection.execute(
+                "UPDATE job SET gateway_video_id = %s, gateway_model = %s, gateway_attempt = %s, "
+                "gateway_started_at = %s, primary_error = %s, primary_model = %s, heartbeat_at = now() "
+                "WHERE id = %s",
+                (
+                    start.video_id,
+                    start.model,
+                    start.attempt,
+                    utc(start.started_at),
+                    None if start.primary_error is None else _clip(start.primary_error),
+                    start.primary_model,
+                    job_id,
+                ),
+            )
+        self._gateway.pop(job_id, None)
+
+    # --- maintenance -----------------------------------------------------------------------------------
+
+    async def flush(self) -> None:
+        """Write the gateway ids and outcomes that wait for the database; DatabaseUnavailable if away."""
+        for job_id, start in list(self._gateway.items()):
+            await self._write_gateway(job_id, start)
+        now = self._clock()
+        for job_id, outcome in list(self._outcomes.items()):
+            if now - outcome.finished_at > OUTCOME_KEEP_SECONDS:
+                logger.error("dropping the end of job %s: the database was away for too long", job_id[:12])
+                self._outcomes.pop(job_id, None)
+                continue
+            await self._write_outcome(job_id, outcome)
+
+    async def maintain(self) -> None:
+        """Renew this process's heartbeats, write what waits, and fail the jobs whose server is gone."""
+        try:
+            await self.flush()
+            async with self._db.connection() as connection:
+                own = list(self._active)
+                if own:
+                    await connection.execute(
+                        "UPDATE job SET heartbeat_at = now() WHERE id = ANY(%s) AND state = ANY(%s)",
+                        (own, list(ACTIVE)),
+                    )
+                cursor = await connection.execute(
+                    "UPDATE job SET state = 'failed', error = %s, finished_at = now() "
+                    "WHERE state = ANY(%s) AND heartbeat_at < now() - make_interval(secs => %s) "
+                    "AND NOT id = ANY(%s) RETURNING id",
+                    (LOST, list(ACTIVE), STALE_SECONDS, own),
+                )
+                lost = [row[0] for row in await cursor.fetchall()]
+            for job_id in lost:
+                logger.warning("job %s lost its server; marked failed", job_id[:12])
+            self._remove_frames(lost)
+        except DatabaseUnavailable:
+            pass
+
+    async def recover(self, resume: Callable[[Job, bytes | None], Work | None]) -> None:
+        """At startup: resume the jobs that `resume` can (a video the gateway already runs), fail the rest.
+
+        DatabaseUnavailable when the database is away.
+        """
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                f"SELECT {_COLUMNS} FROM job WHERE state = ANY(%s) ORDER BY created_at",  # noqa: S608
+                (list(ACTIVE),),
+            )
+            jobs = [_job_of(row) for row in await cursor.fetchall()]
+            resumed = 0
+            for job in jobs:
+                work = resume(job, self._read_frame(job.frame_file))
+                if work is None:
+                    await connection.execute(
+                        "UPDATE job SET state = 'failed', error = %s, finished_at = now() "
+                        "WHERE id = %s AND state = ANY(%s)",
+                        (INTERRUPTED, job.id, list(ACTIVE)),
+                    )
+                    continue
+                await connection.execute("UPDATE job SET heartbeat_at = now() WHERE id = %s", (job.id,))
+                gateway = None
+                if job.gateway_video_id and job.gateway_model:
+                    gateway = GatewayStart(
+                        job.gateway_video_id,
+                        job.gateway_model,
+                        job.gateway_attempt or 1,
+                        job.gateway_started_at or job.created_at,
+                        job.primary_error,
+                        job.primary_model,
+                    )
+                self.launch(job.id, job.user_id, work, gateway=gateway)
+                resumed += 1
+        await self._sweep_frames()
+        if jobs:
+            logger.info("resumed %d jobs; %d were interrupted by the restart", resumed, len(jobs) - resumed)
+
+
+def _ended(job: Job, outcome: Outcome) -> Job:
+    return Job(
+        **{
+            **job.__dict__,
+            "state": outcome.state,
+            "result_handle": outcome.handle,
+            "result_note": outcome.note,
+            "error": outcome.error,
+            "finished_at": outcome.finished_at,
+        }
+    )
+
+
+def _write_frame(directory: Path, name: str, data: bytes) -> None:
+    temp = directory / f"{secrets.token_hex(8)}.part"
+    try:
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
+        temp.replace(directory / name)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _clip(text: str) -> str:
+    return text.replace("\x00", "")[:MAX_ERROR_CHARS]
+
+
+def iso(value: float | None) -> str | None:
+    """A Unix time as ISO 8601 in UTC, to the second."""
+    return None if value is None else utc(round(value)).isoformat().replace("+00:00", "Z")

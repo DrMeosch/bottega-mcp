@@ -32,7 +32,15 @@ def main() -> int:
     info = client.initialize()
     check("initialize", info["serverInfo"]["name"] == "media-mcp", info["protocolVersion"])
     names = sorted(tool["name"] for tool in client.list_tools())
-    expected = {"edit_image", "generate_image"}
+    expected = {
+        "edit_image",
+        "generate_image",
+        "check_job",
+        "cancel_job",
+        "list_jobs",
+        "delete_jobs",
+        "list_results",
+    }
     check("tools/list", expected <= set(names) <= expected | {"generate_video"}, ", ".join(names))
 
     generated = client.call("generate_image", prompt="a lighthouse at dusk", aspect="16:9")
