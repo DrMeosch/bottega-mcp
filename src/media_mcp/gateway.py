@@ -45,7 +45,7 @@ VIDEO_FAILED = frozenset({"failed", "cancelled", "canceled", "expired"})
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_VIDEO_TRIES = 3
 # How often a download that hits a full disk is started again after room was made.
-MAX_ROOM_TRIES = 4
+MAX_ROOM_TRIES = 12
 ROOM_STEP_BYTES = 1024 * 1024
 # Bytes at the start of a video that are enough to recognise its type.
 VIDEO_HEAD_BYTES = 12
@@ -198,8 +198,7 @@ class Gateway:
                     raise
                 with contextlib.suppress(OSError):
                     os.truncate(destination, 0)
-                last_try = attempt == MAX_ROOM_TRIES - 1
-                if not make_room(self._max_video_bytes if last_try else 2 * received[0] + ROOM_STEP_BYTES):
+                if not make_room(2 * received[0] + ROOM_STEP_BYTES):
                     raise
 
     async def _stream(

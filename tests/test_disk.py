@@ -350,3 +350,19 @@ def test_a_video_much_larger_than_the_free_space_is_kept_by_deleting_old_results
     assert video_handle(result) in kept
     assert len(kept & set(old)) == 1
     assert kept & set(old) == {old[-1]}
+
+
+def test_a_video_far_larger_than_the_free_space_keeps_what_it_does_not_need_deleted(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=2 * MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    old = {video_handle(alice.call("generate_video", prompt=str(n))) for n in range(12)}
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    FullDisk(stack, monkeypatch, used + MIB // 2)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=10 * MIB, chunked=True)
+    result = alice.call("generate_video", prompt="big")
+    assert not result.is_error, result.text
+    kept = set(files(stack))
+    assert video_handle(result) in kept
+    assert kept & old
+    assert len(kept & old) < len(old)

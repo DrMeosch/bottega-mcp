@@ -237,12 +237,13 @@ def test_make_room_deletes_nothing_when_the_file_fits(directory, monkeypatch):
     assert store.get(ALICE, kept.handle) == kept
 
 
-def test_make_room_reports_failure_when_nothing_more_can_be_deleted(directory, monkeypatch):
+def test_make_room_reports_failure_only_when_there_was_nothing_to_delete(directory, monkeypatch):
     store = new_store(directory, max_bytes=0)
     put(store, ALICE, 5000)
     stub_free(monkeypatch, store, lambda s: 0)
-    assert store.make_room(1_000_000) is False
+    assert store.make_room(1_000_000) is True
     assert len(store) == 0
+    assert store.make_room(1_000_000) is False
 
 
 def test_free_space_reserve_of_zero_is_off(directory, monkeypatch):
