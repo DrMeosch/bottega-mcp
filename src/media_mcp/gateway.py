@@ -72,11 +72,14 @@ VEO_REFERENCE_TYPE = "asset"
 class GatewayError(Exception):
     """One model call failed. The message is short and safe to show to the chat."""
 
-    def __init__(self, reason: str, *, status: int | None = None, retryable: bool = False) -> None:
+    def __init__(
+        self, reason: str, *, status: int | None = None, retryable: bool = False, timed_out: bool = False
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
         self.retryable = retryable
+        self.timed_out = timed_out
 
 
 class Gateway:
@@ -84,6 +87,23 @@ class Gateway:
         self._client = client
         self._max_image_bytes = max_image_bytes
         self._max_video_bytes = max_video_bytes
+
+    async def check(self, wait_seconds: float) -> str | None:
+        """Whether the gateway answers and takes the key: None when it does, else why not. Asks its model
+        list, which costs nothing."""
+        response = None
+        try:
+            with anyio.move_on_after(wait_seconds):
+                response = await self._client.get("models", timeout=wait_seconds)
+        except httpx2.HTTPError as exc:
+            return _transport_error(exc).reason
+        if response is None:
+            return "the gateway timed out"
+        if response.status_code in (401, 403):
+            return f"the gateway refused the key (HTTP {response.status_code})"
+        if response.status_code >= 500:
+            return f"the gateway failed (HTTP {response.status_code})"
+        return None
 
     async def generate(self, *, model: str, prompt: str, size: str | None, user: str) -> Image:
         body: dict[str, object] = {"model": model, "prompt": prompt, "n": 1, "user": user}
@@ -342,7 +362,7 @@ def _failure_text(job: dict[str, object]) -> str:
 
 def _transport_error(exc: httpx2.HTTPError) -> GatewayError:
     if isinstance(exc, httpx2.TimeoutException):
-        return GatewayError("the gateway timed out", retryable=True)
+        return GatewayError("the gateway timed out", retryable=True, timed_out=True)
     return GatewayError(f"the gateway could not be reached ({type(exc).__name__})", retryable=True)
 
 

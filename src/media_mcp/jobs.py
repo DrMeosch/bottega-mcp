@@ -13,7 +13,8 @@ did not as failed. A running job whose heartbeat is older than STALE_SECONDS (it
 marked failed. An outcome that could not be written (the database was away) is kept in memory and
 written again by the maintenance.
 
-A job belongs to the user who started it; another user is told that there is no such job.
+A job belongs to the user who started it; another user is told that there is no such job. An admin (an
+admin client token on REST) reaches every user's jobs.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from anyio.abc import TaskGroup
 from psycopg.types.json import Jsonb
 
 from .db import Database, DatabaseUnavailable, epoch, utc
+from .errors import Kind
 from .store import StoreWriteError
 
 logger = logging.getLogger(__name__)
@@ -77,7 +79,11 @@ class Done:
 
 
 class JobFailed(Exception):
-    """The job's work failed; the message is the error the tool answers with."""
+    """The job's work failed; the message is the error the tool answers with, `kind` its kind."""
+
+    def __init__(self, message: str, kind: Kind = "internal") -> None:
+        super().__init__(message)
+        self.kind: Kind = kind
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,9 @@ class Job:
     primary_error: str | None = None
     primary_model: str | None = None
     frame_file: str | None = None
+    error_kind: str | None = None
+    # The client the call came through (see migration 0003).
+    caller: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -113,7 +122,7 @@ class Job:
 _COLUMNS = (
     "id, user_id, chat_id, tool, arguments, state, result_handle, result_note, error, created_at, "
     "started_at, finished_at, heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, "
-    "gateway_started_at, primary_error, primary_model, frame_file"
+    "gateway_started_at, primary_error, primary_model, frame_file, error_kind, caller"
 )
 
 
@@ -139,6 +148,8 @@ def _job_of(row: Sequence[Any]) -> Job:
         primary_error,
         primary_model,
         frame_file,
+        error_kind,
+        caller,
     ) = row
     return Job(
         id=job_id,
@@ -161,6 +172,8 @@ def _job_of(row: Sequence[Any]) -> Job:
         primary_error=primary_error,
         primary_model=primary_model,
         frame_file=frame_file,
+        error_kind=error_kind,
+        caller=caller,
     )
 
 
@@ -185,6 +198,7 @@ class Outcome:
     handle: str | None = None
     note: str | None = None
     error: str | None = None
+    error_kind: Kind | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +305,7 @@ class JobRunner:
         tool: str,
         arguments: dict[str, Any],
         inputs: Mapping[str, bytes] | None = None,
+        caller: str | None = None,
     ) -> str:
         """Record a new running job and return its id. DatabaseUnavailable when it cannot be recorded,
         StoreWriteError when its inputs cannot be written.
@@ -305,8 +320,9 @@ class JobRunner:
         async with self._db.connection() as connection:
             await connection.execute(
                 "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
-                "heartbeat_at, frame_file) VALUES (%s, %s, %s, %s, %s, 'running', now(), now(), now(), %s)",
-                (job_id, user_id, chat_id, tool, Jsonb(arguments), frame_file),
+                "heartbeat_at, frame_file, caller) "
+                "VALUES (%s, %s, %s, %s, %s, 'running', now(), now(), now(), %s, %s)",
+                (job_id, user_id, chat_id, tool, Jsonb(arguments), frame_file, caller),
             )
         if files is not None and frame_file is not None and inputs:
             try:
@@ -378,10 +394,10 @@ class JobRunner:
                     done = await work(Progress(self, active.job_id))
                     outcome = Outcome("succeeded", self._clock(), handle=done.handle, note=done.note)
                 except JobFailed as exc:
-                    outcome = Outcome("failed", self._clock(), error=_clip(str(exc)))
+                    outcome = Outcome("failed", self._clock(), error=_clip(str(exc)), error_kind=exc.kind)
                 except Exception:
                     logger.exception("job %s failed with an unexpected error", active.job_id[:12])
-                    outcome = Outcome("failed", self._clock(), error=UNEXPECTED)
+                    outcome = Outcome("failed", self._clock(), error=UNEXPECTED, error_kind="internal")
             if outcome is None and active.cancelled:
                 outcome = Outcome("cancelled", self._clock())
             # Else the shutdown stopped it: its row stays running, for the next start.
@@ -410,34 +426,38 @@ class JobRunner:
 
     # --- reading ---------------------------------------------------------------------------------------
 
-    async def get(self, user_id: str, job_id: str) -> Job | None:
-        """The job `job_id` of `user_id`, or None. DatabaseUnavailable when the database is away."""
+    async def get(self, user_id: str | None, job_id: str) -> Job | None:
+        """The job `job_id` of `user_id` (None: of any user), or None. DatabaseUnavailable when the database
+        is away."""
         if not ID_PATTERN.fullmatch(job_id):
             return None
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                f"SELECT {_COLUMNS} FROM job WHERE id = %s AND user_id = %s",  # noqa: S608 - constant columns
-                (job_id, user_id),
+                f"SELECT {_COLUMNS} FROM job "  # noqa: S608 - constant columns
+                "WHERE id = %(id)s AND (%(user)s::text IS NULL OR user_id = %(user)s)",
+                {"id": job_id, "user": user_id},
             )
             row = await cursor.fetchone()
         return None if row is None else self._with_pending(_job_of(row))
 
     async def find(
         self,
-        user_id: str,
+        user_id: str | None,
         *,
         state: State | None = None,
         limit: int = DEFAULT_LIST_LIMIT,
         before: str | None = None,
     ) -> list[Job]:
-        """The jobs of `user_id`, newest first, after the job `before` when given."""
+        """The jobs of `user_id` (None: of every user), newest first, after the job `before` when given."""
         limit = max(1, min(limit, MAX_LIST_LIMIT))
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                f"SELECT {_COLUMNS} FROM job WHERE user_id = %(user)s "  # noqa: S608 - constant columns
+                f"SELECT {_COLUMNS} FROM job "  # noqa: S608 - constant columns
+                "WHERE (%(user)s::text IS NULL OR user_id = %(user)s) "
                 "AND (%(state)s::text IS NULL OR state = %(state)s) "
                 "AND (%(before)s::text IS NULL OR (created_at, id) < "
-                "(SELECT created_at, id FROM job WHERE id = %(before)s AND user_id = %(user)s)) "
+                "(SELECT created_at, id FROM job WHERE id = %(before)s "
+                "AND (%(user)s::text IS NULL OR user_id = %(user)s))) "
                 "ORDER BY created_at DESC, id DESC LIMIT %(limit)s",
                 {"user": user_id, "state": state, "before": before, "limit": limit},
             )
@@ -450,10 +470,17 @@ class JobRunner:
             return job
         return _ended(job, outcome)
 
+    async def count_by_state(self) -> dict[str, int]:
+        """How many jobs there are in each state. DatabaseUnavailable when the database is away."""
+        async with self._db.connection() as connection:
+            cursor = await connection.execute("SELECT state, count(*) FROM job GROUP BY state")
+            return {state: count for state, count in await cursor.fetchall()}
+
     # --- cancelling and deleting -----------------------------------------------------------------------
 
-    async def cancel(self, user_id: str, job_id: str) -> Cancellation | None:
-        """Cancel the job `job_id` of `user_id` if it still runs. None when there is no such job."""
+    async def cancel(self, user_id: str | None, job_id: str) -> Cancellation | None:
+        """Cancel the job `job_id` of `user_id` (None: of any user) if it still runs. None when there is no
+        such job."""
         job = await self.get(user_id, job_id)
         if job is None:
             return None
@@ -461,7 +488,7 @@ class JobRunner:
         billed = bool(job.gateway_video_id) or (active is not None and active.gateway is not None)
         if job.finished:
             return Cancellation(job, billed=billed, cancelled=False)
-        if active is not None and active.user_id == user_id:
+        if active is not None and user_id in (None, active.user_id):
             active.cancelled = True
             active.scope.cancel()
             with anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
@@ -472,30 +499,34 @@ class JobRunner:
         return Cancellation(after, billed=billed, cancelled=after.state == "cancelled")
 
     async def delete(
-        self, user_id: str, *, job_ids: Sequence[str] = (), finished_before: float | None = None
+        self, user_id: str | None, *, job_ids: Sequence[str] = (), finished_before: float | None = None
     ) -> tuple[list[str], list[str]]:
-        """Delete finished jobs of `user_id`: those named, or those that ended before `finished_before`.
+        """Delete finished jobs of `user_id` (None: of every user): those named, or those that ended before
+        `finished_before`.
 
         Returns (deleted ids, ids that still run and were kept).
         """
         ids = [job_id for job_id in dict.fromkeys(job_ids) if ID_PATTERN.fullmatch(job_id)]
+        owner = "(%(user)s::text IS NULL OR user_id = %(user)s)"
         async with self._db.connection() as connection:
             if ids:
                 cursor = await connection.execute(
-                    "DELETE FROM job WHERE user_id = %s AND id = ANY(%s) AND state = ANY(%s) RETURNING id",
-                    (user_id, ids, list(FINISHED)),
+                    f"DELETE FROM job WHERE {owner} AND id = ANY(%(ids)s) "  # noqa: S608 - constant text
+                    "AND state = ANY(%(states)s) RETURNING id",
+                    {"user": user_id, "ids": ids, "states": list(FINISHED)},
                 )
                 deleted = [row[0] for row in await cursor.fetchall()]
                 cursor = await connection.execute(
-                    "SELECT id FROM job WHERE user_id = %s AND id = ANY(%s) AND state = ANY(%s)",
-                    (user_id, ids, list(ACTIVE)),
+                    f"SELECT id FROM job WHERE {owner} AND id = ANY(%(ids)s) "  # noqa: S608 - constant text
+                    "AND state = ANY(%(states)s)",
+                    {"user": user_id, "ids": ids, "states": list(ACTIVE)},
                 )
                 kept = [row[0] for row in await cursor.fetchall()]
             elif finished_before is not None:
                 cursor = await connection.execute(
-                    "DELETE FROM job WHERE user_id = %s AND state = ANY(%s) AND finished_at < %s "
-                    "RETURNING id",
-                    (user_id, list(FINISHED), utc(finished_before)),
+                    f"DELETE FROM job WHERE {owner} AND state = ANY(%(states)s) "  # noqa: S608 - constant text
+                    "AND finished_at < %(before)s RETURNING id",
+                    {"user": user_id, "states": list(FINISHED), "before": utc(finished_before)},
                 )
                 deleted = [row[0] for row in await cursor.fetchall()]
                 kept = []
@@ -522,12 +553,13 @@ class JobRunner:
             # The first end stands: a job that a cancel ended is not marked succeeded after, and back.
             await connection.execute(
                 "UPDATE job SET state = %s, result_handle = %s, result_note = %s, error = %s, "
-                "finished_at = %s, heartbeat_at = now() WHERE id = %s AND state = ANY(%s)",
+                "error_kind = %s, finished_at = %s, heartbeat_at = now() WHERE id = %s AND state = ANY(%s)",
                 (
                     outcome.state,
                     outcome.handle,
                     outcome.note,
                     outcome.error,
+                    outcome.error_kind,
                     utc(outcome.finished_at),
                     job_id,
                     list(ACTIVE),
@@ -592,9 +624,9 @@ class JobRunner:
                         (own, list(ACTIVE)),
                     )
                 cursor = await connection.execute(
-                    "UPDATE job SET state = 'failed', error = %s, finished_at = now() "
-                    "WHERE state = ANY(%s) AND heartbeat_at < now() - make_interval(secs => %s) "
-                    "AND NOT id = ANY(%s) RETURNING id",
+                    "UPDATE job SET state = 'failed', error = %s, error_kind = 'unavailable', "
+                    "finished_at = now() WHERE state = ANY(%s) "
+                    "AND heartbeat_at < now() - make_interval(secs => %s) AND NOT id = ANY(%s) RETURNING id",
                     (LOST, list(ACTIVE), STALE_SECONDS, own),
                 )
                 lost = [row[0] for row in await cursor.fetchall()]
@@ -620,8 +652,8 @@ class JobRunner:
                 work = resume(job, self._read_inputs(job.frame_file))
                 if work is None:
                     await connection.execute(
-                        "UPDATE job SET state = 'failed', error = %s, finished_at = now() "
-                        "WHERE id = %s AND state = ANY(%s)",
+                        "UPDATE job SET state = 'failed', error = %s, error_kind = 'unavailable', "
+                        "finished_at = now() WHERE id = %s AND state = ANY(%s)",
                         (INTERRUPTED, job.id, list(ACTIVE)),
                     )
                     continue
@@ -651,6 +683,7 @@ def _ended(job: Job, outcome: Outcome) -> Job:
             "result_handle": outcome.handle,
             "result_note": outcome.note,
             "error": outcome.error,
+            "error_kind": outcome.error_kind,
             "finished_at": outcome.finished_at,
         }
     )

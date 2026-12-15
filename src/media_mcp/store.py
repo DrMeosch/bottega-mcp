@@ -2,11 +2,12 @@
 
 Each result is a file in the store directory, readable by the server's user only, named by its handle,
 and a row of the table `result` (owner, chat, kind, model, prompt, size, file, type, creation, expiry,
-cost). Memory holds an index of the rows whose files exist, rebuilt from the database at startup. A
-result expires after a TTL, and the oldest results are evicted when a configured byte limit or the
-free-space reserve would be crossed: their files are deleted and their rows marked expired, never
-deleted, so that the history stays. A pinned result is kept past its TTL and never evicted; its owner can
-unpin it again, or delete it (its file is deleted and its row marked deleted, also kept).
+cost, tool, calling client). Memory holds an index of the rows whose files exist, rebuilt from the
+database at startup. A result expires after a TTL, and the oldest results are evicted when a configured
+byte limit or the free-space reserve would be crossed: their files are deleted and their rows marked
+expired, never deleted, so that the history stays. A pinned result is kept past its TTL and never
+evicted; its owner can unpin it again, or delete it (its file is deleted and its row marked deleted, also
+kept).
 A handle only resolves inside the scope that created it.
 
 A result is written in this order: its content goes to a temporary file, which is renamed into place,
@@ -93,18 +94,23 @@ class StoredMedia:
     # Pixel size of an image; None for a video.
     width: int | None = None
     height: int | None = None
+    # What the gateway reported the call cost (None when it did not say).
+    cost: Decimal | None = None
     # Kept past expires_at and never evicted, until unpinned.
     pinned: bool = False
 
 
 @dataclass(frozen=True)
 class Provenance:
-    """What made a result, kept in its row only: the prompt, the job, the cost and the gateway's video id."""
+    """What made a result, kept in its row: the prompt, the job, the cost, the gateway's video id, the tool,
+    and the client the call came through (`caller`)."""
 
     prompt: str | None = None
     job_id: str | None = None
     cost: Decimal | None = None
     gateway_video_id: str | None = None
+    tool: str | None = None
+    caller: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,10 @@ class ResultRow:
     pinned_at: float | None
     deleted_by: str | None
 
+    # The tool that made it and the client it was called through (None on rows from before).
+    tool: str | None = None
+    caller: str | None = None
+
     @property
     def pinned(self) -> bool:
         return self.pinned_at is not None and self.expired_at is None
@@ -148,7 +158,7 @@ _POSITION = "(SELECT created_at, seq FROM result WHERE handle = {handle}{mine})"
 
 _ROW_COLUMNS = (
     "handle, kind, user_id, chat_id, model, prompt, created_at, expires_at, expired_at, expired_reason, "
-    "size_bytes, cost, mime_type, width, height, pinned_at, deleted_by"
+    "size_bytes, cost, mime_type, width, height, pinned_at, deleted_by, tool, caller"
 )
 
 
@@ -279,6 +289,7 @@ class MediaStore:
             expires_at=now + self._ttl,
             width=width,
             height=height,
+            cost=provenance.cost,
         )
         os.rename(temp, entry.path)
         try:
@@ -581,6 +592,27 @@ class MediaStore:
         if handle in self._unrecorded and not await self.flush():
             raise DatabaseUnavailable()
 
+    async def costs(self, handles: list[str]) -> dict[str, Decimal | None]:
+        """What the gateway reported each of these results cost (None: it did not say). A handle without a
+        row is left out. DatabaseUnavailable when the database is away."""
+        if not handles:
+            return {}
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT handle, cost FROM result WHERE handle = ANY(%s)", (handles,)
+            )
+            return {handle: cost for handle, cost in await cursor.fetchall()}
+
+    async def spend(self) -> list[tuple[str, str, Decimal]]:
+        """What the gateway reported all results cost together, per tool and model: (tool, model, total).
+        A result whose tool is not known counts under `unknown`. DatabaseUnavailable when it is away."""
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT coalesce(tool, 'unknown'), model, sum(cost) FROM result WHERE cost IS NOT NULL "
+                "GROUP BY 1, 2 ORDER BY 1, 2"
+            )
+            return [(tool, model, total) for tool, model, total in await cursor.fetchall()]
+
     async def gateway_video_id(self, handle: str) -> str | None:
         """The gateway's id of the video result `handle` (None when it is not known, for example for a result
         imported from before the database). DatabaseUnavailable when the database is away."""
@@ -664,8 +696,9 @@ class MediaStore:
         async with self._db.connection() as connection:
             await connection.execute(
                 "INSERT INTO result (handle, kind, user_id, chat_id, model, prompt, size_bytes, file_name, "
-                "mime_type, width, height, created_at, expires_at, cost, gateway_video_id, job_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "mime_type, width, height, created_at, expires_at, cost, gateway_video_id, job_id, tool, "
+                "caller) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (handle) DO NOTHING",
                 (
                     entry.handle,
@@ -684,6 +717,8 @@ class MediaStore:
                     provenance.cost,
                     provenance.gateway_video_id,
                     provenance.job_id,
+                    provenance.tool,
+                    provenance.caller,
                 ),
             )
 
@@ -747,6 +782,8 @@ class MediaStore:
             "job_id": provenance.job_id,
             "cost": None if provenance.cost is None else str(provenance.cost),
             "gateway_video_id": provenance.gateway_video_id,
+            "tool": provenance.tool,
+            "caller": provenance.caller,
         }
         self._write_atomically(self._dir / (entry.handle + META_SUFFIX), json.dumps(record).encode())
 
@@ -784,7 +821,8 @@ class MediaStore:
         async with self._db.connection() as connection:
             cursor = await connection.execute(
                 "SELECT handle, kind, user_id, chat_id, model, size_bytes, file_name, mime_type, width, "
-                "height, created_at, expires_at, pinned_at FROM result WHERE expired_at IS NULL ORDER BY seq"
+                "height, created_at, expires_at, cost, pinned_at FROM result WHERE expired_at IS NULL "
+                "ORDER BY seq"
             )
             rows = await cursor.fetchall()
         live: set[str] = set()
@@ -877,7 +915,10 @@ class MediaStore:
                 job_id=_optional_text(meta.get("job_id")),
                 cost=None if cost is None else Decimal(_text(cost)),
                 gateway_video_id=_optional_text(meta.get("gateway_video_id")),
+                tool=_optional_text(meta.get("tool")),
+                caller=_optional_text(meta.get("caller")),
             )
+            entry = replace(entry, cost=provenance.cost)
             sequence = _whole(meta.get("sequence", 0))
             matches = meta.get("handle") == handle
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as exc:
@@ -917,6 +958,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         height,
         created,
         expires,
+        cost,
         pinned_at,
     ) = row
     return StoredMedia(
@@ -931,6 +973,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         expires_at=expires.timestamp(),
         width=width,
         height=height,
+        cost=cost,
         pinned=pinned_at is not None,
     )
 
@@ -954,6 +997,8 @@ def _row_of(row: Any) -> ResultRow:
         height,
         pinned_at,
         deleted_by,
+        tool,
+        caller,
     ) = row
     return ResultRow(
         handle=handle,
@@ -973,6 +1018,8 @@ def _row_of(row: Any) -> ResultRow:
         height=height,
         pinned_at=epoch(pinned_at),
         deleted_by=deleted_by,
+        tool=tool,
+        caller=caller,
     )
 
 

@@ -58,6 +58,7 @@ def test_required_settings(name):
         ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
         ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
         ("MEDIA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
+        ("MEDIA_MCP_OPENWEBUI_JWT_SECRET", "too-short"),
         ("MEDIA_MCP_GALLERY_LINK_DAYS", "0.5"),
         ("MEDIA_MCP_GALLERY_LINK_DAYS", "never"),
         ("MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES", "0"),
@@ -124,6 +125,10 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_LOG_LEVEL": "debug",
         "MEDIA_MCP_JOB_WAIT_SECONDS": "45",
         "MEDIA_MCP_SHUTDOWN_GRACE_SECONDS": "3",
+        "MEDIA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
+        "MEDIA_MCP_USER_TOKENS": "alice-laptop:dummy-personal-token-01:user-alice",
+        "MEDIA_MCP_ADMIN_TOKENS": "ops:dummy-admin-token-000001",
+        "MEDIA_MCP_OPENWEBUI_JWT_SECRET": "dummy-forward-user-jwt-secret",
     }
     settings = Settings.from_env(env)
     assert settings.database_url == MINIMAL["MEDIA_MCP_DATABASE_URL"]
@@ -150,6 +155,12 @@ def test_every_setting_is_read_and_documented():
     assert settings.gallery_link_days == 7
     assert settings.port == 9000
     assert settings.log_level == "DEBUG"
+    assert [(t.role, t.name, t.user) for t in settings.client_tokens] == [
+        ("service", "openwebui", None),
+        ("user", "alice-laptop", "user-alice"),
+        ("admin", "ops", None),
+    ]
+    assert settings.openwebui_jwt_secret == "dummy-forward-user-jwt-secret"
     readme = (ROOT / "README.md").read_text()
     for name in env:
         assert f"`{name}`" in readme, f"{name} is not documented in the README"
@@ -161,8 +172,12 @@ def test_secrets_are_not_in_the_repr():
             **MINIMAL,
             "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value",
             "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
+            "MEDIA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
+            "MEDIA_MCP_OPENWEBUI_JWT_SECRET": "dummy-forward-user-jwt-secret",
         }
     )
+    assert "dummy-service-token" not in repr(settings)
+    assert "dummy-forward-user-jwt-secret" not in repr(settings)
     assert "dummy-key-value" not in repr(settings)
     assert "dummy-link-signing-key" not in repr(settings)
     assert "secret" not in repr(settings)

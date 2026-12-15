@@ -37,7 +37,12 @@ class AuthError(Exception):
 
 
 class FileFetchError(Exception):
-    """A file could not be read from Open WebUI."""
+    """A file could not be read from Open WebUI. `kind`: not_found, too_large or gateway (Open WebUI
+    failed)."""
+
+    def __init__(self, message: str, kind: str = "gateway") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def file_id_from_url(value: str) -> str | None:
@@ -90,20 +95,22 @@ class OpenWebUI:
                 "GET", f"/api/v1/files/{file_id}/content", headers=_bearer(token)
             ) as response:
                 if response.status_code in (401, 403, 404):
-                    raise FileFetchError(f"file {file_id} was not found or is not shared with this user")
+                    raise FileFetchError(
+                        f"file {file_id} was not found or is not shared with this user", "not_found"
+                    )
                 if response.status_code != 200:
                     raise FileFetchError(
                         f"Open WebUI answered HTTP {response.status_code} for file {file_id}"
                     )
                 declared = response.headers.get("content-length")
                 if declared and declared.isdigit() and int(declared) > self._max_file_bytes:
-                    raise FileFetchError(f"file {file_id} is too large")
+                    raise FileFetchError(f"file {file_id} is too large", "too_large")
                 chunks: list[bytes] = []
                 size = 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > self._max_file_bytes:
-                        raise FileFetchError(f"file {file_id} is too large")
+                        raise FileFetchError(f"file {file_id} is too large", "too_large")
                     chunks.append(chunk)
         except httpx2.HTTPError as exc:
             raise FileFetchError(f"Open WebUI could not be reached for file {file_id}") from exc

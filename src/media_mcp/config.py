@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
+from .access import ClientToken, TokenConfigError, parse_tokens
+
 logger = logging.getLogger(__name__)
 
 PREFIX = "MEDIA_MCP_"
@@ -26,6 +28,8 @@ MAX_PREVIEW_BYTES = 700 * 1024
 JOB_WAIT_MARGIN_SECONDS = 60.0
 # A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
 MIN_LINK_KEY_CHARS = 32
+# The secret that verifies forwarded user JWTs must be at least this long.
+MIN_JWT_SECRET_CHARS = 16
 # A route is a model and at most one fallback.
 MAX_ROUTE_MODELS = 2
 
@@ -104,6 +108,11 @@ class Settings:
     # How long a user's gallery link (signed with the same key) works
     gallery_link_days: float = 30.0
 
+    # REST: the client tokens (none: REST is off), and the secret that verifies the user JWT Open WebUI
+    # forwards (X-OpenWebUI-User-Jwt)
+    client_tokens: tuple[ClientToken, ...] = field(default=(), repr=False)
+    openwebui_jwt_secret: str | None = field(default=None, repr=False)
+
     # Server
     port: int = 8000
     log_level: str = "INFO"
@@ -133,6 +142,10 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
         reader = _Reader(env)
+        try:
+            client_tokens = parse_tokens(env, PREFIX)
+        except TokenConfigError as exc:
+            raise ConfigError(str(exc)) from None
         settings = cls(
             gateway_url=reader.url("GATEWAY_URL", required=True),
             gateway_api_key=reader.text("GATEWAY_API_KEY"),
@@ -170,12 +183,22 @@ class Settings:
             ),
             public_url=reader.url("PUBLIC_URL"),
             link_signing_key=reader.text("LINK_SIGNING_KEY"),
+            client_tokens=client_tokens,
+            openwebui_jwt_secret=reader.text("OPENWEBUI_JWT_SECRET"),
             gallery_link_days=reader.number("GALLERY_LINK_DAYS", 30.0),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
         if settings.link_signing_key is not None and len(settings.link_signing_key) < MIN_LINK_KEY_CHARS:
             raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
+        if (
+            settings.openwebui_jwt_secret is not None
+            and len(settings.openwebui_jwt_secret) < MIN_JWT_SECRET_CHARS
+        ):
+            raise ConfigError(
+                f"{PREFIX}OPENWEBUI_JWT_SECRET must have at least {MIN_JWT_SECRET_CHARS} characters "
+                "(the same value as Open WebUI's FORWARD_USER_INFO_HEADER_JWT_SECRET)"
+            )
         if not os.path.isabs(settings.store_dir):
             raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
         if settings.store_max_bytes and settings.max_image_bytes > settings.store_max_bytes:

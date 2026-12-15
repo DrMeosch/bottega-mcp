@@ -282,11 +282,14 @@ class GatewayStub:
     behaviours: dict[str, Behaviour] = field(default_factory=dict)
     requests: list[dict[str, object]] = field(default_factory=list)
     jobs: dict[str, VideoJob] = field(default_factory=dict)
+    # What GET /v1/models answers (the readiness check): 200 with the model list, or this status.
+    models_status: int = 200
 
     def reset(self) -> None:
         self.behaviours = {}
         self.requests = []
         self.jobs = {}
+        self.models_status = 200
 
     def video_calls(self, kind: str | None = None) -> list[dict[str, object]]:
         """Requests to the videos API: kind create, status or content."""
@@ -464,8 +467,16 @@ class GatewayStub:
 
             return StreamingResponse(chunks(), media_type="video/mp4")
 
+        async def models(request: Request) -> Response:
+            if refused := self._refused(request):
+                return refused
+            if self.models_status != 200:
+                return JSONResponse({"error": {"message": "stub"}}, status_code=self.models_status)
+            return JSONResponse({"object": "list", "data": [{"id": "model-default", "object": "model"}]})
+
         return Starlette(
             routes=[
+                Route("/v1/models", models, methods=["GET"]),
                 Route("/v1/images/generations", generations, methods=["POST"]),
                 Route("/v1/images/edits", edits, methods=["POST"]),
                 Route("/v1/videos", create_video, methods=["POST"]),
@@ -640,6 +651,13 @@ def main() -> None:
         help="Video jobs of MODEL complete only after SECONDS (repeatable)",
     )
     parser.add_argument(
+        "--cost",
+        action="append",
+        default=[],
+        metavar="MODEL=AMOUNT",
+        help="Calls of MODEL report AMOUNT in the gateway's cost header (repeatable)",
+    )
+    parser.add_argument(
         "--video-mb",
         action="append",
         default=[],
@@ -650,6 +668,9 @@ def main() -> None:
     openwebui, gateway = OpenWebUIStub(), GatewayStub()
     openwebui_app, gateway_app = openwebui.app(), gateway.app()
     apply_video_options(gateway, args.slow_video, args.video_mb)
+    for item in args.cost:
+        model, _, amount = item.partition("=")
+        gateway.behaviours.setdefault(model, Behaviour()).cost = amount
 
     async def serve() -> None:
         servers = [
