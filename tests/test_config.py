@@ -26,6 +26,11 @@ def test_minimal_configuration():
     # no video model in code: without one the video tool is not offered
     assert settings.video_model is None
     assert settings.video_fallback_model is None
+    # no video capability beyond a prompt and a starting frame unless models are named for it
+    assert settings.video_last_frame_models == ()
+    assert settings.video_reference_models == ()
+    assert settings.video_extend_models == ()
+    assert settings.video_remix_models == ()
     assert settings.gateway_api_key is None
     assert settings.store_ttl_seconds == 7 * 24 * 3600
     without_ttl = {k: v for k, v in vars(settings).items() if k != "store_ttl_seconds"}
@@ -53,6 +58,9 @@ def test_required_settings(name):
         ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
         ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
         ("MEDIA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
+        ("MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES", "0"),
+        ("MEDIA_MCP_VIDEO_LAST_FRAME_MODELS", "a, b, c"),
+        ("MEDIA_MCP_VIDEO_REFERENCE_MODELS", "a,b,c"),
     ],
 )
 def test_invalid_values(name, value):
@@ -92,6 +100,11 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_VIDEO_TIMEOUT_SECONDS": "300",
         "MEDIA_MCP_VIDEO_POLL_SECONDS": "5",
         "MEDIA_MCP_VIDEO_MAX_SECONDS": "12",
+        "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS": "lf, lf-fallback",
+        "MEDIA_MCP_VIDEO_REFERENCE_MODELS": "ref",
+        "MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES": "2",
+        "MEDIA_MCP_VIDEO_EXTEND_MODELS": "x1,x2,x3",
+        "MEDIA_MCP_VIDEO_REMIX_MODELS": " r1 , r1 ",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
         "MEDIA_MCP_STORE_DIR": "/srv/media-store",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
@@ -122,6 +135,11 @@ def test_every_setting_is_read_and_documented():
     assert settings.max_image_bytes == 8 * 1024 * 1024
     assert (settings.video_model, settings.video_fallback_model) == ("v", "vf")
     assert (settings.video_timeout, settings.video_poll_interval, settings.video_max_seconds) == (300, 5, 12)
+    assert settings.video_last_frame_models == ("lf", "lf-fallback")
+    assert settings.video_reference_models == ("ref",)
+    assert settings.video_max_reference_images == 2
+    assert settings.video_extend_models == ("x1", "x2", "x3")
+    assert settings.video_remix_models == ("r1",)
     assert settings.max_video_bytes == 32 * 1024 * 1024
     assert settings.preview_max_bytes == 256 * 1024
     assert settings.public_url == "https://media.example.org"

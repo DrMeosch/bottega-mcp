@@ -26,6 +26,8 @@ MAX_PREVIEW_BYTES = 700 * 1024
 JOB_WAIT_MARGIN_SECONDS = 60.0
 # A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
 MIN_LINK_KEY_CHARS = 32
+# A route is a model and at most one fallback.
+MAX_ROUTE_MODELS = 2
 
 
 class ConfigError(ValueError):
@@ -57,6 +59,15 @@ class Settings:
     video_timeout: float = 600.0  # one model's whole job: create, wait, download
     video_poll_interval: float = 10.0
     video_max_seconds: int = 8
+    # Video capabilities beyond a prompt and a starting frame; empty: the argument or tool is not offered.
+    # A last frame and reference images: the model for such a video, and optionally its fallback.
+    video_last_frame_models: tuple[str, ...] = ()
+    video_reference_models: tuple[str, ...] = ()
+    video_max_reference_images: int = 3
+    # Extending and remixing: the models whose videos the gateway can extend or remix (the model that made
+    # a video does it).
+    video_extend_models: tuple[str, ...] = ()
+    video_remix_models: tuple[str, ...] = ()
 
     # Open WebUI (internal base URL, used to validate the user's token and fetch the user's files)
     openwebui_url: str
@@ -134,6 +145,11 @@ class Settings:
             video_timeout=reader.number("VIDEO_TIMEOUT_SECONDS", 600.0),
             video_poll_interval=reader.number("VIDEO_POLL_SECONDS", 10.0),
             video_max_seconds=int(reader.number("VIDEO_MAX_SECONDS", 8, minimum=1)),
+            video_last_frame_models=reader.models("VIDEO_LAST_FRAME_MODELS", limit=MAX_ROUTE_MODELS),
+            video_reference_models=reader.models("VIDEO_REFERENCE_MODELS", limit=MAX_ROUTE_MODELS),
+            video_max_reference_images=int(reader.number("VIDEO_MAX_REFERENCE_IMAGES", 3, minimum=1)),
+            video_extend_models=reader.models("VIDEO_EXTEND_MODELS"),
+            video_remix_models=reader.models("VIDEO_REMIX_MODELS"),
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
             database_url=reader.database_url("DATABASE_URL"),
@@ -177,6 +193,16 @@ class _Reader:
                 raise ConfigError(f"{PREFIX}{name} is required")
             return None
         return value
+
+    def models(self, name: str, *, limit: int | None = None) -> tuple[str, ...]:
+        """Model names separated by commas (at most `limit`: a model and its fallback)."""
+        value = self.text(name)
+        if value is None:
+            return ()
+        models = tuple(dict.fromkeys(model.strip() for model in value.split(",") if model.strip()))
+        if limit is not None and len(models) > limit:
+            raise ConfigError(f"{PREFIX}{name} names a model and at most one fallback, separated by a comma")
+        return models
 
     def url(self, name: str, *, required: bool = False) -> str | None:
         value = self.text(name, required=required)

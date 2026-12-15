@@ -16,7 +16,7 @@ import psycopg
 import pytest
 
 from media_mcp.store import WRITE_MARGIN_BYTES
-from tests.stubs import ALICE_TOKEN, BOB_TOKEN, Behaviour, mp4
+from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, Behaviour, mp4
 
 PUBLIC_URL = "https://media.example.org"
 
@@ -387,3 +387,34 @@ def test_the_video_kept_after_a_full_disk_in_the_middle_is_complete(stack, monke
     result = alice.call("generate_video", prompt="new")
     assert not result.is_error, result.text
     assert files(stack)[video_handle(result)] == mp4(2 * MIB, "video-default")
+
+
+def test_a_start_frame_on_a_full_disk_deletes_the_oldest_results_it_needs(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(3)]
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    # No byte free: the start frame is written only after old results make room for it.
+    FullDisk(stack, monkeypatch, used)
+    result = alice.call("generate_video", prompt="new", image=f"/api/v1/files/{ALICE_FILE}/content")
+    assert not result.is_error, result.text
+    [create] = stack.gateway.video_calls("create")[3:]
+    assert create["input_reference"][:8] == b"\x89PNG\r\n\x1a\n"
+    assert old[0] not in files(stack)
+    assert video_handle(result) in files(stack)
+
+
+def test_a_start_frame_that_cannot_be_stored_is_a_clear_error_that_names_no_path(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    alice = stack.client(ALICE_TOKEN)
+    FullDisk(stack, monkeypatch, 0)
+    result = alice.call("generate_video", prompt="x", image=f"/api/v1/files/{ALICE_FILE}/content")
+    assert result.is_error
+    assert result.text.endswith("The server could not store the input images (the disk may be full).")
+    assert str(stack.store_dir) not in result.text
+    assert "frame_" not in result.text
+    assert stack.gateway.video_calls("create") == []
+    assert [path.name for path in stack.store_dir.iterdir() if path.name.startswith("frame_")] == []
+    with psycopg.connect(stack.database_url) as connection:
+        assert connection.execute("SELECT state FROM job").fetchall() == [("failed",)]
