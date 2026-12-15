@@ -852,7 +852,9 @@ def test_the_lists_page_over_kept_results_only(started, alice, signed_in, monkey
         started, "UPDATE result SET expired_at = now(), expired_reason = 'deleted' WHERE handle = %s", gone[0]
     )
     execute(
-        started, "UPDATE result SET expired_at = now(), expired_reason = 'ttl' WHERE handle = %s", gone[1]
+        started,
+        "UPDATE result SET expired_at = now(), expired_reason = 'retention' WHERE handle = %s",
+        gone[1],
     )
     execute(
         started, "UPDATE result SET expires_at = now() - interval '1 hour' WHERE handle = ANY(%s)", lapsed
@@ -862,7 +864,7 @@ def test_the_lists_page_over_kept_results_only(started, alice, signed_in, monkey
     assert shown_by(page, "image", "before") is None
     execute(started, "UPDATE result SET pinned_at = now() WHERE handle = %s", lapsed[1])
     page = signed_in.get(STUDIO + "edit_image")
-    assert picks_of(page, "image") == [lapsed[1], *newest_first[4:]]
+    assert picks_of(page, "image") == [lapsed[1], newest_first[4]]
 
 
 def test_a_video_list_pages_over_the_models_that_can_do_it(started, signed_in, monkeypatch):
