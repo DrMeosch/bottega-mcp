@@ -23,8 +23,9 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 
 from . import images
 from .config import Settings
-from .gateway import Gateway, GatewayError, Image, InputImage, Video
-from .jobs import Done, GatewayStart, Job, JobFailed, Progress, Work
+from .db import DatabaseUnavailable
+from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Video
+from .jobs import INPUT_ROLE, Done, GatewayStart, Job, JobFailed, Progress, Work
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
 from .store import MediaStore, Provenance, Scope, StoreDirectoryError, StoredMedia, StoreFullError
 
@@ -115,12 +116,64 @@ class Plan:
     tool: str
     arguments: dict[str, Any]
     work: Work
-    frame: bytes | None = None
+    # The images a video job starts from, ends on or takes after, by role, kept until the job ends.
+    inputs: dict[str, bytes] | None = None
 
 
+GENERATE_VIDEO = "generate_video"
+EXTEND_VIDEO = "extend_video"
+REMIX_VIDEO = "remix_video"
+VIDEO_TOOLS = frozenset({GENERATE_VIDEO, EXTEND_VIDEO, REMIX_VIDEO})
 # The verb of an answer, by tool.
-VERBS = {"generate_image": "Created", "edit_image": "Edited", "generate_video": "Created"}
-VIDEO_TOOL = "generate_video"
+VERBS = {
+    "generate_image": "Created",
+    "edit_image": "Edited",
+    GENERATE_VIDEO: "Created",
+    EXTEND_VIDEO: "Extended",
+    REMIX_VIDEO: "Remixed",
+}
+# What extend_video and remix_video do to a video, for errors.
+ACTIONS = {EXTEND_VIDEO: "extended", REMIX_VIDEO: "remixed"}
+# The reference to the most recent video of this server in the chat (`last` stays the last image).
+LAST_VIDEO = "last_video"
+# The roles of a video job's input images, as its input files name them (see jobs.input_file).
+INPUT_IMAGE = INPUT_ROLE
+INPUT_LAST_FRAME = "last_frame"
+INPUT_REFERENCE = "reference-"
+REFERENCE_IMAGES = "reference_images"
+
+
+@dataclass(frozen=True)
+class VideoFrames:
+    """The images of a video request: the frame it starts from, the frame it ends on, reference images."""
+
+    image: InputImage | None = None
+    last_frame: InputImage | None = None
+    references: tuple[InputImage, ...] = ()
+
+    @classmethod
+    def of(cls, inputs: dict[str, InputImage]) -> VideoFrames:
+        references = sorted(
+            (int(role.removeprefix(INPUT_REFERENCE)), image)
+            for role, image in inputs.items()
+            if role.startswith(INPUT_REFERENCE) and role.removeprefix(INPUT_REFERENCE).isdigit()
+        )
+        return cls(
+            inputs.get(INPUT_IMAGE), inputs.get(INPUT_LAST_FRAME), tuple(image for _, image in references)
+        )
+
+
+def video_roles(arguments: dict[str, Any]) -> list[str]:
+    """The input roles a generate_video job's arguments need."""
+    references = arguments.get("reference_images")
+    count = len(references) if isinstance(references, list) else 0
+    return [
+        *([INPUT_IMAGE] if arguments.get("image") else []),
+        *([INPUT_LAST_FRAME] if arguments.get("last_frame") else []),
+        *(f"{INPUT_REFERENCE}{index}" for index in range(1, count + 1)),
+    ]
+
+
 # A video resumed after a restart gets at least this long to finish, also when its time is up.
 MIN_RESUME_SECONDS = 60.0
 
@@ -250,6 +303,79 @@ def video_route(settings: Settings) -> Route:
     return Route(settings.video_model, _other(settings.video_fallback_model, settings.video_model))
 
 
+# What each video capability is called in an error, and the setting that names its models.
+CAPABILITIES: dict[str, tuple[str, str]] = {
+    INPUT_LAST_FRAME: ("a last frame (last_frame)", "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS"),
+    REFERENCE_IMAGES: ("reference images (reference_images)", "MEDIA_MCP_VIDEO_REFERENCE_MODELS"),
+    EXTEND_VIDEO: ("extending a video (extend_video)", "MEDIA_MCP_VIDEO_EXTEND_MODELS"),
+    REMIX_VIDEO: ("remixing a video (remix_video)", "MEDIA_MCP_VIDEO_REMIX_MODELS"),
+}
+
+
+def capability_models(settings: Settings, capability: str) -> tuple[str, ...]:
+    return {
+        INPUT_LAST_FRAME: settings.video_last_frame_models,
+        REFERENCE_IMAGES: settings.video_reference_models,
+        EXTEND_VIDEO: settings.video_extend_models,
+        REMIX_VIDEO: settings.video_remix_models,
+    }[capability]
+
+
+def not_offered(capability: str) -> ToolError:
+    what, setting = CAPABILITIES[capability]
+    return ToolError(f"This server does not offer {what}: no video model for it is configured ({setting}).")
+
+
+def capability_route(settings: Settings, capability: str) -> Route:
+    """The models a request that needs `capability` goes to: the first, then the second as its fallback.
+
+    Never a model without the capability: without one, the request fails with an error naming it.
+    """
+    models = capability_models(settings, capability)
+    if not models:
+        raise not_offered(capability)
+    return Route(models[0], models[1] if len(models) > 1 else None)
+
+
+def generation_route(settings: Settings, *, last_frame: bool, references: bool) -> Route:
+    """The route of a generate_video call: the video model, or the models of the capability it uses."""
+    if last_frame:
+        return capability_route(settings, INPUT_LAST_FRAME)
+    if references:
+        return capability_route(settings, REFERENCE_IMAGES)
+    return video_route(settings)
+
+
+def source_route(settings: Settings, capability: str, source: StoredMedia) -> Route:
+    """The route of a call that extends or remixes the video `source`: the gateway does it with the model
+    that made the video, so it has no fallback, and it is refused when that model lacks the capability."""
+    models = capability_models(settings, capability)
+    if not models:
+        raise not_offered(capability)
+    if source.model not in models:
+        what, setting = CAPABILITIES[capability]
+        raise ToolError(
+            f"Video {source.handle} was made with {source.model}, and this server does not offer {what} "
+            f"for videos of that model ({setting})."
+        )
+    return Route(source.model, None)
+
+
+async def _not_started(model: str) -> StartedVideo:
+    raise GatewayError(f"{model} cannot be started again after a restart")
+
+
+async def _video_frame(data: bytes, what: str) -> InputImage:
+    """An image as a video model takes it (PNG or JPEG)."""
+    try:
+        frame = await anyio.to_thread.run_sync(
+            lambda: images.for_gateway(data, formats=images.VIDEO_FRAME_FORMATS)
+        )
+    except images.InvalidImageError as exc:
+        raise ToolError(f"{what}: {exc}") from None
+    return InputImage(frame.data, frame.mime_type)
+
+
 def _other(fallback: str | None, primary: str) -> str | None:
     return fallback if fallback and fallback != primary else None
 
@@ -377,60 +503,182 @@ class MediaService:
         *,
         prompt: str,
         image: str | None = None,
+        last_frame: str | None = None,
+        reference_images: list[str] | None = None,
         aspect: str | None = None,
         seconds: int | None = None,
     ) -> Plan:
-        if self._links is None:
-            raise ToolError("Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
-        route = video_route(self._settings)
+        self._check_video_links()
         prompt = _check_prompt(prompt)
         size = VIDEO_SIZES.get(aspect) if aspect else None
         if aspect and size is None:
             raise ToolError(f"aspect must be one of {', '.join(VIDEO_SIZES)}")
-        max_seconds = self._settings.video_max_seconds
-        if seconds is not None and not 1 <= seconds <= max_seconds:
-            raise ToolError(f"seconds must be between 1 and {max_seconds}")
-        start: InputImage | None = None
-        if image and image.strip():
-            data = await self._load(caller, image, "image")
-            frame = await anyio.to_thread.run_sync(
-                lambda: images.for_gateway(data, formats=images.VIDEO_FRAME_FORMATS)
+        self._check_seconds(seconds)
+        image = image if image and image.strip() else None
+        last_frame = last_frame if last_frame and last_frame.strip() else None
+        refs = [ref for ref in reference_images or [] if ref and ref.strip()]
+        route = generation_route(self._settings, last_frame=bool(last_frame), references=bool(refs))
+        if last_frame and not image:
+            raise ToolError("last_frame needs image too: the clip goes from the first frame to the last.")
+        if refs and (image or last_frame):
+            raise ToolError(
+                "reference_images cannot be combined with image or last_frame: the model takes either "
+                "reference images or frames."
             )
-            start = InputImage(frame.data, frame.mime_type)
-        arguments = self._arguments(caller, prompt=prompt, image=image, aspect=aspect, seconds=seconds)
-        scope = caller.scope
+        limit = self._settings.video_max_reference_images
+        if len(refs) > limit:
+            raise ToolError(f"Too many reference_images: at most {limit} per video.")
+        named = [
+            *([(INPUT_IMAGE, image, "image")] if image else []),
+            *([(INPUT_LAST_FRAME, last_frame, "last_frame")] if last_frame else []),
+            *((f"{INPUT_REFERENCE}{index}", ref, "reference_images") for index, ref in enumerate(refs, 1)),
+        ]
+        inputs: dict[str, InputImage] = {}
+        for role, ref, what in named:
+            data = await self._load(caller, ref, what)
+            inputs[role] = await _video_frame(data, what)
+        arguments = self._arguments(
+            caller,
+            prompt=prompt,
+            image=image,
+            last_frame=last_frame,
+            reference_images=refs,
+            aspect=aspect,
+            seconds=seconds,
+        )
+        frames = VideoFrames.of(inputs)
         user_id = caller.user.id
 
-        async def work(progress: Progress) -> Done:
-            return await self._video_job(
-                progress,
-                route=route,
-                scope=scope,
-                user_id=user_id,
+        def start(model: str) -> Awaitable[StartedVideo]:
+            return self._gateway.start_video(
+                model=model,
                 prompt=prompt,
                 size=size,
                 seconds=seconds,
-                frame=start,
+                image=frames.image,
+                last_frame=frames.last_frame,
+                references=frames.references,
+                user=user_id,
             )
 
-        return Plan(VIDEO_TOOL, arguments, _job_work(VIDEO_TOOL, work), None if start is None else start.data)
+        return self._video_plan(
+            GENERATE_VIDEO, caller, route, prompt, start, arguments, {k: v.data for k, v in inputs.items()}
+        )
 
-    def resume(self, job: Job, frame_data: bytes | None) -> Work | None:
+    async def extend_video(self, caller: Caller, *, video: str, prompt: str) -> Plan:
+        return await self._from_video(caller, EXTEND_VIDEO, video, prompt)
+
+    async def remix_video(self, caller: Caller, *, video: str, prompt: str) -> Plan:
+        return await self._from_video(caller, REMIX_VIDEO, video, prompt)
+
+    async def _from_video(self, caller: Caller, tool: str, video: str, prompt: str) -> Plan:
+        """A call that makes a new video from one this server made: extend_video or remix_video."""
+        self._check_video_links()
+        if not capability_models(self._settings, tool):
+            raise not_offered(tool)
+        prompt = _check_prompt(prompt)
+        source, video_id = await self._load_video(caller, video, tool)
+        route = source_route(self._settings, tool, source)
+        arguments = self._arguments(caller, video=source.handle, prompt=prompt)
+        user_id = caller.user.id
+        call = self._gateway.extend_video if tool == EXTEND_VIDEO else self._gateway.remix_video
+
+        def start(model: str) -> Awaitable[StartedVideo]:
+            return call(model=model, video_id=video_id, prompt=prompt, user=user_id)
+
+        return self._video_plan(tool, caller, route, prompt, start, arguments)
+
+    def _video_plan(
+        self,
+        tool: str,
+        caller: Caller,
+        route: Route,
+        prompt: str,
+        start: Callable[[str], Awaitable[StartedVideo]],
+        arguments: dict[str, Any],
+        inputs: dict[str, bytes] | None = None,
+    ) -> Plan:
+        scope = caller.scope
+
+        async def work(progress: Progress) -> Done:
+            return await self._video_job(tool, progress, route=route, scope=scope, prompt=prompt, start=start)
+
+        return Plan(tool, arguments, _job_work(tool, work), inputs or None)
+
+    def _check_video_links(self) -> None:
+        if self._links is None:
+            raise ToolError("Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
+
+    def _check_seconds(self, seconds: int | None) -> None:
+        max_seconds = self._settings.video_max_seconds
+        if seconds is not None and not 1 <= seconds <= max_seconds:
+            raise ToolError(f"seconds must be between 1 and {max_seconds}")
+
+    async def _load_video(self, caller: Caller, ref: str, tool: str) -> tuple[StoredMedia, str]:
+        """A video result of the caller (`last_video` or its handle) and the gateway's id of it."""
+        ref = (ref or "").strip()
+        if ref == LAST_VIDEO:
+            stored = self._store.last(caller.scope, "video")
+            if stored is None:
+                raise ToolError(
+                    "There is no earlier video from this server in this chat (or it has expired). "
+                    "Use a video handle (vid_...)."
+                )
+        elif VIDEO_HANDLE.match(ref):
+            stored = self._store.get(caller.scope, ref)
+            if stored is None:
+                raise ToolError(
+                    f"Video {ref} is not available: it has expired or belongs to another chat. "
+                    "Only a video this server made and still keeps can be used."
+                )
+        elif ref == "last" or HANDLE.match(ref):
+            raise ToolError(
+                f"video: {ref} is an image. Pass a video: `{LAST_VIDEO}` or a video handle (vid_...)."
+            )
+        else:
+            raise ToolError(
+                f"video: {ref[:80]!r} is not a video reference. "
+                f"Use `{LAST_VIDEO}` or a video handle (vid_...)."
+            )
+        try:
+            video_id = await self._store.gateway_video_id(stored.handle)
+        except DatabaseUnavailable as exc:
+            raise ToolError(str(exc)) from None
+        if not video_id:
+            raise ToolError(
+                f"Video {stored.handle} cannot be {ACTIONS[tool]}: the gateway's id of it is not known "
+                "(it was made before this server recorded those ids)."
+            )
+        return stored, video_id
+
+    def resume(self, job: Job, inputs: dict[str, bytes]) -> Work | None:
         """The work that finishes a video job the gateway already runs (after a restart), or None.
 
         It follows the rules of a job that was never interrupted: when the recorded attempt fails, the
         fallback model is the next attempt.
         """
-        if job.tool != VIDEO_TOOL or not job.gateway_video_id or not job.gateway_model or self._links is None:
+        if job.tool not in VIDEO_TOOLS or not job.gateway_video_id or not job.gateway_model:
+            return None
+        if self._links is None:
             return None
         model = job.gateway_model
         attempt = job.gateway_attempt or 1
-        route = Route(model, _other(self._settings.video_fallback_model, model) if attempt == 1 else None)
         arguments = job.arguments
+        configured: Route | None = None
+        if job.tool == GENERATE_VIDEO:
+            # Extending and remixing have no fallback: the model that made the source video does them.
+            with contextlib.suppress(ToolError):  # the configuration no longer offers it: no fallback
+                configured = generation_route(
+                    self._settings,
+                    last_frame=bool(arguments.get(INPUT_LAST_FRAME)),
+                    references=bool(arguments.get(REFERENCE_IMAGES)),
+                )
+        fallback = None
+        if attempt == 1 and configured is not None and configured.primary == model:
+            fallback = configured.fallback
         scope = Scope(job.user_id, job.chat_id)
         prompt = arguments.get("prompt")
-        size = VIDEO_SIZES.get(arguments.get("aspect") or "")
-        seconds = arguments.get("seconds")
+        prompt = prompt if isinstance(prompt, str) else ""
         resumed = _Resumed(
             job.gateway_video_id,
             model,
@@ -439,55 +687,70 @@ class MediaService:
             job.primary_error if attempt == 2 else None,
             job.primary_model if attempt == 2 else None,
         )
+        tool = job.tool
 
         async def work(progress: Progress) -> Done:
-            frame: InputImage | None = None
-            fallback = route.fallback
-            if fallback and arguments.get("image"):
-                frame = await self._resume_frame(frame_data)
-                if frame is None:
-                    fallback = None
+            start = await self._resumed_start(job, inputs) if fallback else None
             return await self._video_job(
+                tool,
                 progress,
-                route=Route(route.primary, fallback),
+                route=Route(model, fallback if start is not None else None),
                 scope=scope,
-                user_id=job.user_id,
-                prompt=prompt if isinstance(prompt, str) else "",
-                size=size,
-                seconds=seconds if isinstance(seconds, int) else None,
-                frame=frame,
+                prompt=prompt,
+                start=start or _not_started,
                 resumed=resumed,
             )
 
-        return _job_work(VIDEO_TOOL, work)
+        return _job_work(tool, work)
 
-    @staticmethod
-    async def _resume_frame(data: bytes | None) -> InputImage | None:
-        if data is None:
-            return None
-        try:
-            frame = await anyio.to_thread.run_sync(
-                lambda: images.for_gateway(data, formats=images.VIDEO_FRAME_FORMATS)
-            )
-        except images.InvalidImageError:
-            return None
-        return InputImage(frame.data, frame.mime_type)
+    async def _resumed_start(
+        self, job: Job, inputs: dict[str, bytes]
+    ) -> Callable[[str], Awaitable[StartedVideo]] | None:
+        """How the fallback starts after a restart, from the job's arguments and kept input files; None
+        when something it needs is gone."""
+        arguments = job.arguments
+        prompt = arguments.get("prompt")
+        prompt = prompt if isinstance(prompt, str) else ""
+        seconds = arguments.get("seconds")
+        seconds = seconds if isinstance(seconds, int) else None
+        user_id = job.user_id
+        needed = video_roles(arguments)
+        frames: dict[str, InputImage] = {}
+        for role in needed:
+            data = inputs.get(role)
+            if data is None:
+                return None
+            try:
+                frames[role] = await _video_frame(data, role)
+            except ToolError:
+                return None
+        kept = VideoFrames.of(frames)
+        size = VIDEO_SIZES.get(arguments.get("aspect") or "")
+        return lambda model: self._gateway.start_video(
+            model=model,
+            prompt=prompt,
+            size=size,
+            seconds=seconds,
+            image=kept.image,
+            last_frame=kept.last_frame,
+            references=kept.references,
+            user=user_id,
+        )
 
     async def _video_job(
         self,
+        tool: str,
         progress: Progress,
         *,
         route: Route,
         scope: Scope,
-        user_id: str,
         prompt: str,
-        size: str | None,
-        seconds: int | None,
-        frame: InputImage | None,
+        start: Callable[[str], Awaitable[StartedVideo]],
         resumed: _Resumed | None = None,
     ) -> Done:
-        """Run a video job: the primary model, then the fallback once. `resumed` is a gateway job that is
-        already running, which the first call finishes instead of starting a new one."""
+        """Run a video job: the primary model, then the fallback once. `start(model)` starts the gateway job;
+        `resumed` is a gateway job that is already running, which the first call finishes instead of
+        starting a new one."""
         primary_error: GatewayError | None = None
 
         async def call(model: str, destination: Any) -> tuple[Video, str]:
@@ -500,14 +763,12 @@ class MediaService:
                 limit = max(
                     self._settings.video_timeout - (time.time() - gateway.started_at), MIN_RESUME_SECONDS
                 )
-                logger.info("generate_video job=%s resumed model=%s", progress.job_id[:12], model)
+                logger.info("%s job=%s resumed model=%s", tool, progress.job_id[:12], model)
             else:
                 limit = self._settings.video_timeout
             with self._time_limit(limit):
                 if gateway is None:
-                    started = await self._gateway.start_video(
-                        model=model, prompt=prompt, size=size, seconds=seconds, image=frame, user=user_id
-                    )
+                    started = await start(model)
                     video_id, cost = started.video_id, started.cost
                     await progress.gateway_started(
                         GatewayStart(
@@ -544,7 +805,7 @@ class MediaService:
             held_note = None
             if resumed and resumed.primary_error and resumed.primary_model:
                 held_note = f"fallback after {resumed.primary_model} failed: {resumed.primary_error}"
-            (video, video_id), model, note = await self._run("generate_video", "Video", route, attempt)
+            (video, video_id), model, note = await self._run(tool, "Video", route, attempt)
             return await self._keep_video(
                 scope, video, model, note or held_note, prompt, progress.job_id, video_id
             )
@@ -815,7 +1076,7 @@ def _arguments(last: str | None, **values: Any) -> dict[str, Any]:
     for name, value in values.items():
         if value is None or value == []:
             continue
-        if name in ("image", "mask"):
+        if name in ("image", "mask", "last_frame"):
             value = _reference(value, last)
         elif name == "reference_images":
             value = [_reference(ref, last) for ref in value]

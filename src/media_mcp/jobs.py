@@ -20,20 +20,20 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import anyio
 from anyio.abc import TaskGroup
 from psycopg.types.json import Jsonb
 
 from .db import Database, DatabaseUnavailable, epoch, utc
+from .store import StoreWriteError
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,9 @@ ACTIVE: tuple[State, ...] = ("running",)
 FINISHED: tuple[State, ...] = ("succeeded", "failed", "cancelled")
 
 ID_PREFIX = "job_"
+# A job's input files are named FRAME_PREFIX + its id (the start frame), plus "." and the role of any other.
 FRAME_PREFIX = "frame_"
+INPUT_ROLE = "image"
 # 16 random bytes, URL-safe base64 without padding: 22 characters.
 ID_PATTERN = re.compile(r"job_[A-Za-z0-9_-]{22}")
 
@@ -60,6 +62,7 @@ MAX_LIST_LIMIT = 100
 
 INTERRUPTED = "interrupted by a restart of the media server; start it again"
 LOST = "the media server stopped answering while this job ran; start it again"
+NOT_STARTED = "the call ended before its job started; start it again"
 UNEXPECTED = (
     "the job failed with an unexpected error; start it again, and tell the operator if it keeps failing"
 )
@@ -220,12 +223,21 @@ class Progress:
 Work = Callable[[Progress], Awaitable[Done]]
 
 
+class InputFiles(Protocol):
+    """Where a job keeps its input files: the result store, which makes room for them like for a result."""
+
+    @property
+    def directory(self) -> Path: ...
+
+    async def write_input(self, name: str, data: bytes) -> None: ...
+
+
 class JobRunner:
     def __init__(
-        self, db: Database, *, clock: Callable[[], float] = time.time, frames_dir: Path | None = None
+        self, db: Database, *, clock: Callable[[], float] = time.time, files: InputFiles | None = None
     ) -> None:
         self._db = db
-        self._frames_dir = frames_dir
+        self._files = files
         self._clock = clock
         self._active: dict[str, _Active] = {}
         # Outcomes and gateway ids not written yet (the database was away).
@@ -278,56 +290,76 @@ class JobRunner:
         chat_id: str | None,
         tool: str,
         arguments: dict[str, Any],
-        frame: bytes | None = None,
+        inputs: Mapping[str, bytes] | None = None,
     ) -> str:
-        """Record a new running job and return its id. DatabaseUnavailable when it cannot be recorded.
+        """Record a new running job and return its id. DatabaseUnavailable when it cannot be recorded,
+        StoreWriteError when its inputs cannot be written.
 
-        `frame` (the image a video starts from) is kept on the store volume until the job ends, so that
-        a restarted server can start the fallback model from it.
+        `inputs` (the images a video starts from, ends on or takes after, by role) are kept on the store
+        volume until the job ends, so that a restarted server can start the fallback model from them. When
+        they cannot be written, or the call ends meanwhile, the job ends failed at once.
         """
         job_id = ID_PREFIX + secrets.token_urlsafe(16)
-        frames_dir = self._frames_dir if frame is not None else None
-        frame_file = None if frames_dir is None else FRAME_PREFIX + job_id
+        files = self._files if inputs else None
+        frame_file = None if files is None else FRAME_PREFIX + job_id
         async with self._db.connection() as connection:
             await connection.execute(
                 "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
                 "heartbeat_at, frame_file) VALUES (%s, %s, %s, %s, %s, 'running', now(), now(), now(), %s)",
                 (job_id, user_id, chat_id, tool, Jsonb(arguments), frame_file),
             )
-        if frames_dir is not None and frame_file is not None and frame is not None:
+        if files is not None and frame_file is not None and inputs:
             try:
-                await anyio.to_thread.run_sync(_write_frame, frames_dir, frame_file, frame)
-            except BaseException:
-                async with self._db.connection() as connection:
-                    await connection.execute("DELETE FROM job WHERE id = %s", (job_id,))
+                for role, data in inputs.items():
+                    await files.write_input(input_file(frame_file, role), data)
+            except BaseException as exc:
+                error = str(exc) if isinstance(exc, StoreWriteError) else NOT_STARTED
+                # Also when the call was cancelled: the job must not stay running until it goes stale.
+                with anyio.CancelScope(shield=True), anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
+                    await self._finish(job_id, Outcome("failed", self._clock(), error=error))
+                self._remove_frames([job_id])
                 raise
         return job_id
 
-    def _read_frame(self, name: str | None) -> bytes | None:
-        if name is None or self._frames_dir is None:
-            return None
-        try:
-            return (self._frames_dir / name).read_bytes()
-        except FileNotFoundError:
-            return None
+    def _read_inputs(self, name: str | None) -> dict[str, bytes]:
+        """The input files of a job, by role (see `input_file`); a missing file is left out."""
+        if name is None or self._files is None:
+            return {}
+        inputs: dict[str, bytes] = {}
+        for path in self._files.directory.glob(name + "*"):
+            if path.name == name:
+                role = INPUT_ROLE
+            elif path.name.startswith(name + "."):
+                role = path.name.removeprefix(name + ".")
+            else:
+                continue
+            try:
+                inputs[role] = path.read_bytes()
+            except FileNotFoundError:
+                continue
+        return inputs
 
     def _remove_frames(self, job_ids: Sequence[str]) -> None:
-        if self._frames_dir is None:
+        if self._files is None:
             return
+        directory = self._files.directory
         for job_id in job_ids:
-            (self._frames_dir / (FRAME_PREFIX + job_id)).unlink(missing_ok=True)
+            name = FRAME_PREFIX + job_id
+            (directory / name).unlink(missing_ok=True)
+            for path in directory.glob(name + ".*"):
+                path.unlink(missing_ok=True)
 
     async def _sweep_frames(self) -> None:
-        """Remove the frame files that no running job names."""
-        if self._frames_dir is None:
+        """Remove the input files that no running job names."""
+        if self._files is None:
             return
         async with self._db.connection() as connection:
             cursor = await connection.execute(
                 "SELECT frame_file FROM job WHERE state = ANY(%s) AND frame_file IS NOT NULL", (list(ACTIVE),)
             )
             kept = {row[0] for row in await cursor.fetchall()}
-        for path in self._frames_dir.glob(FRAME_PREFIX + "*"):
-            if path.name not in kept:
+        for path in self._files.directory.glob(FRAME_PREFIX + "*"):
+            if path.name.split(".", 1)[0] not in kept:
                 path.unlink(missing_ok=True)
 
     def launch(self, job_id: str, user_id: str, work: Work, *, gateway: GatewayStart | None = None) -> None:
@@ -572,7 +604,7 @@ class JobRunner:
         except DatabaseUnavailable:
             pass
 
-    async def recover(self, resume: Callable[[Job, bytes | None], Work | None]) -> None:
+    async def recover(self, resume: Callable[[Job, dict[str, bytes]], Work | None]) -> None:
         """At startup: resume the jobs that `resume` can (a video the gateway already runs), fail the rest.
 
         DatabaseUnavailable when the database is away.
@@ -585,7 +617,7 @@ class JobRunner:
             jobs = [_job_of(row) for row in await cursor.fetchall()]
             resumed = 0
             for job in jobs:
-                work = resume(job, self._read_frame(job.frame_file))
+                work = resume(job, self._read_inputs(job.frame_file))
                 if work is None:
                     await connection.execute(
                         "UPDATE job SET state = 'failed', error = %s, finished_at = now() "
@@ -624,15 +656,10 @@ def _ended(job: Job, outcome: Outcome) -> Job:
     )
 
 
-def _write_frame(directory: Path, name: str, data: bytes) -> None:
-    temp = directory / f"{secrets.token_hex(8)}.part"
-    try:
-        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as file:
-            file.write(data)
-        temp.replace(directory / name)
-    finally:
-        temp.unlink(missing_ok=True)
+def input_file(frame_file: str, role: str) -> str:
+    """The name of a job's input file: the start frame is the job's `frame_file` itself (as before there were
+    other inputs), any other input is that name plus a dot and its role."""
+    return frame_file if role == INPUT_ROLE else f"{frame_file}.{role}"
 
 
 def _clip(text: str) -> str:
