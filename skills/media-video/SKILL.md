@@ -1,11 +1,13 @@
 ---
 name: media-video
-description: Use when the user asks for a video, clip or animation, including animating an image that is in the chat, and the generate_video tool of the media MCP server is available.
+description: Use when the user asks for a video, clip or animation, including animating an image that is in the chat, or to continue or change a video this server made, and the generate_video, extend_video or remix_video tools of the media MCP server are available.
 ---
 
 # Video with the media tools
 
 `generate_video` is a tool of the media MCP server. It sends the request to a video model behind the operator's gateway, waits until the video is ready, and returns a link to it with a handle (`vid_...`). The server offers the tool only when the operator configured a video model and a public URL for the links. Without the tool, tell the user that video generation is not available here; do not stand in for it with the image tools unless the user wants a still picture instead.
+
+Some servers offer more, each only when the operator configured a model for it: `last_frame` and `reference_images` on `generate_video`, and the tools `extend_video` and `remix_video`. Use only the arguments and tools the server lists. When the user asks for one it does not offer, tell them this server cannot do it; do not stand in for it with another tool or argument.
 
 ## When to call it
 
@@ -18,7 +20,19 @@ description: Use when the user asks for a video, clip or animation, including an
 - `image`: an optional starting frame. To animate an image in the chat, pass `last` (the most recent image this server returned in this chat), its handle (`img_...`), or the Open WebUI file URL of an image the user attached (`/api/v1/files/<id>/content`), and describe the motion in the prompt. A video handle (`vid_...`) is refused: a video cannot be the starting frame.
 - `aspect`: `16:9` (landscape) or `9:16` (portrait, for a phone, story or reel). Leave it out when nothing hints at a shape; the model's default (usually `16:9`) is then used.
 - `seconds`: the length, from 1 to the server's maximum (8 by default). Models accept only some lengths (Veo: 4, 6 or 8), so leave it out unless the user asks for a length, and then pick the nearest length the model accepts.
+- `last_frame` (when listed): the frame the clip ends on, as the same kinds of reference as `image`. It needs `image` too: the clip goes from the first frame to the last. Describe the change between them in the prompt.
+- `reference_images` (when listed): up to the listed number of images (usually 3) of a character, object or product that the clip must show unchanged, as the same kinds of reference as `image`. They cannot be combined with `image` or `last_frame`. Describe in the prompt what the referenced subject does.
+- With `last_frame` or `reference_images`, Veo models make only 8-second clips: leave `seconds` out or pass 8.
 - `background`: true answers at once with a job id while the video is made; get it later with `check_job`. Use it when the user wants to go on chatting meanwhile; leave it out to wait for the video.
+
+## Continuing or changing a video
+
+Both take a video this server made and still keeps, and make a new video with its own handle and link; the original stays as it was. Pass it as `video`: "last_video" (the most recent video this server returned in this chat) or its handle (`vid_...`). Images, `last` and attached files are refused. Each call takes minutes and costs like a new video: one call per request.
+
+- `extend_video(video, prompt)`: continues the clip. Describe what happens next; the model decides how long the added part is (Veo: about 7 seconds).
+- `remix_video(video, prompt)`: changes the clip as the prompt says ("make it night").
+
+Only videos of some models can be extended or remixed, and only while the gateway still has them. An error that names the video's model or says its gateway id is not known means this video cannot be used: offer to make a new one with `generate_video` instead.
 
 ## Jobs and earlier videos
 
@@ -42,3 +56,4 @@ Errors are tool errors with a message.
 
 - "Video request failed: ..." names the model that failed and why (a failed job, no video before the server's time limit, a result that is not a video), and the fallback's reason when there is one. Tell the user; do not call again on your own.
 - An input error (`seconds` out of range, an `aspect` not in the list, an unknown handle, a file that is not an image) says what is wrong: fix that argument and call again once.
+- "This server does not offer ...": the operator did not configure a model for that argument or tool. Tell the user; do not try another way.

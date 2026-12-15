@@ -1,12 +1,12 @@
 # media-mcp
 
-MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway,
-for Open WebUI.
+MCP server that generates and edits images, and generates, extends and remixes videos, through an
+OpenAI-compatible gateway, for Open WebUI.
 
-Open WebUI's chat model calls the tools `generate_image` and `edit_image`, and `generate_video` when a video
-model is configured. The server sends each request to a model behind your gateway (for example LiteLLM),
-returns the image into the chat (or a link to the video), and gives the result a short handle so that later
-turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
+Open WebUI's chat model calls the tools `generate_image` and `edit_image`, `generate_video` when a video
+model is configured, and `extend_video` and `remix_video` when models for them are configured. The server
+sends each request to a model behind your gateway (for example LiteLLM), returns the image into the chat (or a link to the video), and gives the result a short handle so that
+later turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
 mask-capable model, and fall back to a second model when the first one fails.
 
 - Transport: MCP Streamable HTTP at `/mcp` (stateless; SSE responses with keep-alive). A call is answered
@@ -46,26 +46,58 @@ Changes an image that is already in the chat.
 | `reference_images` | Optional other images to combine with it. The image to change is always sent first. |
 | `mask` | Optional mask image. Transparent pixels mark the region to change; a mask without transparency is read as black and white, where white marks the region. It is converted to the OpenAI form (an RGBA PNG of the image's size) and the edit goes to the mask model. |
 
-### `generate_video(prompt, image?, aspect?, seconds?, background?)`
+### `generate_video(prompt, image?, last_frame?, reference_images?, aspect?, seconds?, background?)`
 
-Creates a short video clip from a description, optionally starting from an image. Offered only when
-`MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_PUBLIC_URL` are both set.
+Creates a short video clip from a description, optionally starting from an image, going from a first to a
+last frame, or showing the subject of reference images. Offered only when `MEDIA_MCP_VIDEO_MODEL` and
+`MEDIA_MCP_PUBLIC_URL` are both set.
 
 | Argument | Meaning |
 |---|---|
 | `prompt` | What happens in the clip: subject, action, camera movement, style, sound. |
 | `image` | Optional starting frame (see "Image references"). It is sent as PNG or JPEG. |
+| `last_frame` | Optional frame the clip ends on (see "Image references"); needs `image`. Offered only when `MEDIA_MCP_VIDEO_LAST_FRAME_MODELS` is set, and the request then goes to those models. |
+| `reference_images` | Optional images of a character, object or product the clip shows (see "Image references"), at most `MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES`; not together with `image` or `last_frame`. Offered only when `MEDIA_MCP_VIDEO_REFERENCE_MODELS` is set, and the request then goes to those models. |
 | `aspect` | `16:9` or `9:16`, sent as the size `1280x720` or `720x1280`. Without it, the model's default is used. |
-| `seconds` | Length of the clip, from 1 to `MEDIA_MCP_VIDEO_MAX_SECONDS`. Models accept only some lengths (Veo: 4, 6 or 8); without it, the model's default is used. |
+| `seconds` | Length of the clip, from 1 to `MEDIA_MCP_VIDEO_MAX_SECONDS`. Models accept only some lengths (Veo: 4, 6 or 8, and 8 with a last frame or reference images); without it, the model's default is used. |
+
+An argument the configuration does not offer is not listed in the tool's schema, and a call that passes it
+anyway is refused with an error that names the variable; it is never dropped silently.
+
+### `extend_video(video, prompt, background?)`
+
+Continues a video this server made into a new, longer clip with a handle and link of its own; the original
+stays. Offered only when `MEDIA_MCP_VIDEO_EXTEND_MODELS` and `MEDIA_MCP_PUBLIC_URL` are set.
+
+| Argument | Meaning |
+|---|---|
+| `video` | `last_video` (the most recent video this server returned in the current chat) or a video handle (`vid_...`), scoped like image handles. |
+| `prompt` | What happens next. The model decides the length of the added part (Veo: 7 seconds, up to 37 in total). |
+
+### `remix_video(video, prompt, background?)`
+
+Makes a changed version of a video this server made, as a new clip with a handle and link of its own.
+Offered only when `MEDIA_MCP_VIDEO_REMIX_MODELS` and `MEDIA_MCP_PUBLIC_URL` are set.
+
+| Argument | Meaning |
+|---|---|
+| `video` | As for `extend_video`. |
+| `prompt` | The change to make. |
+
+The gateway extends or remixes a video with the model that made it, from its gateway job, so both need the
+gateway's id of the video (recorded with every video result) and a gateway that still has it. A video of a
+model not listed in the tool's variable, a result recorded without a gateway id, or an expired result is
+refused with an error that says which; a video the gateway no longer has fails with the gateway's error.
+Neither tool falls back to another model.
 
 A video takes minutes. The call returns when the video is ready, the job failed, or
 `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed.
 
-All three tools take `background` (default false); see "Jobs".
+All the tools above take `background` (default false); see "Jobs".
 
 ### Jobs
 
-Every call of the three tools above runs as a job, recorded in the database: owner, chat, tool, arguments
+Every call of the tools above runs as a job, recorded in the database: owner, chat, tool, arguments
 (the prompt and options, and image references as handles or Open WebUI file ids, never image data or
 tokens), state (`running`, `succeeded`, `failed`, `cancelled`), result handle or error, and times.
 A job runs on the server, not in the request: a client that disconnects (the user presses Stop, Open WebUI
@@ -95,14 +127,17 @@ restart"). At shutdown, calls that cannot be resumed get `MEDIA_MCP_SHUTDOWN_GRA
 running job's heartbeat is renewed every few seconds; a running job whose heartbeat is a minute old (its
 server is gone) is marked failed.
 
-A video job that starts from an image keeps a copy of that frame in the store directory (a `frame_<job id>`
-file, never a result: no handle, no row in the results, not in `list_results`) while the job runs, so that
-a job resumed after a restart whose model then fails still tries the fallback model from the same frame.
-The file is removed when the job ends, and at startup when no running job names it.
+A video job with input images keeps a copy of them in the store directory while the job runs: the starting
+frame as `frame_<job id>`, the others as `frame_<job id>.last_frame` and `frame_<job id>.reference-<n>`
+(never results: no handle, no row in the results, not in `list_results`). A job resumed after a restart
+whose model then fails still tries the fallback model with the same images. They are written like results
+(the oldest results are deleted when the volume is full or below its reserve); when they cannot be written,
+the call fails with a clear error and its job ends failed at once. The files are removed when the job ends,
+and at startup when no running job names them.
 
 ### Image references
 
-`image`, `reference_images` and `mask` accept:
+`image`, `last_frame`, `reference_images` and `mask` accept:
 
 - `last`: the most recent image this server returned in the current chat (or, when Open WebUI does not
   forward the chat id, for the current user);
@@ -112,7 +147,8 @@ The file is removed when the job ends, and at startup when no running job names 
   `MEDIA_MCP_OPENWEBUI_URL`, with the user's token.
 
 A video handle (`vid_...`) is not an image reference: the tools refuse it, and `last` always means the
-last image, even after a video.
+last image, even after a video. The `video` argument of `extend_video` and `remix_video` takes the
+opposite: `last_video` or a video handle, never an image.
 
 ### Results
 
@@ -132,7 +168,7 @@ the full image.
 
 A video result is one line of text, without an image: Open WebUI cannot show a video from a tool result.
 The line carries a signed, expiring link to the video, which the chat model gives to the user; the
-link plays the video in the browser. Without a public URL the tool is not offered, and the server
+link plays the video in the browser. Without a public URL the video tools are not offered, and the server
 logs a warning at startup.
 
 ```
@@ -148,7 +184,7 @@ tool, which arguments to pick and how to read the results. Each skill is a folde
 | Skill | Tools |
 |---|---|
 | [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
-| [`media-video`](skills/media-video/SKILL.md) | `generate_video` |
+| [`media-video`](skills/media-video/SKILL.md) | `generate_video`, `extend_video` and `remix_video` |
 | [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs` and `list_results` |
 
 Open WebUI distributions that register this server may bundle them; a client without skill support can
@@ -165,6 +201,9 @@ All model names come from configuration:
 | `quality: high` | `MEDIA_MCP_QUALITY_MODEL` (or the default model when unset) | `MEDIA_MCP_FALLBACK_MODEL` |
 | with a mask | `MEDIA_MCP_MASK_MODEL` (masked edits are refused when unset) | `MEDIA_MCP_MASK_FALLBACK_MODEL` |
 | video | `MEDIA_MCP_VIDEO_MODEL` (the video tool is not offered when unset, or without `MEDIA_MCP_PUBLIC_URL`) | `MEDIA_MCP_VIDEO_FALLBACK_MODEL` |
+| video with `last_frame` | the first model in `MEDIA_MCP_VIDEO_LAST_FRAME_MODELS` (the argument is not offered when unset) | the second model there, if any |
+| video with `reference_images` | the first model in `MEDIA_MCP_VIDEO_REFERENCE_MODELS` (the argument is not offered when unset) | the second model there, if any |
+| `extend_video`, `remix_video` | the model that made the video, when `MEDIA_MCP_VIDEO_EXTEND_MODELS` or `MEDIA_MCP_VIDEO_REMIX_MODELS` lists it | none |
 
 A request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
 result, or a result that is not a readable image (for videos: a failed job, no video after
@@ -184,6 +223,24 @@ starting frame as `input_reference` when there is one), `GET /videos/{id}` is ch
 downloads the video. A status check or download that fails with a network error, a timeout, HTTP 408, 429
 or 5xx is tried again (three tries in a row) before the job counts as failed; the job itself is never
 started twice for one model.
+
+The other video capabilities have no field in the OpenAI videos API. They use the forms LiteLLM passes on to
+Google Veo:
+
+| Capability | Request |
+|---|---|
+| `last_frame` | `POST /videos` as JSON, with `extra_body.instances` holding `image` and `lastFrame`, each `{"bytesBase64Encoded", "mimeType"}` (LiteLLM merges `instances` into Veo's request instance). |
+| `reference_images` | `POST /videos` as JSON, with `extra_body.instances.referenceImages`: `[{"image": {...}, "referenceType": "asset"}, ...]`. |
+| `extend_video` | `POST /videos/edits` as JSON: `model`, `prompt`, `user` and `video: {"id": <gateway video id>}`. For Veo, LiteLLM's edits endpoint reads the video from the gateway job and asks Veo to extend it. |
+| `remix_video` | `POST /videos/{id}/remix` as JSON: `model`, `prompt`, `user` (the OpenAI videos API). |
+
+The new job is then checked and downloaded like any other. What LiteLLM passes on (as of LiteLLM 1.115):
+`last_frame`, `reference_images` and `extend_video` work with Veo 3.1 on Vertex AI (`vertex_ai/veo-3.1-generate-001`
+and `-fast-001`), not with `gemini/` Veo models, where LiteLLM sends these fields in the wrong place or
+answers that the endpoint is not supported. LiteLLM has no remix for Veo (it answers HTTP 500, "Video remix is
+not supported"), and no `/videos/extensions` for Veo, so the length of an extension cannot be chosen; leave
+`MEDIA_MCP_VIDEO_REMIX_MODELS` unset for Veo. Remix works for the models whose LiteLLM provider implements
+it, such as OpenAI's.
 
 ## Open WebUI setup
 
@@ -318,6 +375,11 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` | `600` | Longest time one model may take for a video: start, wait and download. |
 | `MEDIA_MCP_VIDEO_POLL_SECONDS` | `10` | How often a video job's status is checked. |
 | `MEDIA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
+| `MEDIA_MCP_VIDEO_LAST_FRAME_MODELS` | none | Model for videos with a `last_frame`, and optionally a fallback, separated by a comma. Unset: the argument is not offered. |
+| `MEDIA_MCP_VIDEO_REFERENCE_MODELS` | none | Model for videos with `reference_images`, and optionally a fallback, separated by a comma. Unset: the argument is not offered. |
+| `MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES` | `3` | Most `reference_images` in one video (Veo: 3). |
+| `MEDIA_MCP_VIDEO_EXTEND_MODELS` | none | Models whose videos the gateway can extend, separated by commas. Unset: `extend_video` is not offered. |
+| `MEDIA_MCP_VIDEO_REMIX_MODELS` | none | Models whose videos the gateway can remix, separated by commas. Unset: `remix_video` is not offered. |
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_DATABASE_URL` | required | PostgreSQL URL, `postgresql://<role>:<password>@<host>:5432/<database>` (see "Database"). Keep it in your secret store. |
@@ -332,7 +394,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
-| `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |
+| `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for the video tools. |
 | `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |

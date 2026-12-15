@@ -19,6 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -33,7 +34,7 @@ from .gateway import Gateway
 from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
 from .openwebui import AuthError, OpenWebUI
 from .service import Aspect, Caller, LinkSigner, MediaService, Plan, Quality, VideoAspect
-from .store import MediaStore, ResultRow
+from .store import MediaStore, ResultRow, StoreWriteError
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,8 @@ VIDEO_INSTRUCTIONS = (
     " Use generate_video only when the user asks for a video; it takes minutes, and its result is a "
     "link to the video (handle vid_...), not an image."
 )
+EXTEND_INSTRUCTIONS = " Use extend_video to continue a video this server made into a longer one."
+REMIX_INSTRUCTIONS = " Use remix_video to change a video this server made from a prompt."
 
 GENERATE_DESCRIPTION = """Generate a new image from a text description.
 
@@ -86,11 +89,41 @@ Generating a video takes several minutes and costs much more than an image, so m
 Describe the whole clip in the prompt: subject, action, setting, camera movement, style, and any sound \
 or speech. To animate an image that is already in the chat, pass it as `image`: `last` for the most \
 recent image this tool server made in this chat, its handle (img_...), or the Open WebUI file URL of an \
-image the user attached (/api/v1/files/<id>/content). The clip then starts from that image.
+image the user attached (/api/v1/files/<id>/content). The clip then starts from that image."""
+
+VIDEO_LAST_FRAME_HELP = """ To make the clip end on a given image, pass it as `last_frame` (the same \
+kinds of reference); with `image` too, the clip goes from the first frame to the last."""
+
+VIDEO_REFERENCES_HELP = """ To show a character, object or product as it looks in images in the chat, \
+pass them as `reference_images` (at most {limit}; not together with `image`)."""
+
+VIDEO_DESCRIPTION_END = """
 
 The video is not shown in the chat by itself. The text result names the video's handle (vid_...) and \
 a link to the video: give that link to the user as a markdown link. \
 Videos cannot be passed to the image tools."""
+
+EXTEND_DESCRIPTION = """Continue an existing video clip: the new clip is the old one plus a continuation.
+
+Use this when the user asks to make a video longer or to continue it ("and then he walks away"). Pass the \
+video as `video`: `last_video` for the most recent video this tool server made in this chat, or its \
+handle (vid_...). Describe what happens next in the prompt; the model decides how long the added part \
+is (Veo: about 7 seconds). Only a video this server made and still keeps can be extended. It takes \
+minutes and is billed like a new video; make one call per request.
+
+The text result names the new video's handle (vid_...) and a link to it: give that link to the user as \
+a markdown link. The original video stays as it was."""
+
+REMIX_DESCRIPTION = """Change an existing video clip from a prompt: the result is a new, changed clip.
+
+Use this when the user asks to change a video that is already in the chat ("make it night", "in \
+watercolour"). Pass the video as `video`: `last_video` for the most recent video this tool server made \
+in this chat, or its handle (vid_...). Describe the change in the prompt. Only a video this server made \
+and still keeps can be remixed. It takes minutes and is billed like a new video; make one call per \
+request.
+
+The text result names the new video's handle (vid_...) and a link to it: give that link to the user as \
+a markdown link. The original video stays as it was."""
 
 BACKGROUND_HELP = (
     "true: answer at once with a job id and make the result in the background; get it with check_job. "
@@ -138,6 +171,11 @@ PROMPT_EXCERPT_CHARS = 200
 # How often the heartbeats of the jobs are renewed (and what waits for the database is written).
 MAINTENANCE_SECONDS = 5.0
 
+VideoRef = Annotated[
+    str,
+    Field(description="`last_video`, or a video handle (vid_...) of a video this server made"),
+]
+
 ImageRef = Annotated[
     str,
     Field(
@@ -163,7 +201,7 @@ def create_app(settings: Settings) -> Starlette:
         max_bytes=settings.store_max_bytes,
         min_free_bytes=settings.store_min_free_bytes,
     )
-    runner = JobRunner(db, frames_dir=store.directory)
+    runner = JobRunner(db, files=store)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
@@ -193,10 +231,22 @@ def create_app(settings: Settings) -> Starlette:
         links=links,
     )
 
-    video_enabled = bool(settings.video_model and settings.public_url)
-    if settings.video_model and not settings.public_url:
+    video_links = bool(settings.public_url)
+    video_enabled = bool(settings.video_model and video_links)
+    video_tools = [
+        name
+        for name, offered in (
+            ("generate_video", video_enabled),
+            ("extend_video", video_links and settings.video_extend_models),
+            ("remix_video", video_links and settings.video_remix_models),
+        )
+        if offered
+    ]
+    if not video_links and (
+        settings.video_model or settings.video_extend_models or settings.video_remix_models
+    ):
         logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
-    instructions = INSTRUCTIONS + (VIDEO_INSTRUCTIONS if video_enabled else "")
+    instructions = INSTRUCTIONS + video_instructions(video_tools)
     mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     @mcp.tool(
@@ -258,10 +308,37 @@ def create_app(settings: Settings) -> Starlette:
         )
 
     if video_enabled:
+        offers_last_frame = bool(settings.video_last_frame_models)
+        offers_references = bool(settings.video_reference_models)
+        # An argument the configuration does not offer is not listed, but still read, so that a call that
+        # passes it anyway fails with an error that names the capability instead of making a plain video.
+        LastFrameArg = Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional frame the clip ends on: `last`, an image handle (img_...), "
+                    "or an Open WebUI file URL (/api/v1/files/<id>/content)"
+                )
+            ),
+        ]
+        ReferencesArg = Annotated[
+            # The limit is listed, and checked by the tool, which explains it better than a validation error.
+            Annotated[
+                list[ImageRef], Field(json_schema_extra={"maxItems": settings.video_max_reference_images})
+            ]
+            | None,
+            Field(
+                description=(
+                    "Optional images of a character, object or product the clip shows, at most "
+                    f"{settings.video_max_reference_images}"
+                )
+            ),
+        ]
+        HiddenReferencesArg = list[ImageRef] | None
 
         @mcp.tool(
             name="generate_video",
-            description=VIDEO_DESCRIPTION,
+            description=video_description(settings),
             structured_output=False,
             annotations=ToolAnnotations(
                 title="Generate video", read_only_hint=False, destructive_hint=False, open_world_hint=True
@@ -279,6 +356,10 @@ def create_app(settings: Settings) -> Starlette:
                     )
                 ),
             ] = None,
+            last_frame: LastFrameArg if offers_last_frame else SkipJsonSchema[LastFrameArg] = None,
+            reference_images: ReferencesArg
+            if offers_references
+            else SkipJsonSchema[HiddenReferencesArg] = None,
             aspect: Annotated[
                 VideoAspect | None,
                 Field(description="Aspect ratio, width:height. Default: the model's default (usually 16:9)"),
@@ -297,9 +378,55 @@ def create_app(settings: Settings) -> Starlette:
             caller = _caller(ctx)
             return await run(
                 caller,
-                service.generate_video(caller, prompt=prompt, image=image, aspect=aspect, seconds=seconds),
+                service.generate_video(
+                    caller,
+                    prompt=prompt,
+                    image=image,
+                    last_frame=last_frame,
+                    reference_images=reference_images,
+                    aspect=aspect,
+                    seconds=seconds,
+                ),
                 background,
             )
+
+    if video_links and settings.video_extend_models:
+
+        @mcp.tool(
+            name="extend_video",
+            description=EXTEND_DESCRIPTION,
+            structured_output=False,
+            annotations=ToolAnnotations(
+                title="Extend video", read_only_hint=False, destructive_hint=False, open_world_hint=True
+            ),
+        )
+        async def extend_video(
+            video: VideoRef,
+            prompt: Annotated[str, Field(description="What happens next, in detail")],
+            ctx: Context,
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
+        ) -> list[ContentBlock]:
+            caller = _caller(ctx)
+            return await run(caller, service.extend_video(caller, video=video, prompt=prompt), background)
+
+    if video_links and settings.video_remix_models:
+
+        @mcp.tool(
+            name="remix_video",
+            description=REMIX_DESCRIPTION,
+            structured_output=False,
+            annotations=ToolAnnotations(
+                title="Remix video", read_only_hint=False, destructive_hint=False, open_world_hint=True
+            ),
+        )
+        async def remix_video(
+            video: VideoRef,
+            prompt: Annotated[str, Field(description="The change to make, in detail")],
+            ctx: Context,
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
+        ) -> list[ContentBlock]:
+            caller = _caller(ctx)
+            return await run(caller, service.remix_video(caller, video=video, prompt=prompt), background)
 
     async def run(caller: Caller, planning: Awaitable[Plan], background: bool) -> list[ContentBlock]:
         """Run a checked tool call as a job, and answer with its result or, when it takes long, its id."""
@@ -310,9 +437,9 @@ def create_app(settings: Settings) -> Starlette:
                 chat_id=caller.chat_id,
                 tool=plan.tool,
                 arguments=plan.arguments,
-                frame=plan.frame,
+                inputs=plan.inputs,
             )
-        except DatabaseUnavailable as exc:
+        except (DatabaseUnavailable, StoreWriteError) as exc:
             raise ToolError(str(exc)) from None
         # The job is the runner's: a client that goes away stops waiting for it, not the job.
         runner.launch(job_id, caller.user.id, plan.work)
@@ -632,6 +759,24 @@ async def _chunks(file: BinaryIO, start: int, stop: int) -> AsyncIterator[bytes]
             yield chunk
     finally:
         file.close()
+
+
+def video_description(settings: Settings) -> str:
+    """The description of generate_video, with the arguments the configuration offers."""
+    text = VIDEO_DESCRIPTION
+    if settings.video_last_frame_models:
+        text += VIDEO_LAST_FRAME_HELP
+    if settings.video_reference_models:
+        text += VIDEO_REFERENCES_HELP.format(limit=settings.video_max_reference_images)
+    return text + VIDEO_DESCRIPTION_END
+
+
+def video_instructions(tools: list[str]) -> str:
+    """The part of the server instructions about the video tools that are offered."""
+    text = VIDEO_INSTRUCTIONS if "generate_video" in tools else ""
+    text += EXTEND_INSTRUCTIONS if "extend_video" in tools else ""
+    text += REMIX_INSTRUCTIONS if "remix_video" in tools else ""
+    return text
 
 
 def _text(text: str) -> list[ContentBlock]:
