@@ -26,8 +26,20 @@ def directory(tmp_path: Path) -> Path:
     return tmp_path / "store"
 
 
-def new_store(directory: Path, *, max_bytes: int = 1000, clock: Clock | None = None) -> MediaStore:
-    return MediaStore(directory, ttl_seconds=60, max_bytes=max_bytes, clock=clock or Clock())
+def new_store(
+    directory: Path,
+    *,
+    max_bytes: int = 1000,
+    min_free_bytes: int = 0,
+    clock: Clock | None = None,
+) -> MediaStore:
+    return MediaStore(
+        directory,
+        ttl_seconds=60,
+        max_bytes=max_bytes,
+        min_free_bytes=min_free_bytes,
+        clock=clock or Clock(),
+    )
 
 
 def put(store: MediaStore, scope: Scope, size: int = 10, *, fill: bytes = b"x"):
@@ -163,6 +175,84 @@ def test_oldest_entries_are_evicted_to_stay_within_the_byte_limit(directory):
     assert store.last(ALICE) == third
     assert files(directory) == stored(second, third)
     assert sum((directory / handle).stat().st_size for handle in (second.handle, third.handle)) <= 100
+
+
+def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, caplog):
+    clock = Clock()
+    store = new_store(directory, max_bytes=100, clock=clock)
+    first = put(store, ALICE, 60)
+    clock.now += 10
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        put(store, ALICE, 60)
+    [record] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert first.handle in record.getMessage()
+    assert "50 seconds" in record.getMessage()
+
+
+def stub_free(monkeypatch, store, free):
+    monkeypatch.setattr(
+        "media_mcp.store.shutil.disk_usage", lambda _: type("Usage", (), {"free": free(store)})()
+    )
+
+
+def test_free_space_reserve_evicts_oldest_results_just_enough(directory, monkeypatch, caplog):
+    store = new_store(directory, max_bytes=0, min_free_bytes=50)
+    first = put(store, ALICE, 60)
+    second = put(store, ALICE, 60)
+    # Free space is 40 until the first result is gone, then 100: one deletion covers the shortfall of 10.
+    stub_free(monkeypatch, store, lambda s: 40 if s.get(ALICE, first.handle) else 100)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        third = put(store, BOB, 60)
+    assert store.get(ALICE, first.handle) is None
+    assert store.get(ALICE, second.handle) == second
+    assert store.get(BOB, third.handle) == third
+    assert first.handle in caplog.text
+    assert "MEDIA_MCP_STORE_MAX_MB" not in caplog.text
+
+
+def test_unreachable_reserve_with_room_for_the_new_result_deletes_nothing(directory, monkeypatch, caplog):
+    store = new_store(directory, max_bytes=0, min_free_bytes=10_000_000)
+    kept = [put(store, ALICE, 60), put(store, BOB, 60)]
+    stub_free(monkeypatch, store, lambda s: 1_000_000)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        new = put(store, ALICE, 60)
+    assert all(store.get(entry.scope, entry.handle) == entry for entry in [*kept, new])
+    assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+
+
+def test_make_room_deletes_the_oldest_results_only_as_far_as_needed(directory, monkeypatch):
+    store = new_store(directory, max_bytes=0)
+    first, second = put(store, ALICE, 5000), put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 10_000)
+    assert store.make_room(10_000) == 1
+    assert store.get(ALICE, first.handle) is None
+    assert store.get(ALICE, second.handle) == second
+
+
+def test_make_room_deletes_nothing_when_the_file_fits(directory, monkeypatch):
+    store = new_store(directory, max_bytes=0)
+    kept = put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 1_000_000)
+    assert store.make_room(10_000) == 0
+    assert store.get(ALICE, kept.handle) == kept
+
+
+def test_make_room_deletes_everything_and_then_reports_nothing_left(directory, monkeypatch):
+    store = new_store(directory, max_bytes=0)
+    put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 0)
+    assert store.make_room(1_000_000) == 1
+    assert len(store) == 0
+    assert store.make_room(1_000_000) == 0
+
+
+def test_free_space_reserve_of_zero_is_off(directory, monkeypatch):
+    store = new_store(directory, max_bytes=0, min_free_bytes=0)
+    first = put(store, ALICE, 60)
+    stub_free(monkeypatch, store, lambda s: 0)
+    second = put(store, ALICE, 60)
+    assert store.get(ALICE, first.handle) == first
+    assert store.get(ALICE, second.handle) == second
 
 
 def test_a_result_larger_than_the_store_is_refused(directory):

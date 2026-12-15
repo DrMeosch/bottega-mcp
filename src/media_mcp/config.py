@@ -57,10 +57,11 @@ class Settings:
     openwebui_url: str
     openwebui_timeout: float = 30.0
 
-    # Result store: one file per result in store_dir, store_max_bytes of files at most
+    # Result store: one file per result in store_dir, with an optional size cap and free-space reserve
     store_dir: str = field(default_factory=default_store_dir)
-    store_ttl_seconds: float = 6 * 3600.0
-    store_max_bytes: int = 4096 * 1024 * 1024
+    store_ttl_seconds: float = 604800.0
+    store_max_bytes: int = 0
+    store_min_free_bytes: int = 5120 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
     max_input_images: int = 14
     max_video_bytes: int = 1024 * 1024 * 1024
@@ -112,8 +113,9 @@ class Settings:
             openwebui_url=reader.url("OPENWEBUI_URL", required=True),
             openwebui_timeout=reader.number("OPENWEBUI_TIMEOUT_SECONDS", 30.0),
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
-            store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 6 * 3600.0),
-            store_max_bytes=reader.megabytes("STORE_MAX_MB", 4096),
+            store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
+            store_max_bytes=reader.megabytes("STORE_MAX_MB", 0, minimum=0),
+            store_min_free_bytes=reader.megabytes("STORE_MIN_FREE_MB", 5120, minimum=0),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
             max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),
@@ -130,9 +132,9 @@ class Settings:
             raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
         if not os.path.isabs(settings.store_dir):
             raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
-        if settings.max_image_bytes > settings.store_max_bytes:
+        if settings.store_max_bytes and settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
-        if settings.max_video_bytes > settings.store_max_bytes:
+        if settings.store_max_bytes and settings.max_video_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_VIDEO_MB must not exceed {PREFIX}STORE_MAX_MB")
         return settings
 
@@ -169,5 +171,5 @@ class _Reader:
             raise ConfigError(f"{PREFIX}{name} must be at least {minimum:g}")
         return number
 
-    def megabytes(self, name: str, default: float) -> int:
-        return int(self.number(name, default) * 1024 * 1024)
+    def megabytes(self, name: str, default: float, *, minimum: float = 1) -> int:
+        return int(self.number(name, default, minimum=minimum) * 1024 * 1024)

@@ -196,9 +196,20 @@ metadata (`<handle>.json`: owner, chat, type, size, model, expiry), and at start
 index from these files. Handles, `last` and download links made before the restart keep working. At startup
 the server deletes only expired results and leftovers (content without metadata, metadata without content,
 and files that were still being written); other files are left alone. A lower `MEDIA_MCP_STORE_TTL_SECONDS`
-or `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
-server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
-server per store directory.
+or an explicit nonzero `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
+server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one server
+per store directory.
+
+Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
+roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
+nonzero `MEDIA_MCP_STORE_MAX_MB` can impose an additional cap. When it is full, the oldest results are deleted
+even if they have not expired; a warning naming each one is logged. A new result is never refused because of the free-space reserve: when the reserve
+cannot be restored even by deleting every kept result, the result is kept and a warning is logged. To write a
+result, the server first deletes the oldest results only as far as the volume needs room for it (an image
+before it is written; a video before the download when the gateway reports its length, and otherwise when
+the disk fills up while it is written, one result at a time, and the download goes on from the chunk that failed). A result is refused
+only when nothing more can be deleted and it still cannot be written. `0` turns the reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
+match the disk.
 
 ## Configuration
 
@@ -220,11 +231,12 @@ server per store directory.
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
-| `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours); expired files are deleted. |
-| `MEDIA_MCP_STORE_MAX_MB` | `4096` | Disk limit of the result files; the oldest results are deleted first. A video that is still downloading counts once it is complete. |
-| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
+| `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
+| `MEDIA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
+| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
+| `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
-| `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
+| `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |
@@ -253,12 +265,12 @@ server per store directory.
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them.
-- **No long-term data.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
+- **Retention.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
   chat, type, size, model, expiry) and the link signing key, all readable by the server's user only. They
-  are bounded in total size and kept until they expire, also across a restart, and deleted when they expire
-  or are evicted; a result that expired while the server was stopped is deleted at the next startup. Anyone
-  who can read the directory can read the results and make download links, so keep its volume private to
-  the server.
+  are bounded in total size. Results are kept on disk for the retention period (7 days by default), across
+  restarts, and deleted when they expire or are evicted; a result that expired while the server was stopped is deleted at the next startup.
+  Anyone who can read the directory can read the results and make download links, so keep its volume private
+  to the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.

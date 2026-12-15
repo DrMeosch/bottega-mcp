@@ -271,6 +271,7 @@ class MediaService:
                         time_limit=self._settings.video_timeout,
                         poll_interval=self._settings.video_poll_interval,
                         destination=destination,
+                        make_room=self._store.make_room,
                     )
                 except GatewayError:
                     # Free the disk a failed download used while the fallback runs.
@@ -390,6 +391,7 @@ class MediaService:
 
     async def _respond(self, caller: Caller, result: ModelResult, *, verb: str) -> list[ContentBlock]:
         with _disk_errors("respond"), self._store.temp_file() as temp:
+            self._store.make_room(len(result.data))
             await anyio.to_thread.run_sync(temp.write_bytes, result.data)
             try:
                 stored = self._store.add(
