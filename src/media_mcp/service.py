@@ -391,7 +391,7 @@ class MediaService:
 
     async def _respond(self, caller: Caller, result: ModelResult, *, verb: str) -> list[ContentBlock]:
         with _disk_errors("respond"), self._store.temp_file() as temp:
-            await anyio.to_thread.run_sync(self._store.make_room, len(result.data))
+            self._store.make_room(len(result.data))
             await anyio.to_thread.run_sync(temp.write_bytes, result.data)
             try:
                 stored = self._store.add(

@@ -295,14 +295,13 @@ class FullDisk:
 def test_a_video_that_does_not_fit_deletes_only_the_oldest_results_it_needs(stack, monkeypatch):
     stack.start(public_url=PUBLIC_URL)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=3 * MIB, chunked=True)
-    FullDisk(stack, monkeypatch, 8 * MIB)
     alice = stack.client(ALICE_TOKEN)
-    first = video_handle(alice.call("generate_video", prompt="a"))
-    second = video_handle(alice.call("generate_video", prompt="b"))
-    assert set(files(stack)) == {first, second}
-    result = alice.call("generate_video", prompt="c")
+    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(3)]
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    FullDisk(stack, monkeypatch, used + 2 * MIB)
+    result = alice.call("generate_video", prompt="new")
     assert not result.is_error, result.text
-    assert set(files(stack)) == {second, video_handle(result)}
+    assert set(files(stack)) == {old[2], video_handle(result)}
 
 
 def test_a_video_that_fits_deletes_nothing(stack, monkeypatch):
@@ -335,3 +334,19 @@ def test_an_image_that_does_not_fit_deletes_only_the_oldest_results_it_needs(sta
     third = alice.call("generate_image", prompt="c", aspect="1:1")
     assert not third.is_error, third.text
     assert set(files(stack)) == {second.handle, third.handle}
+
+
+def test_a_video_much_larger_than_the_free_space_is_kept_by_deleting_old_results(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=3 * MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(4)]
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    FullDisk(stack, monkeypatch, used + MIB)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=9 * MIB, chunked=True)
+    result = alice.call("generate_video", prompt="big")
+    assert not result.is_error, result.text
+    kept = set(files(stack))
+    assert video_handle(result) in kept
+    assert len(kept & set(old)) == 1
+    assert kept & set(old) == {old[-1]}

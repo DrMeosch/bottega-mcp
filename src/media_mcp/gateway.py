@@ -198,7 +198,8 @@ class Gateway:
                     raise
                 with contextlib.suppress(OSError):
                     os.truncate(destination, 0)
-                if not make_room(received[0] + ROOM_STEP_BYTES * 2**attempt):
+                last_try = attempt == MAX_ROOM_TRIES - 1
+                if not make_room(self._max_video_bytes if last_try else 2 * received[0] + ROOM_STEP_BYTES):
                     raise
 
     async def _stream(
