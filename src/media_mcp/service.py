@@ -12,7 +12,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal
@@ -79,6 +79,8 @@ NO_USER = (
     "its own user."
 )
 OTHER_USER = "Only an admin token may name another user's results or jobs. Leave `user` out for your own."
+# An input file sent with the call itself (the admin studio's uploads), named by its form field.
+UPLOAD_PREFIX = "upload:"
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,10 @@ class Caller:
     `user` is the Open WebUI user the call acts for (None: none, as for a service token without a forwarded
     user). `token` is that user's own Open WebUI token (MCP only), which reads the user's files. `client`
     names the client in the rows (never a token), and `admin` reaches every user's results and jobs.
+
+    `uploads` are image files sent with the call (the admin studio's), which its arguments name as
+    `upload:<name>`; `any_result` lets it take any user's kept result as an input by its handle (the admin
+    studio, whose admin sees every user's results), where other calls take only those of their own scope.
     """
 
     user: User | None
@@ -95,6 +101,8 @@ class Caller:
     chat_id: str | None = None
     client: str = MCP_CLIENT
     admin: bool = False
+    uploads: Mapping[str, bytes] = field(default_factory=dict, repr=False, compare=False)
+    any_result: bool = False
 
     @property
     def user_id(self) -> str:
@@ -687,7 +695,7 @@ class MediaService:
                     "not_found",
                 )
         elif VIDEO_HANDLE.match(ref):
-            stored = self._store.get(caller.scope, ref)
+            stored = self._kept(caller, ref)
             if stored is None:
                 raise ToolFailure(
                     f"Video {ref} is not available: it has expired or belongs to another chat. "
@@ -993,7 +1001,7 @@ class MediaService:
         if VIDEO_HANDLE.match(ref):
             raise ToolFailure(f"{what}: {ref} is a video. Only images can be used here.")
         if HANDLE.match(ref):
-            stored = self._store.get(caller.scope, ref)
+            stored = self._kept(caller, ref)
             if stored is None:
                 raise ToolFailure(
                     f"Image {ref} is not available: it has expired or belongs to another chat. "
@@ -1001,6 +1009,8 @@ class MediaService:
                     "not_found",
                 )
             return await self._read(stored)
+        if ref.startswith(UPLOAD_PREFIX):
+            return await self._upload(caller, ref, what)
         file_id = file_id_from_url(ref)
         if file_id is None:
             raise ToolFailure(
@@ -1020,6 +1030,29 @@ class MediaService:
             await anyio.to_thread.run_sync(images.inspect, data)
         except images.InvalidImageError as exc:
             raise ToolFailure(f"{what}: file {file_id} is {exc}") from None
+        return data
+
+    def _kept(self, caller: Caller, handle: str) -> StoredMedia | None:
+        """The kept result `handle` when the caller may take it as an input: one of its scope, or any user's
+        for a caller with `any_result`."""
+        if caller.any_result:
+            return self._store.owned(None, handle)
+        return self._store.get(caller.scope, handle)
+
+    @staticmethod
+    async def _upload(caller: Caller, ref: str, what: str) -> bytes:
+        """A file sent with the call, checked to be an image this server reads (by its content, never by its
+        name or declared type)."""
+        data = caller.uploads.get(ref)
+        if data is None:
+            raise ToolFailure(
+                f"{what}: {ref[:80]!r} names no file sent with this call. Use a handle (img_...), `last`, "
+                "or an Open WebUI file URL (/api/v1/files/<id>/content)."
+            )
+        try:
+            await anyio.to_thread.run_sync(images.inspect, data)
+        except images.InvalidImageError as exc:
+            raise ToolFailure(f"{what}: the uploaded file is {exc}") from None
         return data
 
     async def _read(self, stored: StoredMedia) -> bytes:

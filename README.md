@@ -281,8 +281,8 @@ every session at once (a session belongs to the account it was opened for). Ende
 the next sign-in or by the minutely retention sweep. Because the cookie is `Secure`, browsers send it only
 over HTTPS (or to `localhost`): reach the pages over HTTPS.
 
-**Pages.** All are plain HTML made by the server, like the gallery's, without scripts or anything loaded
-from elsewhere.
+**Pages.** All are plain HTML made by the server, like the gallery's, without anything loaded from
+elsewhere, and without scripts except the studio's own (see [Studio](#studio)).
 
 - **Results** (`/images/admin/results/`): every user's results, newest first, 50 per page with Newer and
   Older links that keep the filters: user, kind, model, tool, and a date range (from and to, UTC days,
@@ -307,6 +307,8 @@ from elsewhere.
   database's rows, never from the process's counters, so they survive a restart; a job a user deleted is no
   longer counted as a call. The queries use the time indexes; at 100 000 results and jobs the page takes
   well under a second.
+- **Studio** (`/images/admin/studio/`): the media tools as forms, run for the admin account (see
+  [Studio](#studio)).
 
 **Requests.** Every form post (the sign-in too) carries a token: for the pages, an HMAC with the link
 signing key over the session; for the sign-in form, over a random value in a second `__Host-` cookie. A post
@@ -330,6 +332,70 @@ is logged with the client address, never with the password or a token.
 that forwards `/images/` to the server serves them too, and nothing else needs to be routed. Keep `/mcp`
 unrouted. The admin session opens only the admin pages: it is not accepted by the REST routes, MCP or the
 gallery, and the admin pages accept no gallery link and no client token. REST admin tokens work as before.
+
+### Studio
+
+The studio generates and edits images and videos from the browser, with every media tool the server
+offers, without Open WebUI and without a REST client. It is part of the admin pages: it exists only with
+the admin account, and every page and form needs the admin's session, like the other admin pages.
+
+- **Studio** (`/images/admin/studio/`): a tile per tool, the admin's latest requests, and links to its
+  results in the results list and (with `MEDIA_MCP_PUBLIC_URL`) in its gallery.
+- **A form per tool** (`/images/admin/studio/<tool>`): `generate_image` and `edit_image`, and, when their
+  models are configured, `generate_video`, `extend_video` and `remix_video`. A video form, and a field of
+  one (a last frame, reference images), is shown exactly when the tool lists it on MCP and REST.
+- **A job's page** (`/images/admin/studio/jobs/<job id>`): it reloads itself every few seconds (a
+  `<meta http-equiv="refresh">`, no request held open) while the job runs, with a Cancel button; then it
+  shows the result with Download, Pin, Unpin and Delete as the admin's result page does, and buttons to
+  edit or animate an image, or extend or remix a video, in the studio; or the job's error. The job also has
+  its admin job page.
+
+A form is sent as one `multipart/form-data` post and becomes the same tool call as on MCP and REST: the
+tool's own arguments, checked by the tool's own validation and run as an ordinary background job, through
+the same routing, fallbacks and gateway calls. The call acts for the admin account (user
+`admin-account:<username>`, client `studio`): its job and result are the admin's, listed in the results
+and jobs with every other user's, counted in the statistics, in the admin's gallery, and in `/metrics`
+with the surface `studio`. A restart while a job runs is handled as for any job.
+
+| Form | Fields it sends | Tool arguments |
+| --- | --- | --- |
+| Generate an image | `prompt`, `aspect`, `quality`, `reference_images` (picks), `reference_files` | `prompt`, `aspect`, `quality`, `reference_images` |
+| Edit an image | `image` (pick) or `image_file`, `prompt`, `mask_file`, `reference_images`, `reference_files` | `image`, `prompt`, `mask`, `reference_images` |
+| Generate a video | `prompt`, `image` or `image_file`, `last_frame` or `last_frame_file`, `reference_images`, `reference_files`, `aspect`, `seconds` | the same names |
+| Extend a video, Remix a video | `video` (pick), `prompt` | `video`, `prompt` |
+
+Every form starts with the hidden field `form`, the session's form token. An image input is either a kept
+result picked from the newest results of every user (by its thumbnail; a result's studio button picks it)
+or a file uploaded with the form; an uploaded file is used instead of a pick. An uploaded file is handed
+to the tool in memory, named `upload:image`, `upload:last_frame`, `upload:mask` or `upload:reference-<n>`
+in the job's arguments: it is not stored apart from the result the tool keeps, and what it holds is read
+by the server's image decoder, whatever its name or declared type says. A file that is not an image in a
+supported format is refused (400) with the reason.
+
+**Upload limits.** The post is read while it arrives and refused as soon as it breaks a limit, never after
+it was read whole: a file over `MEDIA_MCP_MAX_IMAGE_MB`, more input images than `MEDIA_MCP_MAX_INPUT_IMAGES`
+(the image, the frames and the references; a mask is not an input image), or a body larger than these
+limits allow in all (a declared `Content-Length` over it is refused before any byte is read) answer 413
+with the form again. The tool then checks its own limits as on every surface (for example the image and its
+references together). The session, the same-site check and the form token are checked before any file is
+read: a cross-site post is refused before its body is read, and the token must be the form's first field.
+
+**The mask editor.** The edit form paints the region to change over the image: a brush, an eraser, the
+brush size, Undo and Clear. It follows pointer events, so a mouse, a finger or a pen paints, and the page
+does not scroll while a finger paints on the image. On sending, the painting is turned into a mask image
+of the image's own size, black with the painted region white, and sent as `mask_file`; the server turns
+it into the gateway's mask as any other mask (white or transparent pixels mark the region to change; a
+mask of another size is scaled to the image). Without scripts, or instead of painting, upload a mask image
+in the same field. The editor works at phone and desktop widths; with nothing painted, the whole image is
+edited. Masked edits need `MEDIA_MCP_MASK_MODEL`; without it the form has no mask.
+
+**Script policy.** The studio's form pages load one script, `studio-<hash>.js`, served by the server itself
+under `/images/admin/studio/static/` (its name holds a hash of its content, so it is cached for good) and
+only to the signed-in admin. It draws the mask editor and checks the size and count of files before they
+are sent; it makes no request of its own and the forms work without it. The studio's pages send the admin
+pages' `Content-Security-Policy` plus their own style, `img-src 'self' blob:` (to show a chosen file before
+it is sent) and `script-src 'self'`: no inline script, no `eval`, no other origin, and no `connect-src`
+(so the script cannot send anything). Every other admin page keeps its policy without scripts.
 
 ## Skills
 
@@ -522,7 +588,8 @@ Each call then carries the user, and the results are theirs, the same as over MC
 
 `GET /metrics` serves Prometheus metrics:
 
-- `media_mcp_tool_calls_total{tool, surface, outcome}`: calls since the start, by tool, `mcp` or `rest`,
+- `media_mcp_tool_calls_total{tool, surface, outcome}`: calls since the start, by tool, `mcp`, `rest` or
+  `studio`,
   and outcome (`ok` or the error kind: `invalid`, `forbidden`, `not_found`, `gateway`, ...);
 - `media_mcp_tool_call_duration_seconds{tool}`: a histogram of how long calls took;
 - `media_mcp_jobs{state}`: the jobs in the database by state;
@@ -726,7 +793,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   Tell users not to share them. A link cannot be revoked on its own before it expires; changing
   `MEDIA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
 - **The admin account sees everything.** Its pages show, download, pin and delete every user's results,
-  cancel and delete every user's jobs, and show every prompt. Use a long, unique password and keep its hash
+  cancel and delete every user's jobs, and show every prompt. Its studio runs every media tool, so it
+  spends gateway credit, and may use any user's result as an input. Use a long, unique password and keep its hash
   in your secret store; a new hash ends every session at once. Reach the pages over HTTPS only. Failed
   sign-ins are limited per client address, in memory (a restart clears the count): behind a reverse proxy,
   trust it with `FORWARDED_ALLOW_IPS`, or all users count as the proxy's address.

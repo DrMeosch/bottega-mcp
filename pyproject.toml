@@ -13,6 +13,7 @@ dependencies = [
     "pillow==13.0.0",
     "prometheus-client==0.26.0",
     "psycopg[binary,pool]==3.3.10",
+    "python-multipart==0.0.34",
     "starlette==1.10.0",
     "uvicorn==0.56.0",
 ]

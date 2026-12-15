@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import anyio
 from starlette.requests import Request
@@ -72,7 +72,10 @@ from .gallery import (
 from .jobs import FINISHED, ID_PATTERN, Job, JobRunner
 from .metrics import Metrics
 from .stats import DIMENSIONS, PERIODS, UNITS, Breakdown, Dimension, Figures, Statistics, Unit
-from .store import MediaStore
+from .store import MediaStore, ResultRow, StoredMedia
+
+if TYPE_CHECKING:
+    from .studio import Studio
 
 logger = logging.getLogger(__name__)
 
@@ -148,13 +151,16 @@ def _shown_text(text: str) -> str:
 # --- the pages -------------------------------------------------------------------------------------------
 
 
-def secured(endpoint: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
-    """The endpoint with the admin headers on every answer it gives, a file or a redirect too."""
+def secured(
+    endpoint: Callable[[Request], Awaitable[Response]], headers: dict[str, str] = ADMIN_HEADERS
+) -> Callable[[Request], Awaitable[Response]]:
+    """The endpoint with the admin headers (or `headers`) on every answer it gives, a file or a redirect
+    too."""
 
     @functools.wraps(endpoint)
     async def wrapped(request: Request) -> Response:
         response = await endpoint(request)
-        response.headers.update(ADMIN_HEADERS)
+        response.headers.update(headers)
         return response
 
     return wrapped
@@ -193,10 +199,23 @@ class AdminPages(ResultPages):
         self._account = account
         self._statistics = statistics
         self._metrics = metrics
+        self._studio: Studio | None = None
 
     @property
     def account(self) -> AdminAccount:
         return self._account
+
+    @property
+    def store(self) -> MediaStore:
+        return self._store
+
+    @property
+    def runner(self) -> JobRunner:
+        return self._runner
+
+    def attach(self, studio: Studio) -> None:
+        """Serve the studio's pages among these (under /images/admin/studio/), linked from every page."""
+        self._studio = studio
 
     def routes(self) -> list[Route]:
         results = ADMIN_PATH + "/results"
@@ -217,10 +236,14 @@ class AdminPages(ResultPages):
             Route(jobs + "/{job_id}/delete", self.confirm_delete_job, methods=["GET"]),
             Route(jobs + "/{job_id}/delete", self.delete_job, methods=["POST"]),
             Route(ADMIN_PATH + "/stats", self.stats, methods=["GET"]),
-            # Anything else under /images/admin/, also another method, is answered here.
-            Route(ADMIN_PATH + "/{rest:path}", self.unknown, methods=_EVERY_METHOD),
         ]
-        return [Route(route.path, secured(route.endpoint), methods=route.methods) for route in routes]
+        return [
+            *(Route(route.path, secured(route.endpoint), methods=route.methods) for route in routes),
+            # The studio's pages send headers of their own (they load the studio's script).
+            *([] if self._studio is None else self._studio.routes()),
+            # Anything else under /images/admin/, also another method, is answered here.
+            Route(ADMIN_PATH + "/{rest:path}", secured(self.unknown), methods=_EVERY_METHOD),
+        ]
 
     # --- who looks -------------------------------------------------------------------------------------
 
@@ -254,10 +277,10 @@ class AdminPages(ResultPages):
 
     def chrome(self, viewer: Viewer) -> str:
         root = viewer.root if isinstance(viewer, AdminViewer) else "./"
-        links = "".join(
-            f'<a href="{root}{target}">{label}</a>'
-            for target, label in (("results/", "Results"), ("jobs/", "Jobs"), ("stats", "Statistics"))
-        )
+        pages = [("results/", "Results"), ("jobs/", "Jobs"), ("stats", "Statistics")]
+        if self._studio is not None:
+            pages.append(("studio/", "Studio"))
+        links = "".join(f'<a href="{root}{target}">{label}</a>' for target, label in pages)
         return (
             '<nav class="top" aria-label="Admin"><div class="bar">'
             f'<span class="brand">media-mcp admin</span><span class="links">{links}</span>'
@@ -269,6 +292,11 @@ class AdminPages(ResultPages):
         session = _session(viewer)
         value = "" if session is None else self._account.form_token(session)
         return f'<input type="hidden" name="{FORM_FIELD}" value="{_e(value)}">'
+
+    def studio_actions(self, viewer: Viewer, row: ResultRow, entry: StoredMedia) -> str:
+        if self._studio is None or not isinstance(viewer, AdminViewer):
+            return ""
+        return self._studio.actions_for(viewer.root, row)
 
     async def _checked_post(self, request: Request) -> AdminViewer | Response:
         """The admin of a post that is not cross-site and carries the session's form token; else the
@@ -818,11 +846,11 @@ def _duration(job: Job, now: float) -> str:
     return text if job.finished_at is not None else f"{text} so far"
 
 
-def _job_line(job: Job, now: float) -> str:
+def _job_line(job: Job, now: float, *, prefix: str = "") -> str:
     prompt = job.arguments.get("prompt") if isinstance(job.arguments.get("prompt"), str) else None
     start = _prompt_start(prompt)
     return (
-        f'<li><a href="{job.id}"><span class="line">{_state_badge(job.state)}'
+        f'<li><a href="{prefix}{job.id}"><span class="line">{_state_badge(job.state)}'
         f'<span class="mono">{_e(job.id)}</span></span>'
         + (f'<span class="line prompt">{_e(start)}</span>' if start else "")
         + f'<span class="line small"><span class="who">{_e(job.user_id)}</span><span>{_e(job.tool)}</span>'
