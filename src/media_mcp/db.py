@@ -115,10 +115,12 @@ async def prepare(
             connection = await psycopg.AsyncConnection.connect(url, **CONNECTION_OPTIONS)
             break
         except psycopg.OperationalError as exc:
-            if clock() + pause > deadline:
+            left = deadline - clock()
+            if left <= 0:
                 raise StartupError(f"cannot connect to the database: {_reason(exc)}") from None
             logger.info("waiting for the database: %s", _reason(exc))
-            await anyio.sleep(pause)
+            # The last try comes at the end of the window.
+            await anyio.sleep(min(pause, left))
             pause = min(pause * 2, CONNECT_PAUSE_MAX_SECONDS)
     try:
         async with connection:

@@ -1,0 +1,140 @@
+"""The database: migrations at startup (once, under a lock, each in its own transaction), a clear refusal
+when the database cannot be reached, and the pool's per-statement limits."""
+
+from __future__ import annotations
+
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import anyio
+import psycopg
+import pytest
+
+from media_mcp import db as database
+from media_mcp.db import Database, StartupError, migration_files, prepare
+
+
+def tables(url: str) -> set[str]:
+    with psycopg.connect(url) as connection:
+        cursor = connection.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+        return {row[0] for row in cursor.fetchall()}
+
+
+def applied(url: str) -> list[str]:
+    with psycopg.connect(url) as connection:
+        return [row[0] for row in connection.execute("SELECT version FROM schema_migrations ORDER BY 1")]
+
+
+@pytest.mark.anyio
+async def test_the_migrations_are_applied_once_and_recorded(database_url, caplog):
+    with caplog.at_level("INFO", logger="media_mcp.db"):
+        await prepare(database_url)
+    assert {"result", "job", "schema_migrations"} <= tables(database_url)
+    assert applied(database_url) == [path.stem for path in migration_files()]
+    assert "applied database migration" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="media_mcp.db"):
+        await prepare(database_url)
+    assert "applied database migration" not in caplog.text
+    assert applied(database_url) == [path.stem for path in migration_files()]
+
+
+@pytest.mark.anyio
+async def test_servers_that_start_together_migrate_one_after_the_other(database_url):
+    async with anyio.create_task_group() as tasks:
+        for _ in range(4):
+            tasks.start_soon(prepare, database_url)
+    assert applied(database_url) == [path.stem for path in migration_files()]
+
+
+@pytest.mark.anyio
+async def test_a_failing_migration_is_rolled_back_and_not_recorded(database_url, tmp_path, monkeypatch):
+    directory = tmp_path / "migrations"
+    directory.mkdir()
+    (directory / "0001_first.sql").write_text("CREATE TABLE first (id int);")
+    (directory / "0002_broken.sql").write_text("CREATE TABLE second (id int);\nSELECT * FROM missing;")
+    monkeypatch.setattr(database, "MIGRATIONS_DIR", directory)
+
+    with pytest.raises(StartupError, match=r"^cannot migrate the database: .*missing"):
+        await prepare(database_url)
+    assert applied(database_url) == ["0001_first"]
+    assert "second" not in tables(database_url)
+
+    (directory / "0002_broken.sql").write_text("CREATE TABLE second (id int);")
+    await prepare(database_url)
+    assert applied(database_url) == ["0001_first", "0002_broken"]
+    assert {"first", "second"} <= tables(database_url)
+
+
+@pytest.mark.anyio
+async def test_an_unreachable_database_is_refused_after_the_retry_window_without_the_password():
+    url = f"postgresql://media:very-secret-password@127.0.0.1:{closed_port()}/media"
+    begun = time.monotonic()
+    with pytest.raises(StartupError) as raised:
+        await prepare(url, connect_seconds=1.5)
+    assert 1 <= time.monotonic() - begun < 10
+    message = str(raised.value)
+    assert message.startswith("cannot connect to the database: ")
+    assert "very-secret-password" not in message
+
+
+@pytest.mark.anyio
+async def test_the_pool_limits_statements_and_keeps_the_options_of_the_url(database_url):
+    db = Database(database_url)
+    await db.open()
+    try:
+        async with db.connection() as connection:
+            timeout = await (await connection.execute("SHOW statement_timeout")).fetchone()
+            lock = await (await connection.execute("SHOW lock_timeout")).fetchone()
+            schema = await (await connection.execute("SELECT current_schema()")).fetchone()
+        assert timeout == (f"{database.STATEMENT_TIMEOUT_MS // 1000}s",)
+        assert lock == (f"{database.LOCK_TIMEOUT_MS // 1000}s",)
+        # The tests give every connection its own schema in the URL's options.
+        assert schema is not None
+        assert schema[0].startswith("test_")
+        assert await db.ping()
+    finally:
+        await db.close()
+    assert not await Database(database_url).ping()  # not migrated and opened yet
+
+
+def test_the_server_never_manages_roles_databases_or_grants():
+    # SQL keywords, as the server's statements spell them.
+    forbidden = re.compile(r"\b(CREATE|ALTER|DROP)\s+(ROLE|USER|DATABASE)\b|\bGRANT\b|\bREVOKE\b")
+    sources = [*migration_files(), *Path(database.__file__).parent.glob("*.py")]
+    assert migration_files()
+    for path in sources:
+        assert not forbidden.search(path.read_text()), path
+
+
+def test_the_server_refuses_to_start_without_a_database_url():
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("MEDIA_MCP_") and key not in ("CI",)
+    }
+    env.update(
+        MEDIA_MCP_GATEWAY_URL="http://127.0.0.1:9/v1",
+        MEDIA_MCP_DEFAULT_MODEL="m",
+        MEDIA_MCP_OPENWEBUI_URL="http://127.0.0.1:9",
+        PYTHONPATH=os.pathsep.join([str(Path(database.__file__).parents[1]), env.get("PYTHONPATH", "")]),
+    )
+    run = subprocess.run(
+        [sys.executable, "-m", "media_mcp"], env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert run.returncode == 2
+    assert "MEDIA_MCP_DATABASE_URL is required" in run.stderr
+    assert "README" in run.stderr
+
+
+def closed_port() -> int:
+    """A local port nothing listens on."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
