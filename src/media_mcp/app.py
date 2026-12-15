@@ -6,11 +6,10 @@
 import contextlib
 import json
 import logging
-import os
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable
-from typing import Annotated, Any, BinaryIO, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 import httpx2
@@ -23,17 +22,19 @@ from pydantic.json_schema import SkipJsonSchema
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__, images, videos
 from .config import Settings
 from .db import Database, DatabaseUnavailable
+from .gallery import Gallery
 from .gateway import Gateway
 from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
 from .openwebui import AuthError, OpenWebUI
 from .service import Aspect, Caller, LinkSigner, MediaService, Plan, Quality, VideoAspect
+from .serving import ranged
 from .store import MediaStore, ResultRow, StoreWriteError
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,13 @@ INSTRUCTIONS = (
     "already in the chat. Every result ends with a handle (img_...) that later calls can use. Every call "
     "runs as a job: when one answers with a job id instead of its result, call check_job with that id; "
     "when one ends without any answer, list_jobs shows it, still running. list_results lists the "
-    "user's earlier results, also those of other chats and days."
+    "user's earlier results, also those of other chats and days. pin_result keeps a result past its "
+    "expiry until unpin_result."
+)
+
+GALLERY_INSTRUCTIONS = (
+    " Answers that name a result end with the user's personal gallery link (all their results as web "
+    "pages, also when the chat is not available); gallery_link gives a fresh one."
 )
 
 VIDEO_INSTRUCTIONS = (
@@ -159,9 +166,29 @@ jobs are never deleted (cancel them first). The results the jobs made are not de
 LIST_RESULTS_DESCRIPTION = """List the user's results (images and videos), newest first, from every chat.
 
 Use this when the user refers to an earlier result ("the video from yesterday"). Each item has the \
-handle, kind, model, the start of the prompt, when it was made and when it expires, and a link while \
-the file is kept. Expired results stay listed, without a link. Pass `before` (the last handle of a page) \
-for the next page."""
+handle, kind, model, the start of the prompt, when it was made and when it expires, whether it is \
+pinned, and a link while the file is kept. Expired and deleted results stay listed, without a link. Pass \
+`before` (the last handle of a page) for the next page."""
+
+GALLERY_LINK_DESCRIPTION = """Get a fresh link to the user's personal gallery of results.
+
+The gallery is a web page with all of the user's images and videos from every chat, newest first, \
+where the user can watch, download, pin and delete them, also when the chat is not available. Use this \
+when the user asks for their gallery, for all their results, or says their gallery link expired. Give \
+the link to the user as a markdown link. It is personal: whoever has it sees and can delete the \
+user's results, so it should not be shared."""
+
+PIN_DESCRIPTION = """Pin a result so that it is kept until it is unpinned or deleted.
+
+Results expire after a while (7 days by default); a pinned image or video is kept past that and is never \
+deleted to make room. Use this only when the user asks to keep a result."""
+
+UNPIN_DESCRIPTION = """Unpin a result: it expires again at its original expiry time.
+
+When that time has already passed, the result is deleted within a minute. Use this only when the user \
+asks to unpin a result or no longer needs to keep it."""
+
+ResultHandle = Annotated[str, Field(description="The result's handle (img_... or vid_...)")]
 
 # How long check_job waits for a running job by default, and at most.
 CHECK_WAIT_SECONDS = 20.0
@@ -219,10 +246,12 @@ def create_app(settings: Settings) -> Starlette:
         gateway_client, max_image_bytes=settings.max_image_bytes, max_video_bytes=settings.max_video_bytes
     )
     links = None
+    gallery = None
     if settings.public_url:
         # A key that outlives the process, so that links keep working after a restart.
         key = settings.link_signing_key.encode() if settings.link_signing_key else store.link_key()
-        links = LinkSigner(settings.public_url, key)
+        links = LinkSigner(settings.public_url, key, gallery_seconds=settings.gallery_link_days * 86400)
+        gallery = Gallery(store, links)
     service = MediaService(
         settings,
         store=store,
@@ -246,7 +275,9 @@ def create_app(settings: Settings) -> Starlette:
         settings.video_model or settings.video_extend_models or settings.video_remix_models
     ):
         logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
-    instructions = INSTRUCTIONS + video_instructions(video_tools)
+    instructions = (
+        INSTRUCTIONS + video_instructions(video_tools) + (GALLERY_INSTRUCTIONS if links is not None else "")
+    )
     mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     @mcp.tool(
@@ -587,7 +618,12 @@ def create_app(settings: Settings) -> Starlette:
         caller = _caller(ctx)
         rows = await _database(store.find(caller.user.id, kind=kind, limit=limit, before=before))
         items = [result_item(caller.user.id, row) for row in rows]
-        page = {"results": items, "next_before": items[-1]["handle"] if len(items) == limit else None}
+        page: dict[str, Any] = {
+            "results": items,
+            "next_before": items[-1]["handle"] if len(items) == limit else None,
+        }
+        if links is not None:
+            page["gallery"] = links.gallery_url(caller.user.id)[0]
         return _text(json.dumps(page, ensure_ascii=False))
 
     def result_item(user_id: str, row: ResultRow) -> dict[str, Any]:
@@ -599,12 +635,72 @@ def create_app(settings: Settings) -> Starlette:
             "created_at": iso(row.created_at),
             "expires_at": iso(row.expires_at),
             # Also when its time is up but the next sweep has not deleted it yet.
-            "expired": row.expired_at is not None or row.expires_at <= time.time(),
+            "expired": row.lapsed(time.time()),
+            "pinned": row.pinned,
         }
-        stored = None if item["expired"] else store.get_unscoped(row.handle)
-        if links is not None and stored is not None and stored.scope.user_id == user_id:
+        if row.deleted:
+            item["deleted"] = True
+        stored = None if item["expired"] else store.owned(user_id, row.handle)
+        if links is not None and stored is not None:
             item["link"] = links.url(stored)
         return item
+
+    if links is not None:
+        signer = links
+
+        @mcp.tool(
+            name="gallery_link",
+            description=GALLERY_LINK_DESCRIPTION,
+            structured_output=False,
+            annotations=ToolAnnotations(title="Gallery link", read_only_hint=True, open_world_hint=False),
+        )
+        async def gallery_link(ctx: Context) -> list[ContentBlock]:
+            caller = _caller(ctx)
+            url, expires = signer.gallery_url(caller.user.id, fresh=True)
+            return _text(
+                f"Gallery link for the user (all their results from every chat), valid until {iso(expires)}: "
+                f"{url} It is personal: anyone with it sees the user's results. Earlier gallery links keep "
+                "working until they expire."
+            )
+
+    @mcp.tool(
+        name="pin_result",
+        description=PIN_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(
+            title="Pin result", read_only_hint=False, destructive_hint=False, open_world_hint=False
+        ),
+    )
+    async def pin_result(handle: ResultHandle, ctx: Context) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        handle = handle.strip()
+        entry = await _database(store.pin(caller.user.id, handle, by=caller.user.id))
+        if entry is None:
+            raise ToolError(_no_result(handle))
+        return _text(
+            f"Pinned {handle}: it is kept until it is unpinned or deleted."
+            + service.gallery_field(caller.user.id)
+        )
+
+    @mcp.tool(
+        name="unpin_result",
+        description=UNPIN_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(
+            title="Unpin result", read_only_hint=False, destructive_hint=False, open_world_hint=False
+        ),
+    )
+    async def unpin_result(handle: ResultHandle, ctx: Context) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        handle = handle.strip()
+        entry = await _database(store.unpin(caller.user.id, handle, by=caller.user.id))
+        if entry is None:
+            raise ToolError(_no_result(handle))
+        if entry.expires_at <= time.time():
+            when = f"Its expiry ({iso(entry.expires_at)}) has passed, so it is deleted within a minute."
+        else:
+            when = f"It expires at {iso(entry.expires_at)}."
+        return _text(f"Unpinned {handle}. {when}" + service.gallery_field(caller.user.id))
 
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
@@ -632,8 +728,10 @@ def create_app(settings: Settings) -> Starlette:
         handle = request.path_params["handle"]
         expires = request.query_params.get("exp", "")
         signature = request.query_params.get("sig", "")
+        if links is None or not links.verify(handle, expires, signature):
+            return _not_found()
         entry = service.store.get_unscoped(handle)
-        if links is None or entry is None or not links.verify(handle, expires, signature):
+        if entry is None:
             return _not_found()
         try:
             file = service.store.open(entry)
@@ -645,9 +743,10 @@ def create_app(settings: Settings) -> Starlette:
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
             "Content-Disposition": f'inline; filename="{filename}"',
+            "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         }
-        return _ranged(request, file, media_type=entry.mime_type, headers=headers)
+        return ranged(request, file, media_type=entry.mime_type, headers=headers)
 
     async def maintain() -> None:
         """Renew the jobs' heartbeats, write what waited for the database, and delete expired results on
@@ -697,6 +796,8 @@ def create_app(settings: Settings) -> Starlette:
         routes=[
             Route("/healthz", healthz, methods=["GET"]),
             Route("/readyz", readyz, methods=["GET"]),
+            # The gallery pages are under /images/gallery/, beside the download links.
+            *([] if gallery is None else gallery.routes()),
             Route("/images/{handle}", download, methods=["GET"]),
             Mount("/", app=SessionAuth(mcp_app, openwebui)),
         ],
@@ -705,60 +806,10 @@ def create_app(settings: Settings) -> Starlette:
 
 
 CHAT_ID_HEADER = "X-OpenWebUI-Chat-Id"
+RESULT_HANDLE = re.compile(r"(?:img|vid)_[0-9a-f]{10}")
 
-# One byte range, as browsers request to play and seek in a video: start-end, start- or -suffix.
-_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
-# Downloads are read from disk and sent in chunks of this size.
-CHUNK_BYTES = 256 * 1024
 # How often expired results are deleted, in seconds.
 SWEEP_SECONDS = 60.0
-
-
-def _ranged(request: Request, file: BinaryIO, *, media_type: str, headers: dict[str, str]) -> Response:
-    """The whole file, or the one byte range the request asks for (HTTP 206), read as it is sent."""
-    size = os.fstat(file.fileno()).st_size
-    start, end = 0, size - 1
-    status = 200
-    match = _RANGE.fullmatch(request.headers.get("range", "").strip())
-    # An invalid range (end before start) is ignored, as HTTP says: the whole file is sent.
-    if match is not None and not match.group(1) == match.group(2) == "":
-        if match.group(1):
-            first = int(match.group(1))
-            if not match.group(2):
-                start, end, status = first, size - 1, 206
-            elif int(match.group(2)) >= first:
-                start, end, status = first, min(int(match.group(2)), size - 1), 206
-        else:
-            start, end, status = max(0, size - int(match.group(2))), size - 1, 206
-        if status == 206 and (start >= size or end < start):
-            file.close()
-            return Response(
-                status_code=416,
-                headers={**headers, "Content-Range": f"bytes */{size}"},
-                media_type=media_type,
-            )
-    headers = {**headers, "Content-Length": str(max(0, end - start + 1))}
-    if status == 206:
-        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    return StreamingResponse(
-        _chunks(file, start, end + 1), status_code=status, media_type=media_type, headers=headers
-    )
-
-
-async def _chunks(file: BinaryIO, start: int, stop: int) -> AsyncIterator[bytes]:
-    """The bytes from `start` to `stop` of the file, in chunks; the file is closed at the end."""
-    try:
-        offset = start
-        while offset < stop:
-            chunk = await anyio.to_thread.run_sync(
-                os.pread, file.fileno(), min(CHUNK_BYTES, stop - offset), offset
-            )
-            if not chunk:
-                break
-            offset += len(chunk)
-            yield chunk
-    finally:
-        file.close()
 
 
 def video_description(settings: Settings) -> str:
@@ -825,6 +876,14 @@ def _excerpt(prompt: str) -> str:
 
 def _not_found() -> Response:
     return JSONResponse({"error": "not found"}, status_code=404)
+
+
+def _no_result(handle: str) -> str:
+    if not RESULT_HANDLE.fullmatch(handle):
+        return f"{handle[:40]!r} is not a result handle: handles look like img_ or vid_ and 10 hex digits."
+    return (
+        f"You have no result {handle} that is still kept: the handle is wrong, or it expired or was deleted."
+    )
 
 
 def _caller(ctx: Context) -> Caller:

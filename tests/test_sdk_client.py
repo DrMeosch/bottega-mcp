@@ -43,6 +43,9 @@ def test_sdk_client(stack, mode):
         "list_jobs",
         "delete_jobs",
         "list_results",
+        "pin_result",
+        "unpin_result",
+        "gallery_link",
     }
     assert kinds == ["image", "text"]
     assert not edit_failed

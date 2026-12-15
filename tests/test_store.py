@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -303,13 +304,14 @@ async def test_make_room_deletes_nothing_when_the_file_fits(directory, db, monke
     assert store.get(ALICE, kept.handle) == kept
 
 
-async def test_make_room_deletes_everything_and_then_reports_nothing_left(directory, db, monkeypatch):
+async def test_make_room_deletes_nothing_when_every_result_together_cannot_cover_the_shortfall(
+    directory, db, monkeypatch
+):
     store = await new_store(directory, db, max_bytes=0)
-    await put(store, ALICE, 5000)
+    kept = await put(store, ALICE, 5000)
     stub_free(monkeypatch, store, lambda s: 0)
-    assert store.make_room(1_000_000) == 1
-    assert len(store) == 0
     assert store.make_room(1_000_000) == 0
+    assert store.get(ALICE, kept.handle) == kept
 
 
 async def test_free_space_reserve_of_zero_is_off(directory, db, monkeypatch):
@@ -724,3 +726,260 @@ async def test_videos_and_images_share_the_byte_limit(directory, db):
     assert store.last(ALICE, "video") == video
     assert store.size_bytes == 70
     assert files(directory) == stored(video)
+
+
+# --- pins and deletes ----------------------------------------------------------------------------------
+
+
+async def test_a_pinned_result_outlives_its_ttl_until_it_is_unpinned(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, ttl=60, clock=clock)
+    kept, lost = await put(store, ALICE), await put(store, ALICE)
+    pinned = await store.pin("alice", kept.handle, by="alice")
+    assert pinned is not None
+    assert pinned.pinned
+    assert pinned.expires_at == kept.expires_at
+    assert (await rows(db))[kept.handle]["pinned_by"] == "alice"
+    clock.now += 1000
+    await store.expire()
+    assert store.get(ALICE, kept.handle) == pinned
+    assert store.get(ALICE, lost.handle) is None
+    assert await expired(db) == {lost.handle: "retention"}
+    kept_row = await store.row("alice", kept.handle)
+    assert kept_row is not None
+    assert kept_row.pinned
+    assert not kept_row.lapsed(clock.now)
+    # unpinned, it has its original expiry again; that has passed, so the next sweep deletes it
+    unpinned = await store.unpin("alice", kept.handle, by="alice")
+    assert unpinned is not None
+    assert not unpinned.pinned
+    assert unpinned.expires_at == kept.expires_at
+    assert (await rows(db))[kept.handle]["pinned_at"] is None
+    await store.expire()
+    assert files(directory) == set()
+    assert await expired(db) == {lost.handle: "retention", kept.handle: "retention"}
+
+
+async def test_unpinning_before_the_expiry_keeps_the_result_until_then(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, ttl=60, clock=clock)
+    image = await put(store, ALICE)
+    await store.pin("alice", image.handle, by="alice")
+    clock.now += 30
+    await store.unpin("alice", image.handle, by="alice")
+    await store.expire()
+    assert store.get(ALICE, image.handle) is not None
+    clock.now += 31
+    await store.expire()
+    assert store.get(ALICE, image.handle) is None
+
+
+async def test_pins_belong_to_the_owner(directory, db):
+    store = await new_store(directory, db)
+    image = await put(store, ALICE)
+    assert await store.pin("bob", image.handle, by="bob") is None
+    assert await store.delete("bob", image.handle, by="bob") is None
+    assert await store.row("bob", image.handle) is None
+    assert await store.pin("alice", "img_0000000000", by="alice") is None
+    assert not store.get(ALICE, image.handle).pinned  # type: ignore[union-attr]
+    assert (await rows(db))[image.handle]["pinned_at"] is None
+    # an owner of None (an admin) reaches every user's results
+    assert (await store.pin(None, image.handle, by="admin")).pinned  # type: ignore[union-attr]
+    assert (await rows(db))[image.handle]["pinned_by"] == "admin"
+
+
+async def test_a_pinned_result_is_never_evicted_for_the_byte_limit(directory, db, caplog):
+    store = await new_store(directory, db, max_bytes=30)
+    first, second, third = await put(store, ALICE), await put(store, ALICE), await put(store, ALICE)
+    await store.pin("alice", first.handle, by="alice")
+    fourth = await put(store, ALICE)
+    # the oldest result that is not pinned made room
+    assert store.get(ALICE, first.handle) is not None
+    assert store.get(ALICE, second.handle) is None
+    await store.pin("alice", third.handle, by="alice")
+    await store.pin("alice", fourth.handle, by="alice")
+    # only pins are left: the new result fails with the disk error, and no pin is deleted
+    with pytest.raises(OSError, match="unpin or delete") as failure:
+        await put(store, ALICE)
+    assert failure.value.errno == errno.ENOSPC
+    assert {entry.handle for entry in (first, third, fourth)} == files(directory) - {"link-signing.key"}
+    assert store.size_bytes == 30
+    assert await expired(db) == {second.handle: "evicted"}
+    # once one is unpinned, it makes room again
+    await store.unpin("alice", first.handle, by="alice")
+    await put(store, ALICE)
+    assert store.get(ALICE, first.handle) is None
+
+
+async def test_make_room_and_the_reserve_never_delete_a_pin(directory, db, monkeypatch, caplog):
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=50)
+    pinned, other = await put(store, ALICE, 60), await put(store, ALICE, 60)
+    await store.pin("alice", pinned.handle, by="alice")
+    stub_free(monkeypatch, store, lambda s: 0)
+    stub_free(monkeypatch, store, lambda s: 4096 + 1_000 - 50)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        assert store.make_room(1_000) == 1
+        assert "pinned results hold the room" not in caplog.text  # no pin is in the way of the first
+        stub_free(monkeypatch, store, lambda s: 0)
+        assert store.make_room(1_000) == 0
+    assert "pinned results hold the room" in caplog.text
+    assert store.get(ALICE, pinned.handle) is not None
+    assert store.get(ALICE, other.handle) is None
+    # the reserve cannot be restored by deleting what is not pinned: the new result is kept, the pin too
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        new = await put(store, BOB, 60)
+    assert store.get(BOB, new.handle) == new
+    assert store.get(ALICE, pinned.handle) is not None
+    assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+    # pinned bytes count
+    assert store.size_bytes == 120
+
+
+async def test_pins_survive_a_restart_with_a_lower_ttl_and_byte_limit(directory, db, caplog):
+    clock = Clock()
+    old = await new_store(directory, db, max_bytes=100, ttl=60, clock=clock)
+    pinned, other = await put(old, ALICE, 40), await put(old, ALICE, 40)
+    newest = await put(old, ALICE, 10)
+    await old.pin("alice", pinned.handle, by="alice")
+    clock.now += 30
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        store = await new_store(directory, db, max_bytes=45, ttl=10, clock=clock)
+    kept = store.get(ALICE, pinned.handle)
+    assert kept is not None
+    assert kept.pinned
+    assert store.get(ALICE, other.handle) is None
+    assert store.get(ALICE, newest.handle) is None
+    assert store.size_bytes == 40
+    await store.flush()
+    assert set(await expired(db)) == {other.handle, newest.handle}
+
+
+async def test_only_pins_over_a_lowered_byte_limit_are_kept_with_a_warning(directory, db, caplog):
+    old = await new_store(directory, db, max_bytes=100)
+    pinned = await put(old, ALICE, 60)
+    await old.pin("alice", pinned.handle, by="alice")
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        store = await new_store(directory, db, max_bytes=50)
+    assert store.get(ALICE, pinned.handle) is not None
+    assert "unpin or delete" in caplog.text
+
+
+async def test_delete_removes_the_file_and_keeps_the_row(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock)
+    image, pinned = await put(store, ALICE, prompt="a lighthouse"), await put(store, ALICE)
+    await store.pin("alice", pinned.handle, by="alice")
+    clock.now += 5
+    for entry in (image, pinned):
+        deleted = await store.delete("alice", entry.handle, by="alice")
+        assert deleted is not None
+        assert deleted.handle == entry.handle
+        assert store.get(ALICE, entry.handle) is None
+        assert not (directory / entry.handle).exists()
+        assert await store.delete("alice", entry.handle, by="alice") is None
+        assert await store.pin("alice", entry.handle, by="alice") is None
+    assert files(directory) == {"link-signing.key"} or files(directory) == set()
+    assert store.size_bytes == 0
+    found = await rows(db)
+    for entry in (image, pinned):
+        assert found[entry.handle]["expired_reason"] == "deleted"
+        assert found[entry.handle]["deleted_by"] == "alice"
+        assert found[entry.handle]["expired_at"] is not None
+        assert found[entry.handle]["pinned_at"] is None
+    history = {row.handle: row for row in await store.find("alice")}
+    assert history[image.handle].deleted
+    assert history[image.handle].prompt == "a lighthouse"
+    assert history[image.handle].lapsed(clock.now)
+    assert not history[image.handle].pinned
+    # the deletion survives a restart
+    store = await new_store(directory, db, clock=clock)
+    assert store.get(ALICE, image.handle) is None
+    assert (await rows(db))[image.handle]["expired_reason"] == "deleted"
+
+
+async def test_a_pin_or_delete_while_the_database_is_away_changes_nothing(directory, database_url):
+    from media_mcp.db import DatabaseUnavailable
+
+    db = AwayDatabase(database_url)
+    await db.open()
+    try:
+        store = await new_store(directory, db)
+        db.away = True
+        image = await put(store, ALICE, prompt="while away")
+        with pytest.raises(DatabaseUnavailable):
+            await store.pin("alice", image.handle, by="alice")
+        with pytest.raises(DatabaseUnavailable):
+            await store.delete("alice", image.handle, by="alice")
+        kept = store.get(ALICE, image.handle)
+        assert kept is not None
+        assert not kept.pinned
+        assert (directory / image.handle).exists()
+        db.away = False
+        # the row that waited is written first, then pinned
+        assert (await store.pin("alice", image.handle, by="alice")).pinned  # type: ignore[union-attr]
+        found = (await rows(db))[image.handle]
+        assert found["prompt"] == "while away"
+        assert found["pinned_at"] is not None
+    finally:
+        await db.close()
+
+
+async def test_find_pages_towards_newer_results(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock)
+    made = []
+    for _ in range(5):
+        clock.now += 1
+        made.append(await put(store, ALICE))
+    newer = await store.find("alice", limit=2, after=made[0].handle)
+    assert [row.handle for row in newer] == [made[2].handle, made[1].handle]
+    newer = await store.find("alice", limit=2, after=made[2].handle)
+    assert [row.handle for row in newer] == [made[4].handle, made[3].handle]
+    assert await store.find("alice", after=made[4].handle) == []
+    assert await store.find("bob", after=made[0].handle) == []
+
+
+async def test_a_result_that_cannot_fit_even_after_deleting_every_unpinned_one_deletes_none(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    pinned = await put(store, ALICE, 90)
+    await store.pin("alice", pinned.handle, by="alice")
+    small = await put(store, ALICE, 5)
+    with pytest.raises(OSError, match="unpin or delete") as failure:
+        await put(store, ALICE, 20)
+    assert failure.value.errno == errno.ENOSPC
+    assert store.get(ALICE, small.handle) == small
+    assert await expired(db) == {}
+
+
+async def test_a_pin_racing_an_eviction_during_the_flush_does_not_bring_the_result_back(
+    directory, db, monkeypatch
+):
+    store = await new_store(directory, db, max_bytes=30)
+    waiting = await put(store, ALICE, 10)
+    store._unrecorded[waiting.handle] = (waiting, Provenance())  # its row is still unwritten
+    flushing = store.flush
+
+    async def evict_meanwhile() -> bool:
+        store._evict_oldest("test")
+        return await flushing()
+
+    monkeypatch.setattr(store, "flush", evict_meanwhile)
+    assert await store.pin("alice", waiting.handle, by="alice") is None
+    assert store.get(ALICE, waiting.handle) is None
+    assert store.size_bytes == 0
+
+
+async def test_a_poster_that_cannot_be_written_is_still_returned_and_never_fails(directory, db, monkeypatch):
+    store = await new_store(directory, db)
+    video = await put(store, ALICE)
+
+    async def frame(_path):
+        return b"jpeg"
+
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("media_mcp.store.posters.extract", frame)
+    monkeypatch.setattr(store, "_write_atomically", full)
+    assert await store.poster(video) == b"jpeg"
+    assert await store.poster(video) is None  # not tried again

@@ -231,6 +231,8 @@ class Behaviour:
     video_bytes: int = 4096
     # Send the video in chunks without a Content-Length, so that only the bytes show its size.
     chunked: bool = False
+    # The bytes of a real video to send instead of the filler (None: the filler).
+    video: bytes | None = None
     # Image requests: seconds the stub waits before it answers.
     delay: float = 0.0
     # Video jobs: seconds after the start before the job can complete (besides `polls`).
@@ -242,11 +244,25 @@ class Behaviour:
     endpoints: tuple[str, ...] = ("edits", "remix")
 
 
+MP4_HEAD = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+
 def mp4(size: int, model: str = "") -> bytes:
     """Bytes that start like an MP4 file (an ftyp box), filled up to `size`."""
-    head = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
-    fill = bytes(_color_for(model)) * size
-    return (head + fill)[:size]
+    return mp4_part(size, model, 0, size)
+
+
+def mp4_part(size: int, model: str, start: int, stop: int) -> bytes:
+    """The bytes `start` to `stop` of `mp4(size, model)`, without making the rest (for large videos)."""
+    stop = min(stop, size)
+    part = MP4_HEAD[start:stop]
+    start = max(start, len(MP4_HEAD))
+    if start < stop:
+        color = bytes(_color_for(model))
+        offset = (start - len(MP4_HEAD)) % len(color)
+        count = stop - start
+        part += (color[offset:] + color * (count // len(color) + 1))[:count]
+    return part
 
 
 @dataclass
@@ -431,16 +447,18 @@ class GatewayStub:
                 return Response(b"", media_type="video/mp4")
             if job.behaviour.mode == "garbage":
                 return Response(b"<html>not a video</html>", media_type="video/mp4")
-            data = mp4(job.behaviour.video_bytes, job.model)
+            if job.behaviour.video is not None:
+                return Response(job.behaviour.video, media_type="video/mp4")
+            size = job.behaviour.video_bytes
             if not job.behaviour.chunked:
-                return Response(data, media_type="video/mp4")
+                return Response(mp4(size, job.model), media_type="video/mp4")
 
             async def chunks() -> AsyncIterator[bytes]:
-                for start in range(0, len(data), 64 * 1024):
+                for start in range(0, size, 64 * 1024):
                     # Stop like a real server once the client has gone.
                     if await request.is_disconnected():
                         return
-                    chunk = data[start : start + 64 * 1024]
+                    chunk = mp4_part(size, job.model, start, start + 64 * 1024)
                     job.sent += len(chunk)
                     yield chunk
 
@@ -597,6 +615,18 @@ async def _cancel_other_tasks() -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def apply_video_options(gateway: GatewayStub, slow_video: list[str], video_mb: list[str]) -> None:
+    """The `--slow-video MODEL=SECONDS` and `--video-mb MODEL=MB` options of the command line."""
+    for item in slow_video:
+        model, _, seconds = item.partition("=")
+        gateway.behaviours.setdefault(model, Behaviour()).seconds = float(seconds)
+    for item in video_mb:
+        model, _, megabytes = item.partition("=")
+        behaviour = gateway.behaviours.setdefault(model, Behaviour())
+        behaviour.video_bytes = round(float(megabytes) * 1024 * 1024)
+        behaviour.chunked = True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the stub Open WebUI and stub gateway")
     parser.add_argument("--host", default="127.0.0.1")
@@ -609,12 +639,17 @@ def main() -> None:
         metavar="MODEL=SECONDS",
         help="Video jobs of MODEL complete only after SECONDS (repeatable)",
     )
+    parser.add_argument(
+        "--video-mb",
+        action="append",
+        default=[],
+        metavar="MODEL=MB",
+        help="Videos of MODEL have MB mebibytes, streamed in chunks without a length (repeatable)",
+    )
     args = parser.parse_args()
     openwebui, gateway = OpenWebUIStub(), GatewayStub()
     openwebui_app, gateway_app = openwebui.app(), gateway.app()
-    for item in args.slow_video:
-        model, _, seconds = item.partition("=")
-        gateway.behaviours[model] = Behaviour(seconds=float(seconds))
+    apply_video_options(gateway, args.slow_video, args.video_mb)
 
     async def serve() -> None:
         servers = [
