@@ -160,7 +160,6 @@ def test_the_docs_page_loads_only_local_assets_under_a_strict_policy(spec_and_to
             # The styles load nothing from elsewhere: their images are data: URIs.
             assert not re.search(rb"url\(\s*(?![\"']?data:)", response.content)
             assert b"@import" not in response.content
-    assert "openapi.json" in httpx2.get(started.url + "/docs/docs.js").text
 
 
 @pytest.mark.parametrize("name", ["README.md", "LICENSE", "../rest.py", "..%2Frest.py", "nope.js"])

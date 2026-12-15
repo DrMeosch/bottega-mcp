@@ -89,10 +89,14 @@ class Gateway:
     async def check(self, wait_seconds: float) -> str | None:
         """Whether the gateway answers and takes the key: None when it does, else why not. Asks its model
         list, which costs nothing."""
+        response = None
         try:
-            response = await self._client.get("models", timeout=wait_seconds)
+            with anyio.move_on_after(wait_seconds):
+                response = await self._client.get("models", timeout=wait_seconds)
         except httpx2.HTTPError as exc:
             return _transport_error(exc).reason
+        if response is None:
+            return "the gateway timed out"
         if response.status_code in (401, 403):
             return f"the gateway refused the key (HTTP {response.status_code})"
         if response.status_code >= 500:

@@ -114,7 +114,7 @@ class RestApi:
         name = request.path_params["name"]
         caller = self._caller(request)
         if isinstance(caller, Response):
-            logger.warning("rest refused tool=%s status=%d", name[:64], caller.status_code)
+            logger.warning("rest refused tool=%r status=%d", name[:64], caller.status_code)
             return caller
         tool = self._registry.get(name)
         if tool is None:
