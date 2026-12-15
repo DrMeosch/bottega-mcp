@@ -477,16 +477,26 @@ class MediaStore:
                 return file.read()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            return self._poster_lost(entry.handle, exc, None)
         if entry.handle in self._poster_failed:
             return None
         try:
             data = await posters.extract(entry.path)
         except posters.PosterError as exc:
-            self._poster_failed.add(entry.handle)
-            logger.warning("no poster for %s: %s", entry.handle, exc)
-            return None
+            return self._poster_lost(entry.handle, exc, None)
         if entry.handle in self._entries:  # not deleted or evicted while the frame was taken
-            self._write_atomically(path, data)
+            try:
+                self._write_atomically(path, data)
+            except OSError as exc:
+                return self._poster_lost(entry.handle, exc, data)
+        return data
+
+    def _poster_lost(self, handle: str, error: Exception, data: bytes | None) -> bytes | None:
+        """Note, once per video, that its poster could not be made or kept; `data` is returned as it is."""
+        if handle not in self._poster_failed:
+            self._poster_failed.add(handle)
+            logger.warning("no poster for %s: %s", handle, error)
         return data
 
     # --- pins and deletes ------------------------------------------------------------------------------

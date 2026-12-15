@@ -967,3 +967,19 @@ async def test_a_pin_racing_an_eviction_during_the_flush_does_not_bring_the_resu
     assert await store.pin("alice", waiting.handle, by="alice") is None
     assert store.get(ALICE, waiting.handle) is None
     assert store.size_bytes == 0
+
+
+async def test_a_poster_that_cannot_be_written_is_still_returned_and_never_fails(directory, db, monkeypatch):
+    store = await new_store(directory, db)
+    video = await put(store, ALICE)
+
+    async def frame(_path):
+        return b"jpeg"
+
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("media_mcp.store.posters.extract", frame)
+    monkeypatch.setattr(store, "_write_atomically", full)
+    assert await store.poster(video) == b"jpeg"
+    assert await store.poster(video) is None  # not tried again
