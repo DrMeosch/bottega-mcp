@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import errno
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +44,9 @@ VIDEO_FAILED = frozenset({"failed", "cancelled", "canceled", "expired"})
 # is tried again (MAX_VIDEO_TRIES times in a row in total) instead of giving up on the job.
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_VIDEO_TRIES = 3
+# How often a download that hits a full disk is started again after room was made.
+MAX_ROOM_TRIES = 4
+ROOM_STEP_BYTES = 1024 * 1024
 # Bytes at the start of a video that are enough to recognise its type.
 VIDEO_HEAD_BYTES = 12
 
@@ -104,10 +110,12 @@ class Gateway:
         time_limit: float,
         poll_interval: float,
         destination: Path,
+        make_room: Callable[[int], bool],
     ) -> Video:
         """Start a video job, wait for it, and download the video, all within `time_limit` seconds.
 
         The video is streamed into the file `destination`, which the caller creates and deletes.
+        When the disk is full, `make_room(bytes)` frees that much and the download starts again.
         """
         try:
             with anyio.fail_after(time_limit):
@@ -120,6 +128,7 @@ class Gateway:
                     user=user,
                     poll_interval=poll_interval,
                     destination=destination,
+                    make_room=make_room,
                 )
         except TimeoutError:
             raise GatewayError(f"no video after {time_limit:g} seconds") from None
@@ -135,6 +144,7 @@ class Gateway:
         user: str,
         poll_interval: float,
         destination: Path,
+        make_room: Callable[[int], bool],
     ) -> Video:
         fields: dict[str, str] = {"model": model, "prompt": prompt, "user": user}
         if size:
@@ -158,7 +168,9 @@ class Gateway:
                 raise GatewayError(_failure_text(job))
             await anyio.sleep(poll_interval)
             job = _json_object(await self._retrying(lambda: self._request("GET", path), poll_interval))
-        return await self._retrying(lambda: self._download(path + "/content", destination), poll_interval)
+        return await self._retrying(
+            lambda: self._download(path + "/content", destination, make_room), poll_interval
+        )
 
     async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float) -> T:
         """Run a status check or download, again after a failure that may pass (never a create)."""
@@ -173,10 +185,29 @@ class Gateway:
             tries += 1
             await anyio.sleep(pause)
 
-    async def _download(self, path: str, destination: Path) -> Video:
+    async def _download(self, path: str, destination: Path, make_room: Callable[[int], bool]) -> Video:
+        """Stream the video into `destination`; after a full disk, make room and start again."""
+        received = [0]
+        attempt = 0
+        while True:
+            try:
+                return await self._stream(path, destination, received, make_room)
+            except OSError as exc:
+                attempt += 1
+                if exc.errno != errno.ENOSPC or attempt >= MAX_ROOM_TRIES:
+                    raise
+                with contextlib.suppress(OSError):
+                    os.truncate(destination, 0)
+                if not make_room(received[0] + ROOM_STEP_BYTES * 2**attempt):
+                    raise
+
+    async def _stream(
+        self, path: str, destination: Path, received: list[int], make_room: Callable[[int], bool]
+    ) -> Video:
         """Stream the video into `destination` (replacing what an earlier try wrote), within the limit."""
         head = b""
         size = 0
+        received[0] = 0
         try:
             async with (
                 await anyio.open_file(destination, "wb") as file,
@@ -186,14 +217,17 @@ class Gateway:
                     await response.aread()
                     raise _status_error(response)
                 declared = response.headers.get("content-length")
-                if declared and declared.isdigit() and int(declared) > self._max_video_bytes:
-                    raise GatewayError("the model returned a video that is too large")
+                if declared and declared.isdigit():
+                    if int(declared) > self._max_video_bytes:
+                        raise GatewayError("the model returned a video that is too large")
+                    make_room(int(declared))
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > self._max_video_bytes:
                         raise GatewayError("the model returned a video that is too large")
                     if len(head) < VIDEO_HEAD_BYTES:
                         head += chunk[: VIDEO_HEAD_BYTES - len(head)]
+                    received[0] = size
                     await file.write(chunk)
         except httpx2.HTTPError as exc:
             raise _transport_error(exc) from None

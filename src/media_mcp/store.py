@@ -184,26 +184,38 @@ class MediaStore:
         self._index(entry)
         return entry
 
+    def make_room(self, size: int) -> bool:
+        """Delete the oldest results until the volume has room for a file of `size` bytes, to write it.
+
+        True when the deleted results are enough, False when nothing more can be deleted and it still
+        does not fit.
+        """
+        self.expire()
+        shortfall = size + WRITE_MARGIN_BYTES - shutil.disk_usage(self._dir).free
+        while shortfall > 0 and self._entries:
+            shortfall -= self._entries[next(iter(self._entries))].size
+            self._evict_oldest("the volume has no room for a new result")
+        return shortfall <= 0
+
     def _keep_reserve(self) -> None:
         """Delete the oldest results to bring free space (it already counts the new file) up to the reserve.
 
-        When the reserve is out of reach even with every kept result deleted, delete only as far as a small
-        write margin needs. The new result is kept either way.
+        When the reserve is out of reach even with every kept result deleted, nothing more is deleted.
+        The new result is kept either way.
         """
         if not self._min_free_bytes:
             return
         free = shutil.disk_usage(self._dir).free
-        target = self._min_free_bytes
-        if target - free > self._bytes:
+        shortfall = self._min_free_bytes - free
+        if shortfall > self._bytes:
             logger.warning(
                 "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
                 "cannot restore it",
                 free,
                 self._min_free_bytes,
             )
-            target = WRITE_MARGIN_BYTES
-        shortfall = target - free
-        while shortfall > 0 and self._entries:
+            return
+        while shortfall > 0:
             shortfall -= self._entries[next(iter(self._entries))].size
             self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
 

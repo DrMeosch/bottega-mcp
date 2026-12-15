@@ -197,9 +197,12 @@ per store directory.
 Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
 roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
 nonzero `MEDIA_MCP_STORE_MAX_MB` can impose an additional cap. When it is full, the oldest results are deleted
-even if they have not expired; a warning naming each one is logged. A new result is never refused because of the free-space reserve:
-if deleting every kept result could not restore it, only as many of the oldest are deleted as the new result
-needs to be written, and a warning is logged. `0` turns the reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
+even if they have not expired; a warning naming each one is logged. A new result is never refused because of the free-space reserve: when the reserve
+cannot be restored even by deleting every kept result, the result is kept and a warning is logged. To write a
+result, the server first deletes the oldest results only as far as the volume needs room for it (an image
+before it is written; a video before the download when the gateway reports its length, and otherwise when
+the disk fills up, after which the download is fetched again, never generated again). A result is refused
+only when nothing more can be deleted and it still cannot be written. `0` turns the reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
 match the disk.
 
 ## Configuration
