@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import base64
 import copy
+import json
 import re
 from typing import Any
 
 import pytest
 
 from media_mcp.tools import Registry
-from tests.rest_support import ALICE_PERSONAL_TOKEN, REST_SETTINGS, RestClient
+from tests.rest_support import ALICE_PERSONAL_TOKEN, REST_SETTINGS, RestClient, text_of
 from tests.stubs import ALICE_TOKEN
 
 CHAT = "chat-parity"
@@ -177,10 +178,44 @@ def test_every_tool_answers_the_same_over_mcp_and_rest(both):
     assert checked >= 2 * len(list(registry))
 
 
+def test_pins_and_the_result_list_answer_the_same_over_mcp_and_rest(both):
+    """The result list (pinned, deleted, gallery link) after a pin and an unpin, over either surface."""
+    _, mcp, rest = both
+    handle = rest.ok("generate_image", prompt="parity pin")["result"]["handle"]
+
+    def listed() -> tuple[Any, Any]:
+        over_mcp = mcp.call("list_results")
+        assert not over_mcp.is_error, over_mcp.text
+        return json.loads(over_mcp.text), rest.ok("list_results")["data"]
+
+    for tool, surface in (("pin_result", "mcp"), ("unpin_result", "rest")):
+        if surface == "mcp":
+            answered = mcp.call(tool, handle=handle)
+            assert not answered.is_error, answered.text
+            text = answered.text
+        else:
+            text = text_of(rest.ok(tool, handle=handle))
+        over_mcp, over_rest = listed()
+        assert over_mcp == over_rest
+        [item] = over_rest["results"]
+        assert item["pinned"] is (tool == "pin_result")
+        assert over_rest["gallery"] in text
+    assert normalized(mcp.call("pin_result", handle="vid_0000000000").text) == normalized(
+        rest.call("pin_result", handle="vid_0000000000").json()["error"]
+    )
+
+
 def test_the_parity_tests_cover_every_tool_the_server_can_offer(both):
     """The parity tests above run with every capability on, so that they cover every tool and argument."""
     started, mcp, _ = both
     names = {tool.name for tool in registry_of(started)}
-    assert {"generate_video", "extend_video", "remix_video"} <= names
+    assert {
+        "generate_video",
+        "extend_video",
+        "remix_video",
+        "gallery_link",
+        "pin_result",
+        "unpin_result",
+    } <= names
     video = next(tool for tool in mcp.list_tools() if tool["name"] == "generate_video")
     assert {"last_frame", "reference_images"} <= set(video["inputSchema"]["properties"])

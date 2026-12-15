@@ -6,11 +6,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
-import re
 import time
 from collections.abc import AsyncIterator
-from typing import Any, BinaryIO
+from typing import Any
 
 import anyio
 import httpx2
@@ -19,7 +17,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -27,6 +25,7 @@ from . import __version__, images, videos
 from .access import TokenTable, bearer, is_local_scrape
 from .config import Settings
 from .db import Database, DatabaseUnavailable
+from .gallery import Gallery
 from .gateway import Gateway
 from .jobs import JobRunner
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
@@ -34,6 +33,7 @@ from .metrics import Metrics
 from .openwebui import AuthError, OpenWebUI
 from .rest import CHAT_ID_HEADER, RestApi
 from .service import Caller, LinkSigner, MediaService
+from .serving import ranged
 from .store import MediaStore
 from .tools import CALLER_KEY, build_registry, offered_video_tools
 
@@ -44,7 +44,13 @@ INSTRUCTIONS = (
     "already in the chat. Every result ends with a handle (img_...) that later calls can use. Every call "
     "runs as a job: when one answers with a job id instead of its result, call check_job with that id; "
     "when one ends without any answer, list_jobs shows it, still running. list_results lists the "
-    "user's earlier results, also those of other chats and days."
+    "user's earlier results, also those of other chats and days. pin_result keeps a result past its "
+    "expiry until unpin_result."
+)
+
+GALLERY_INSTRUCTIONS = (
+    " Answers that name a result end with the user's personal gallery link (all their results as web "
+    "pages, also when the chat is not available); gallery_link gives a fresh one."
 )
 
 VIDEO_INSTRUCTIONS = (
@@ -94,10 +100,12 @@ def create_app(settings: Settings) -> Starlette:
         gateway_client, max_image_bytes=settings.max_image_bytes, max_video_bytes=settings.max_video_bytes
     )
     links = None
+    gallery = None
     if settings.public_url:
         # A key that outlives the process, so that links keep working after a restart.
         key = settings.link_signing_key.encode() if settings.link_signing_key else store.link_key()
-        links = LinkSigner(settings.public_url, key)
+        links = LinkSigner(settings.public_url, key, gallery_seconds=settings.gallery_link_days * 86400)
+        gallery = Gallery(store, links)
     service = MediaService(
         settings,
         store=store,
@@ -110,7 +118,11 @@ def create_app(settings: Settings) -> Starlette:
         settings.video_model or settings.video_extend_models or settings.video_remix_models
     ):
         logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
-    instructions = INSTRUCTIONS + video_instructions(offered_video_tools(settings))
+    instructions = (
+        INSTRUCTIONS
+        + video_instructions(offered_video_tools(settings))
+        + (GALLERY_INSTRUCTIONS if links is not None else "")
+    )
     mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     metrics = Metrics()
@@ -194,8 +206,10 @@ def create_app(settings: Settings) -> Starlette:
         handle = request.path_params["handle"]
         expires = request.query_params.get("exp", "")
         signature = request.query_params.get("sig", "")
+        if links is None or not links.verify(handle, expires, signature):
+            return _not_found()
         entry = service.store.get_unscoped(handle)
-        if links is None or entry is None or not links.verify(handle, expires, signature):
+        if entry is None:
             return _not_found()
         try:
             file = service.store.open(entry)
@@ -207,9 +221,10 @@ def create_app(settings: Settings) -> Starlette:
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, no-store",
             "Content-Disposition": f'inline; filename="{filename}"',
+            "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         }
-        return _ranged(request, file, media_type=entry.mime_type, headers=headers)
+        return ranged(request, file, media_type=entry.mime_type, headers=headers)
 
     async def maintain() -> None:
         """Renew the jobs' heartbeats, write what waited for the database, and delete expired results on
@@ -261,6 +276,8 @@ def create_app(settings: Settings) -> Starlette:
             Route("/readyz", readyz, methods=["GET"]),
             Route("/metrics", metrics_endpoint, methods=["GET"]),
             *rest.routes(),
+            # The gallery pages are under /images/gallery/, beside the download links.
+            *([] if gallery is None else gallery.routes()),
             Route("/images/{handle}", download, methods=["GET"]),
             Mount("/", app=SessionAuth(mcp_app, openwebui)),
         ],
@@ -271,10 +288,6 @@ def create_app(settings: Settings) -> Starlette:
     return app
 
 
-# One byte range, as browsers request to play and seek in a video: start-end, start- or -suffix.
-_RANGE = re.compile(r"bytes=(\d*)-(\d*)")
-# Downloads are read from disk and sent in chunks of this size.
-CHUNK_BYTES = 256 * 1024
 # How often expired results are deleted, in seconds.
 SWEEP_SECONDS = 60.0
 
@@ -285,53 +298,6 @@ def video_instructions(tools: list[str]) -> str:
     text += EXTEND_INSTRUCTIONS if "extend_video" in tools else ""
     text += REMIX_INSTRUCTIONS if "remix_video" in tools else ""
     return text
-
-
-def _ranged(request: Request, file: BinaryIO, *, media_type: str, headers: dict[str, str]) -> Response:
-    """The whole file, or the one byte range the request asks for (HTTP 206), read as it is sent."""
-    size = os.fstat(file.fileno()).st_size
-    start, end = 0, size - 1
-    status = 200
-    match = _RANGE.fullmatch(request.headers.get("range", "").strip())
-    # An invalid range (end before start) is ignored, as HTTP says: the whole file is sent.
-    if match is not None and not match.group(1) == match.group(2) == "":
-        if match.group(1):
-            first = int(match.group(1))
-            if not match.group(2):
-                start, end, status = first, size - 1, 206
-            elif int(match.group(2)) >= first:
-                start, end, status = first, min(int(match.group(2)), size - 1), 206
-        else:
-            start, end, status = max(0, size - int(match.group(2))), size - 1, 206
-        if status == 206 and (start >= size or end < start):
-            file.close()
-            return Response(
-                status_code=416,
-                headers={**headers, "Content-Range": f"bytes */{size}"},
-                media_type=media_type,
-            )
-    headers = {**headers, "Content-Length": str(max(0, end - start + 1))}
-    if status == 206:
-        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    return StreamingResponse(
-        _chunks(file, start, end + 1), status_code=status, media_type=media_type, headers=headers
-    )
-
-
-async def _chunks(file: BinaryIO, start: int, stop: int) -> AsyncIterator[bytes]:
-    """The bytes from `start` to `stop` of the file, in chunks; the file is closed at the end."""
-    try:
-        offset = start
-        while offset < stop:
-            chunk = await anyio.to_thread.run_sync(
-                os.pread, file.fileno(), min(CHUNK_BYTES, stop - offset), offset
-            )
-            if not chunk:
-                break
-            offset += len(chunk)
-            yield chunk
-    finally:
-        file.close()
 
 
 def _not_found() -> Response:

@@ -163,6 +163,42 @@ def test_an_admin_sees_and_manages_every_users_results_and_jobs(rest):
     assert bob.ok("list_jobs")["data"]["jobs"] == []
 
 
+def test_pins_over_rest_reach_only_the_callers_own_results_except_for_an_admin(rest):
+    started, client = rest
+    alice = client(ALICE_PERSONAL_TOKEN)
+    handle = alice.ok("generate_image", prompt="a fox to keep")["result"]["handle"]
+    bob = client(SERVICE_TOKEN, jwt=forwarded_jwt(BOB_ID))
+
+    refused = bob.call("pin_result", handle=handle)
+    assert refused.status_code == 404
+    assert handle in refused.json()["error"]
+    assert bob.call("pin_result", handle="not-a-handle").status_code == 400
+
+    pinned = alice.ok("pin_result", handle=handle)
+    assert pinned["data"] == {"handle": handle, "pinned": True}
+    gallery = alice.ok("list_results")["data"]["gallery"]
+    assert gallery.startswith(REST_SETTINGS["public_url"] + "/images/gallery/")
+    assert gallery in text_of(pinned)
+    [item] = alice.ok("list_results")["data"]["results"]
+    assert item["pinned"] is True
+
+    # An admin acts on any user's result, and gets no gallery link of a user it does not act for.
+    admin = client(ADMIN_TOKEN)
+    unpinned = admin.ok("unpin_result", handle=handle)
+    assert unpinned["data"]["pinned"] is False
+    assert "/images/gallery/" not in text_of(unpinned)
+    assert "gallery" not in admin.ok("list_results")["data"]
+    [item] = alice.ok("list_results")["data"]["results"]
+    assert item["pinned"] is False
+    assert rows(started.database_url, "SELECT pinned_at, pinned_by FROM result") == [(None, None)]
+
+    admin.ok("pin_result", handle=handle)
+    assert rows(started.database_url, "SELECT pinned_by FROM result") == [("admin:ops",)]
+    # A gallery link names one user: an admin acting for no user has none.
+    assert admin.call("gallery_link").status_code == 403
+    assert alice.ok("gallery_link")["data"]["gallery"].startswith(REST_SETTINGS["public_url"])
+
+
 def test_an_admin_needs_a_forwarded_user_to_make_a_result(rest):
     started, client = rest
     response = client(ADMIN_TOKEN).call("generate_image", prompt="a fox")

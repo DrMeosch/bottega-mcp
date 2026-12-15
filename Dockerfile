@@ -20,6 +20,9 @@ RUN python -m venv /opt/venv \
 
 # Test image: the runtime dependencies plus pytest and ruff, with the tests and skills. Not published.
 FROM base AS test
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements-dev.txt /tmp/requirements-dev.txt
 RUN python -m venv /opt/venv \
     && pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-dev.txt
@@ -37,6 +40,10 @@ FROM base AS runtime
 LABEL org.opencontainers.image.title="media-mcp" \
       org.opencontainers.image.description="MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway, for Open WebUI" \
       org.opencontainers.image.licenses="MIT"
+# ffmpeg takes the poster frame of a video for the gallery.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=deps /opt/venv /opt/venv
 COPY src/media_mcp /app/media_mcp
 # Result files and their metadata: owner-only, for a volume mounted here so that results survive a

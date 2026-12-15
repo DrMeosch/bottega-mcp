@@ -111,7 +111,7 @@ class Job:
     primary_model: str | None = None
     frame_file: str | None = None
     error_kind: str | None = None
-    # The client the call came through (see migration 0002).
+    # The client the call came through (see migration 0003).
     caller: str | None = None
 
     @property

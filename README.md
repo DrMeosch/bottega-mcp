@@ -25,6 +25,9 @@ mask-capable model, and fall back to a second model when the first one fails.
   chat, model, prompt, size, times and cost. Every tool call is a job, also a row. Results, their handles,
   their download links and running videos survive a restart of the server; the history of results and
   jobs outlives the files.
+- Gallery: with `MEDIA_MCP_PUBLIC_URL` set, each user has a personal gallery, plain web pages with all of
+  their results, reached through a signed link that the tool answers carry (see "Gallery"). Results can be
+  pinned there, or with `pin_result`, to keep them past their expiry, and deleted.
 
 ## Tools
 
@@ -119,7 +122,10 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `cancel_job(job_id)` | Stops a running job and marks it cancelled. Says so when the gateway had already started a video, which it may bill. |
 | `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
 | `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
-| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
+| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set; with a public URL also the caller's `gallery` link. `before` takes the last handle of a page. |
+| `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). |
+| `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
+| `gallery_link()` | A fresh link to the caller's gallery (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
 admin client token of the REST routes reaches every user's, or one user's with `user` (see "Client tokens
@@ -181,6 +187,70 @@ logs a warning at startup.
 Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
 ```
 
+When `MEDIA_MCP_PUBLIC_URL` is set, every answer that names a result (the tools above, `check_job`,
+`pin_result` and `unpin_result`) ends with the caller's gallery link:
+`Gallery of all your results: https://media.example.org/images/gallery/<token>/`.
+
+## Gallery
+
+With `MEDIA_MCP_PUBLIC_URL` set, every user has a personal gallery: web pages with all of their images and
+videos from every chat, that work in any browser, on a phone too, also when Open WebUI is down or the chat
+is gone. There are no accounts and no cookies: the link is the key.
+
+- **Index** (`/images/gallery/<token>/`): the user's results, newest first, 50 per page with Newer and
+  Older links, filtered to all, images or videos. Each entry has a thumbnail (for a video its poster frame with a play marker), the
+  model, the start of the prompt, when it was made, and when it expires or that it is pinned. Expired and
+  deleted results stay listed as history, without their content. The thumbnails are small JPEG or PNG
+  previews that the server makes from the image when a page first asks for them and keeps in memory, so
+  that a page of 50 results loads a few megabytes on a phone instead of the full images. A video's poster
+  is its first frame, taken with `ffmpeg` (part of the image; it must be on the `PATH` when the server runs
+  outside the image), scaled to at most 480 pixels and kept beside the video file in the store directory
+  as a small JPEG. It is made when the video is saved, and on first use for a video saved before; it goes
+  with the video (delete, expiry, eviction). ffmpeg reads the file itself, never in the server's memory,
+  with at most two running at once and a time limit. When no frame can be taken (no ffmpeg, a file it
+  cannot read) the entry shows a plain video icon and the failure is logged once for that video.
+- **Result page** (`/images/gallery/<token>/<handle>`): the full image, or the video in a player that can
+  seek (byte ranges, so a download also resumes after an interruption or a restart), the whole prompt,
+  model, size, cost, when it was made and when it expires. Its buttons download the file, pin or unpin the
+  result, and delete it after a confirmation page. Another user's handle is answered like an unknown one
+  (404).
+- Pages are plain HTML made by the server, without scripts, fonts or anything loaded from elsewhere. Every
+  page is sent with `Content-Security-Policy: default-src 'none'` plus only what it needs (the page's own
+  style, images and media from the server, forms back to it), `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer` and `Cache-Control: private`. The pin, unpin and delete forms carry a
+  token derived from the link and the result, and are refused without it. Files are streamed from disk,
+  never held in memory.
+
+**Links.** A gallery link names the user and its expiry, signed with HMAC-SHA256 under the link signing
+key (`MEDIA_MCP_LINK_SIGNING_KEY` or the key kept in the store directory). It is valid for
+`MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Answers keep giving the same link while it has more than half
+of that time left, and then a new one; `gallery_link` always gives a new one. Earlier links keep working
+until they expire, also across a restart or a new container on the same database and volume; changing the
+signing key ends them all. An expired or altered link shows a short page saying the link does not work
+(HTTP 403); a new link comes with the next answer that names a result, or ask the chat model for the
+gallery (`gallery_link`). **A gallery link is personal**: whoever has it sees, downloads, pins and deletes
+that user's results (and only theirs) until it expires, so do not share or forward it.
+
+### Pins
+
+A pinned result is kept past its expiry, until it is unpinned or deleted: the retention sweep skips it,
+and it is never deleted to make room. Pin and unpin with the buttons of the gallery or with `pin_result`
+and `unpin_result`. While a result is pinned, its download links in new answers stay valid for a gallery
+link's lifetime even past the result's expiry. Unpinning returns a result to its original expiry: when that
+time has already passed, it is deleted at the next sweep (within a minute).
+
+Pinned files count toward the disk use like any other (`MEDIA_MCP_STORE_MAX_MB` and the free-space reserve).
+When a new result needs room and only pinned results are left to delete, nothing is deleted and the new
+result fails with the usual error ("The server could not store the result (the disk may be full)."): unpin
+or delete results, or give the store more room.
+
+### Delete
+
+The Delete button (after its confirmation page) deletes the result's file at once and marks its row
+`deleted`, with the time and who deleted it. The result stays in the gallery and in `list_results` as
+deleted history, without its content; its file, thumbnail and download routes answer 404 like any result
+that is no longer kept.
+
 ## Skills
 
 [`skills/`](skills/) holds agent skills that teach a chat model how to use the tools: when to call which
@@ -191,7 +261,7 @@ tool, which arguments to pick and how to read the results. Each skill is a folde
 |---|---|
 | [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
 | [`media-video`](skills/media-video/SKILL.md) | `generate_video`, `extend_video` and `remix_video` |
-| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs` and `list_results` |
+| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result` and `unpin_result` |
 
 Open WebUI distributions that register this server may bundle them; a client without skill support can
 paste them into the model's system prompt. They are versioned with the server and checked by
@@ -269,11 +339,15 @@ it, such as OpenAI's.
    the longest call. A proxy between Open WebUI and this server must pass streamed responses through
    without buffering them and must not cut a response that stays open this long. For video generation,
    `MEDIA_MCP_PUBLIC_URL` must be set too, or the video tool is not offered.
-7. For download links (`MEDIA_MCP_PUBLIC_URL`): give this server's `/images/` an address on a reverse proxy
-   that the user's browser reaches, for example the proxy in front of Open WebUI, and set
-   `MEDIA_MCP_PUBLIC_URL` to it. With a host name (`https://media.example.org`) the proxy forwards
-   `/images/...` as it is; with a path (`https://chat.example.org/media`) it forwards
-   `/media/images/...` as `/images/...`. The address does not need to be reachable from the internet.
+7. For download links and the gallery (`MEDIA_MCP_PUBLIC_URL`): give this server's `/images/` an address
+   on a reverse proxy that the user's browser reaches, for example the proxy in front of Open WebUI, and set
+   `MEDIA_MCP_PUBLIC_URL` to it. Forward exactly the prefix `/images/`: it serves the download links and,
+   below `/images/gallery/`, every gallery page, so nothing else needs a route. Do not route `/mcp`
+   through it; only Open WebUI reaches that, on the internal network. With a host name
+   (`https://media.example.org`) the proxy forwards `/images/...` as it is; with a path
+   (`https://chat.example.org/media`) it forwards `/media/images/...` as `/images/...` (the gallery's links
+   and redirects are relative, so they work under a path). The address does not need to be reachable from
+   the internet.
 
 ## REST API
 
@@ -330,7 +404,7 @@ empty by default, and then REST is off: the tool routes answer 401, and only `/h
 |---|---|---|
 | `MEDIA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
 | `MEDIA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
-| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job` and `cancel_job` reach every user's results and jobs, and their items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, it needs the forwarded user header, like a service token. |
+| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result` and `unpin_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. |
 
 The server refuses to start, naming the variables and entry names (never a token), when an entry is
 malformed, a name is used twice in one list, or a token is given twice, also in two lists: every client
@@ -464,8 +538,9 @@ creates it (owner-only) when it is missing.
 Each result is kept until it expires, also across a restart: the database is the index of the files, and
 at startup the server rebuilds its in-memory index from the rows whose files are complete. Handles, `last`
 and download links made before the restart keep working. When a result expires or is evicted, its file is
-deleted and its row is marked expired (with the reason: `retention`, `evicted`, or `missing` when the file
-was gone), never deleted, so `list_results` keeps the history. At startup the server deletes only expired
+deleted and its row is marked expired (with the reason: `retention`, `evicted`, `missing` when the file
+was gone, or `deleted` when the user deleted it in the gallery), never deleted, so `list_results` keeps the
+history. Pinned results do not expire and are not evicted (see "Pins"), and stay pinned across a restart. At startup the server deletes only expired
 results and leftovers (content that no live row names, and files that were still being written); other
 files are left alone. A result whose file is missing (for example after starting on a fresh volume with
 the same database) is marked expired. A lower `MEDIA_MCP_STORE_TTL_SECONDS` or an explicit nonzero
@@ -521,8 +596,9 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
-| `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for the video tools. |
-| `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
+| `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos, and the gallery; required for the video tools. |
+| `MEDIA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Answers reuse the current link while more than half of this is left. |
+| `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download and gallery links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
 | `MEDIA_MCP_TOKENS` | none | Service client tokens for the REST routes, `name:token,...` (see "Client tokens and roles"). |
 | `MEDIA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |
 | `MEDIA_MCP_ADMIN_TOKENS` | none | Admin client tokens, which reach every user's results and jobs, `name:token,...`. |
@@ -550,16 +626,22 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 - **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
   If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
   proxy (it serves the download links of both images and videos, with byte ranges so that browsers can
-  seek in a video). That address does not need to be reachable from the internet. To reach the REST
-  routes from elsewhere, for example while Open WebUI is down, route `/api/v1/tools/` (and, if wanted,
-  `/openapi.json` and `/docs`) through the proxy too, over HTTPS: every call needs a client token.
+  seek in a video, and the gallery under `/images/gallery/`), never `/mcp`. That address does not need to
+  be reachable from the internet. To reach the REST routes from elsewhere, for example while Open WebUI is
+  down, route `/api/v1/tools/` (and, if wanted, `/openapi.json` and `/docs`) through the proxy too, over
+  HTTPS: every call needs a client token.
 - **Download links are bearer links.** Anyone with a link can download that image or video until it
   expires (at most `MEDIA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
+- **Gallery links are personal bearer links.** Anyone with a user's gallery link can see, download, pin
+  and delete that user's results, and no one else's, until the link expires (`MEDIA_MCP_GALLERY_LINK_DAYS`).
+  Tell users not to share them. A link cannot be revoked on its own before it expires; changing
+  `MEDIA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them. Jobs and the
-  result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs` and `list_results`
-  reach only the caller's own, except for an admin client token (see "Client tokens and roles").
+  result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`,
+  `pin_result`, `unpin_result` and the gallery reach only the caller's own, except for an admin client
+  token (see "Client tokens and roles").
 - **What is kept, and for how long.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with the link
   signing key, all readable by the server's user only. They are bounded by the free-space reserve (and an
   optional size cap), kept on disk for the retention period (7 days by default), also across a restart,
@@ -597,7 +679,15 @@ docker run -d --name media-mcp-test-db -e POSTGRES_PASSWORD=<password> -p 127.0.
 MEDIA_MCP_TEST_DATABASE_URL=postgresql://postgres:<password>@127.0.0.1:5432/postgres python -m pytest
 ```
 
+The poster tests need `ffmpeg` on the `PATH` (they are skipped without it, except in CI).
+
 The stubs can also be started on their own for a manual check: `python -m tests.stubs --openwebui-port 8081 --gateway-port 8082`.
+
+To check a large video (1 GiB) end to end: start the stubs with `--video-mb <video-model>=1024` (the stub
+gateway then makes that model's videos 1024 MB, streamed from a generator, never held in memory), run the
+server against them with that model as `MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_MAX_VIDEO_MB` at least 1024,
+generate a video, then stream its `/images/...` link whole and with a range near the end
+(`curl -r <start>- -o /dev/null <link>`), watching the server's memory stay flat.
 
 Dependencies are pinned with hashes. After changing `pyproject.toml`, regenerate both files:
 

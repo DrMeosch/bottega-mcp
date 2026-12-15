@@ -11,6 +11,7 @@ document take the same model and schema. Adding a tool here is the only step tha
 
 import inspect
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -140,8 +141,27 @@ LIST_RESULTS_DESCRIPTION = """List the user's results (images and videos), newes
 
 Use this when the user refers to an earlier result ("the video from yesterday"). Each item has the \
 handle, kind, model, the start of the prompt, when it was made and when it expires, what the gateway \
-reported it cost (null when it did not say), and a link while the file is kept. Expired results stay \
-listed, without a link. Pass `before` (the last handle of a page) for the next page."""
+reported it cost (null when it did not say), whether it is pinned, and a link while the file is kept. \
+Expired and deleted results stay listed, without a link. Pass `before` (the last handle of a page) for \
+the next page."""
+
+GALLERY_LINK_DESCRIPTION = """Get a fresh link to the user's personal gallery of results.
+
+The gallery is a web page with all of the user's images and videos from every chat, newest first, \
+where the user can watch, download, pin and delete them, also when the chat is not available. Use this \
+when the user asks for their gallery, for all their results, or says their gallery link expired. Give \
+the link to the user as a markdown link. It is personal: whoever has it sees and can delete the \
+user's results, so it should not be shared."""
+
+PIN_DESCRIPTION = """Pin a result so that it is kept until it is unpinned or deleted.
+
+Results expire after a while (7 days by default); a pinned image or video is kept past that and is never \
+deleted to make room. Use this only when the user asks to keep a result."""
+
+UNPIN_DESCRIPTION = """Unpin a result: it expires again at its original expiry time.
+
+When that time has already passed, the result is deleted within a minute. Use this only when the user \
+asks to unpin a result or no longer needs to keep it."""
 
 # How long check_job waits for a running job by default, and at most.
 CHECK_WAIT_SECONDS = 20.0
@@ -161,6 +181,8 @@ VideoRef = Annotated[
     str,
     Field(description="`last_video`, or a video handle (vid_...) of a video this server made"),
 ]
+RESULT_HANDLE = re.compile(r"(?:img|vid)_[0-9a-f]{10}")
+ResultHandle = Annotated[str, Field(description="The result's handle (img_... or vid_...)")]
 UserFilter = Annotated[
     str | None,
     Field(
@@ -645,7 +667,13 @@ def build_registry(
         owner = caller.owner(user)
         rows = await _database(store.find(owner, kind=kind, limit=limit, before=before))
         items = [result_item(row, with_user=caller.admin) for row in rows]
-        page = {"results": items, "next_before": items[-1]["handle"] if len(items) == limit else None}
+        page: dict[str, Any] = {
+            "results": items,
+            "next_before": items[-1]["handle"] if len(items) == limit else None,
+        }
+        links = service.links
+        if links is not None and caller.user is not None and owner == caller.user.id:
+            page["gallery"] = links.gallery_url(caller.user.id)[0]
         return _data_answer(page)
 
     def result_item(row: ResultRow, *, with_user: bool) -> dict[str, Any]:
@@ -657,16 +685,64 @@ def build_registry(
             "created_at": iso(row.created_at),
             "expires_at": iso(row.expires_at),
             # Also when its time is up but the next sweep has not deleted it yet.
-            "expired": row.expired_at is not None or row.expires_at <= time.time(),
+            "expired": row.lapsed(time.time()),
+            "pinned": row.pinned,
             "cost": None if row.cost is None else float(row.cost),
         }
+        if row.deleted:
+            item["deleted"] = True
         if with_user:
             item["user"] = row.user_id
             item["caller"] = row.caller
-        stored = None if item["expired"] else store.get_unscoped(row.handle)
-        if stored is not None and stored.scope.user_id == row.user_id and (link := service.link(stored)):
+        stored = None if item["expired"] else store.owned(row.user_id, row.handle)
+        if stored is not None and (link := service.link(stored)):
             item["link"] = link
         return item
+
+    if service.links is not None:
+        signer = service.links
+
+        @tools.tool(title="Gallery link", description=GALLERY_LINK_DESCRIPTION, read_only=True)
+        async def gallery_link(caller: Caller) -> Answer:
+            url, expires = signer.gallery_url(caller.user_id, fresh=True)
+            return _text_answer(
+                f"Gallery link for the user (all their results from every chat), valid until {iso(expires)}: "
+                f"{url} It is personal: anyone with it sees the user's results. Earlier gallery links keep "
+                "working until they expire.",
+                data={"gallery": url, "expires_at": iso(expires)},
+            )
+
+    @tools.tool(title="Pin result", description=PIN_DESCRIPTION)
+    async def pin_result(caller: Caller, handle: ResultHandle) -> Answer:
+        handle = handle.strip()
+        entry = await _database(store.pin(caller.owner(None), handle, by=_actor(caller)))
+        if entry is None:
+            raise _no_result(handle)
+        return _text_answer(
+            f"Pinned {handle}: it is kept until it is unpinned or deleted." + _gallery_field(caller, entry),
+            data={"handle": handle, "pinned": True},
+        )
+
+    @tools.tool(title="Unpin result", description=UNPIN_DESCRIPTION)
+    async def unpin_result(caller: Caller, handle: ResultHandle) -> Answer:
+        handle = handle.strip()
+        entry = await _database(store.unpin(caller.owner(None), handle, by=_actor(caller)))
+        if entry is None:
+            raise _no_result(handle)
+        if entry.expires_at <= time.time():
+            when = f"Its expiry ({iso(entry.expires_at)}) has passed, so it is deleted within a minute."
+        else:
+            when = f"It expires at {iso(entry.expires_at)}."
+        return _text_answer(
+            f"Unpinned {handle}. {when}" + _gallery_field(caller, entry),
+            data={"handle": handle, "pinned": False, "expires_at": iso(entry.expires_at)},
+        )
+
+    def _gallery_field(caller: Caller, entry: StoredMedia) -> str:
+        """The gallery link of the result's owner, only for a call that acts for that user."""
+        if caller.user is None or caller.user.id != entry.scope.user_id:
+            return ""
+        return service.gallery_field(caller.user.id)
 
     return tools
 
@@ -679,6 +755,22 @@ def _text_answer(
 
 def _data_answer(data: dict[str, Any]) -> Answer:
     return _text_answer(json.dumps(data, ensure_ascii=False), data=data)
+
+
+def _actor(caller: Caller) -> str:
+    """Who pins or unpins, as the row records it: the user, or an admin client acting for no user."""
+    return caller.user.id if caller.user is not None else caller.client
+
+
+def _no_result(handle: str) -> ToolFailure:
+    if not RESULT_HANDLE.fullmatch(handle):
+        return ToolFailure(
+            f"{handle[:40]!r} is not a result handle: handles look like img_ or vid_ and 10 hex digits."
+        )
+    return ToolFailure(
+        f"You have no result {handle} that is still kept: the handle is wrong, or it expired or was deleted.",
+        "not_found",
+    )
 
 
 async def _database[T](call: Awaitable[T]) -> T:

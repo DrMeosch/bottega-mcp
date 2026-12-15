@@ -105,6 +105,8 @@ class Settings:
     # store_dir when unset)
     public_url: str | None = None
     link_signing_key: str | None = field(default=None, repr=False)
+    # How long a user's gallery link (signed with the same key) works
+    gallery_link_days: float = 30.0
 
     # REST: the client tokens (none: REST is off), and the secret that verifies the user JWT Open WebUI
     # forwards (X-OpenWebUI-User-Jwt)
@@ -183,6 +185,7 @@ class Settings:
             link_signing_key=reader.text("LINK_SIGNING_KEY"),
             client_tokens=client_tokens,
             openwebui_jwt_secret=reader.text("OPENWEBUI_JWT_SECRET"),
+            gallery_link_days=reader.number("GALLERY_LINK_DAYS", 30.0),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
