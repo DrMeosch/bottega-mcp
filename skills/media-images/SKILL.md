@@ -16,6 +16,8 @@ description: Use when the user asks to create, draw or design a picture, or to c
 
 Make one call per request. Do not call again to offer variations the user did not ask for.
 
+Both tools also take `background`: true answers at once with a job id, and `check_job` gives the result later. Leave it out to get the image directly. When a call answers with a job id instead of an image, or the user asks about an image from another chat or day (`list_results`), follow the `media-jobs` skill.
+
 ## Image references
 
 `image`, each entry of `reference_images`, and `mask` take one of:

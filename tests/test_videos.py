@@ -58,7 +58,7 @@ def test_tool_is_listed_with_its_arguments(started, alice):
     video = tools["generate_video"]
     schema = video["inputSchema"]
     assert schema["required"] == ["prompt"]
-    assert set(schema["properties"]) == {"prompt", "image", "aspect", "seconds"}
+    assert set(schema["properties"]) == {"prompt", "image", "aspect", "seconds", "background"}
     assert "outputSchema" not in video
     assert "generate_image" in video["description"]
     assert "last" in video["description"]
@@ -68,14 +68,31 @@ def test_tool_is_listed_with_its_arguments(started, alice):
     aspect = next(item for item in schema["properties"]["aspect"]["anyOf"] if "enum" in item)
     assert set(aspect["enum"]) == {"16:9", "9:16"}
     # the image tools are unchanged
-    assert set(tools) == {"generate_image", "edit_image", "generate_video"}
+    assert set(tools) == {
+        "generate_image",
+        "edit_image",
+        "generate_video",
+        "check_job",
+        "cancel_job",
+        "list_jobs",
+        "delete_jobs",
+        "list_results",
+    }
 
 
 def test_tool_is_not_offered_without_a_video_model(stack):
     stack.start(video_model=None, video_fallback_model=None)
     client = stack.client(ALICE_TOKEN)
     info = client.initialize()
-    assert sorted(tool["name"] for tool in client.list_tools()) == ["edit_image", "generate_image"]
+    assert {tool["name"] for tool in client.list_tools()} == {
+        "edit_image",
+        "generate_image",
+        "check_job",
+        "cancel_job",
+        "list_jobs",
+        "delete_jobs",
+        "list_results",
+    }
     assert "generate_video" not in info.get("instructions", "")
     result = client.call("generate_video", prompt="a wave")
     assert result.is_error

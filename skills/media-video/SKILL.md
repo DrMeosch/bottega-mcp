@@ -18,6 +18,11 @@ description: Use when the user asks for a video, clip or animation, including an
 - `image`: an optional starting frame. To animate an image in the chat, pass `last` (the most recent image this server returned in this chat), its handle (`img_...`), or the Open WebUI file URL of an image the user attached (`/api/v1/files/<id>/content`), and describe the motion in the prompt. A video handle (`vid_...`) is refused: a video cannot be the starting frame.
 - `aspect`: `16:9` (landscape) or `9:16` (portrait, for a phone, story or reel). Leave it out when nothing hints at a shape; the model's default (usually `16:9`) is then used.
 - `seconds`: the length, from 1 to the server's maximum (8 by default). Models accept only some lengths (Veo: 4, 6 or 8), so leave it out unless the user asks for a length, and then pick the nearest length the model accepts.
+- `background`: true answers at once with a job id while the video is made; get it later with `check_job`. Use it when the user wants to go on chatting meanwhile; leave it out to wait for the video.
+
+## Jobs and earlier videos
+
+A video is a job on the server that goes on even when the chat stops waiting, and also across a restart of the server. When the call answers with a job id instead of a link (called with `background`, or when it took very long), call `check_job` with that id: once the video is ready it answers with the same line and link as the tool. A video from earlier, also from another chat or day, is found with `list_results` (with `kind` set to `video`). Details are in the `media-jobs` skill.
 
 ## Reading the result
 

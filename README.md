@@ -16,13 +16,15 @@ mask-capable model, and fall back to a second model when the first one fails.
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
   Open WebUI API keys (`sk-...`) are not.
-- State: results (images and videos) are kept as files in a directory (`MEDIA_MCP_STORE_DIR`) for a limited
-  time, each with a metadata file; memory holds only their index. Results, their handles and their download
-  links survive a restart of the server until they expire, as long as the directory does (put it on a volume).
+- State: a PostgreSQL database (`MEDIA_MCP_DATABASE_URL`) plus a directory of files. Each result (image or
+  video) is a file in `MEDIA_MCP_STORE_DIR` for a limited time and a row in the database for good: owner,
+  chat, model, prompt, size, times and cost. Every tool call is a job, also a row. Results, their handles,
+  their download links and running videos survive a restart of the server; the history of results and
+  jobs outlives the files.
 
 ## Tools
 
-### `generate_image(prompt, aspect?, quality?, reference_images?)`
+### `generate_image(prompt, aspect?, quality?, reference_images?, background?)`
 
 Creates a new image from a description.
 
@@ -33,7 +35,7 @@ Creates a new image from a description.
 | `quality` | `standard` (default) or `high`. `high` uses the high-quality model. |
 | `reference_images` | Optional images to take a style, character or object from. With references, the request goes to the edits endpoint with the references as input images. |
 
-### `edit_image(prompt, image, reference_images?, mask?)`
+### `edit_image(prompt, image, reference_images?, mask?, background?)`
 
 Changes an image that is already in the chat.
 
@@ -44,7 +46,7 @@ Changes an image that is already in the chat.
 | `reference_images` | Optional other images to combine with it. The image to change is always sent first. |
 | `mask` | Optional mask image. Transparent pixels mark the region to change; a mask without transparency is read as black and white, where white marks the region. It is converted to the OpenAI form (an RGBA PNG of the image's size) and the edit goes to the mask model. |
 
-### `generate_video(prompt, image?, aspect?, seconds?)`
+### `generate_video(prompt, image?, aspect?, seconds?, background?)`
 
 Creates a short video clip from a description, optionally starting from an image. Offered only when
 `MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_PUBLIC_URL` are both set.
@@ -58,6 +60,40 @@ Creates a short video clip from a description, optionally starting from an image
 
 A video takes minutes. The call returns when the video is ready, the job failed, or
 `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed.
+
+All three tools take `background` (default false); see "Jobs".
+
+### Jobs
+
+Every call of the three tools above runs as a job, recorded in the database: owner, chat, tool, arguments
+(the prompt and options, and image references as handles or Open WebUI file ids, never image data or
+tokens), state (`queued`, `running`, `succeeded`, `failed`, `cancelled`), result handle or error, and times.
+A job runs on the server, not in the request: a client that disconnects (the user presses Stop, Open WebUI
+drops the connection) does not stop it, and its result is stored and can be fetched later.
+
+- Without `background`, a call waits for its job up to `MEDIA_MCP_JOB_WAIT_SECONDS` and answers with the
+  result as before. By default that is long enough for a video and its fallback, so an ordinary call
+  answers with its result. A call that takes longer answers with the job id and a line asking to call
+  `check_job`.
+- With `background: true`, a call answers at once with the job id.
+
+| Tool | Does |
+|---|---|
+| `check_job(job_id, wait_seconds?)` | The state of the job. A finished job answers with the result exactly as the tool would have (the image shown, the video link), after a status line; a failed job with the tool's error. Waits up to `wait_seconds` (default 20, at most 60) for a running job. |
+| `cancel_job(job_id)` | Stops a running job and marks it cancelled. Says so when the gateway had already started a video, which it may bill. |
+| `list_jobs(state?, limit?, before?)` | The caller's jobs, newest first, as JSON; `before` takes the last job id of a page (`next_before`). |
+| `delete_jobs(job_ids?, finished_older_than_hours?)` | Deletes finished jobs (never running ones, never results). |
+| `list_results(kind?, limit?, before?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
+
+Every user sees only their own jobs and results; another user's id is answered like an unknown one.
+
+A video job records the gateway's video id as soon as the gateway returns it. When the server restarts
+while a video is being made, it picks the job up again at startup: it checks the gateway job and downloads
+the video, and never starts it again; `check_job` then returns the video. An image call that was still
+running at a restart, or a video the gateway had not accepted yet, is marked failed ("interrupted by a
+restart"). At shutdown, calls that cannot be resumed get `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` to end. Each
+running job's heartbeat is renewed every few seconds; a running job whose heartbeat is a minute old (its
+server is gone) is marked failed.
 
 ### Image references
 
@@ -108,6 +144,7 @@ tool, which arguments to pick and how to read the results. Each skill is a folde
 |---|---|
 | [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
 | [`media-video`](skills/media-video/SKILL.md) | `generate_video` |
+| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs` and `list_results` |
 
 Open WebUI distributions that register this server may bundle them; a client without skill support can
 paste them into the model's system prompt. They are versioned with the server and checked by
@@ -170,18 +207,58 @@ started twice for one model.
    `/images/...` as it is; with a path (`https://chat.example.org/media`) it forwards
    `/media/images/...` as `/images/...`. The address does not need to be reachable from the internet.
 
+## Database
+
+The server keeps its results index and its jobs in PostgreSQL (version 13 or later). Create a role and a
+database for it once, as a PostgreSQL superuser (or a role allowed to create roles and databases), with
+your own names and a strong password:
+
+```sql
+CREATE ROLE <role> LOGIN PASSWORD '<password>';
+CREATE DATABASE <database> OWNER <role>;
+```
+
+Then point the server at it, from your secret store (the URL holds the password):
+
+```sh
+MEDIA_MCP_DATABASE_URL=postgresql://<role>:<password>@<host>:5432/<database>
+```
+
+That is all. The server never creates or changes roles, databases, users or grants. At startup it connects
+(trying again for about a minute, so the database may start after it), takes an advisory lock, applies its
+own numbered migrations that are not applied yet (each in one transaction, recorded in the table
+`schema_migrations`), and releases the lock; only then is it ready. Without `MEDIA_MCP_DATABASE_URL`, or
+when the database cannot be reached or migrated, it refuses to start with a one-line message. Its tables
+are `result` (one row per result) and `job` (one row per tool call). Back the database up like any other.
+
+While the database is away at runtime, tool calls fail with a clear message, `/readyz` answers 503, and the
+pool reconnects by itself once the database is back. A result made while it was away is kept: its record
+waits next to its file (`<handle>.json`) and its row is written when the database is back, by the same
+process or by the next one.
+
+**Upgrading from a version without a database:** create the role and database as above, set
+`MEDIA_MCP_DATABASE_URL`, and start the new version on the same store volume. At startup the server imports
+every result it finds (its `<handle>.json` metadata) into the database and then removes that metadata
+file; content files are kept. Handles, `last` and download links made before the upgrade keep working until
+the results expire. The prompts of those results were never kept, so their rows have none.
+
 ## Run
 
 ```sh
 docker run -d --name media-mcp --network <open-webui-network> \
   --env-file media-mcp.env \
-  -e MEDIA_MCP_GATEWAY_API_KEY \
+  -e MEDIA_MCP_GATEWAY_API_KEY -e MEDIA_MCP_DATABASE_URL \
   -v media-mcp-store:/var/cache/media-mcp \
   ghcr.io/drmeosch/media-mcp:latest
 ```
 
 [`examples/media-mcp.env`](examples/media-mcp.env) is an example configuration. The image runs as a
-non-root user, listens on port 8000 and has a health check (`GET /healthz`).
+non-root user and listens on port 8000. `GET /healthz` answers 200 while the process serves HTTP
+(liveness); `GET /readyz` answers 200 once the database is migrated and the results are loaded, while the
+database answers, and 503 otherwise (readiness). The image's health check asks `/readyz`, with a start
+period of 90 seconds so that a database that starts after the server, or a slow first migration, does not
+mark it unhealthy. Give the container a stop grace period (Docker: `stop_grace_period`, 10 seconds by
+default) longer than `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS`.
 
 Results are files in `MEDIA_MCP_STORE_DIR`, which the image sets to `/var/cache/media-mcp`, a directory
 that belongs to the image's user. The store directory belongs on a volume: mount one there (as above) so
@@ -191,14 +268,17 @@ to its file as it downloads, and download links are read from the file, so a res
 memory. Files are readable by the server's user only. The directory must belong to that user; the server
 creates it (owner-only) when it is missing.
 
-Each result is kept until it expires, also across a restart: next to its content the directory holds its
-metadata (`<handle>.json`: owner, chat, type, size, model, expiry), and at startup the server rebuilds its
-index from these files. Handles, `last` and download links made before the restart keep working. At startup
-the server deletes only expired results and leftovers (content without metadata, metadata without content,
-and files that were still being written); other files are left alone. A lower `MEDIA_MCP_STORE_TTL_SECONDS`
-or `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
-server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
-server per store directory.
+Each result is kept until it expires, also across a restart: the database is the index of the files, and
+at startup the server rebuilds its in-memory index from the rows whose files are complete. Handles, `last`
+and download links made before the restart keep working. When a result expires or is evicted, its file is
+deleted and its row is marked expired (with the reason: `retention`, `evicted`, or `missing` when the file
+was gone), never deleted, so `list_results` keeps the history. At startup the server deletes only expired
+results and leftovers (content that no live row names, and files that were still being written); other
+files are left alone. A result whose file is missing (for example after starting on a fresh volume with
+the same database) is marked expired. A lower `MEDIA_MCP_STORE_TTL_SECONDS` or `MEDIA_MCP_STORE_MAX_MB`
+applies to the results already kept. Download links are signed with a key the server keeps in the
+directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one server per store
+directory and per database.
 
 ## Configuration
 
@@ -219,6 +299,9 @@ server per store directory.
 | `MEDIA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
 | `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
+| `MEDIA_MCP_DATABASE_URL` | required | PostgreSQL URL, `postgresql://<role>:<password>@<host>:5432/<database>` (see "Database"). Keep it in your secret store. |
+| `MEDIA_MCP_JOB_WAIT_SECONDS` | twice the longer of the video and gateway timeouts, plus 60 | How long a call waits for its job before it answers with the job id (see "Jobs"). `0` answers every call with a job id. |
+| `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` | `8` | At shutdown, how long calls that cannot be resumed may still run. Keep it below the container's stop grace period. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `21600` | How long results stay available (6 hours); expired files are deleted. |
 | `MEDIA_MCP_STORE_MAX_MB` | `4096` | Disk limit of the result files; the oldest results are deleted first. A video that is still downloading counts once it is complete. |
@@ -252,13 +335,18 @@ server per store directory.
   expires (at most `MEDIA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
-- **Scoping.** Handles and `last` only resolve for the user (and chat) that created them.
-- **No long-term data.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with their metadata (owner,
-  chat, type, size, model, expiry) and the link signing key, all readable by the server's user only. They
-  are bounded in total size and kept until they expire, also across a restart, and deleted when they expire
-  or are evicted; a result that expired while the server was stopped is deleted at the next startup. Anyone
-  who can read the directory can read the results and make download links, so keep its volume private to
-  the server.
+- **Scoping.** Handles and `last` only resolve for the user (and chat) that created them. Jobs and the
+  result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs` and `list_results`
+  reach only the caller's own.
+- **What is kept, and for how long.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with the link
+  signing key, all readable by the server's user only. They are bounded in total size and kept until they
+  expire, also across a restart, and deleted when they expire or are evicted. The database keeps, without
+  an end date, a row per result (owner, chat, model, **prompt**, size, times, cost) and per tool call (its
+  arguments, including the prompt, its state and error); the server never deletes these rows, except the
+  jobs a user deletes with `delete_jobs`. Prompts and history are therefore kept: protect the database and
+  its backups like the chats themselves, and delete old rows with SQL if your retention rules require it.
+  No image or video data and no token is stored in the database. Anyone who can read the store directory
+  can read the results and make download links, so keep its volume private to the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.
@@ -275,8 +363,16 @@ python -m pytest
 ```
 
 The tests are offline: they run the server against a stub gateway and a stub Open WebUI
-([`tests/stubs.py`](tests/stubs.py)) and never call a real model. The stubs can also be started on their
-own for a manual check: `python -m tests.stubs --openwebui-port 8081 --gateway-port 8082`.
+([`tests/stubs.py`](tests/stubs.py)) and never call a real model. The tests that need the database run
+against a disposable PostgreSQL server named by `MEDIA_MCP_TEST_DATABASE_URL` (each test makes and drops a
+schema of its own); without it they are skipped, except in CI, where they must run:
+
+```sh
+docker run -d --name media-mcp-test-db -e POSTGRES_PASSWORD=<password> -p 127.0.0.1:5432:5432 postgres:17
+MEDIA_MCP_TEST_DATABASE_URL=postgresql://postgres:<password>@127.0.0.1:5432/postgres python -m pytest
+```
+
+The stubs can also be started on their own for a manual check: `python -m tests.stubs --openwebui-port 8081 --gateway-port 8082`.
 
 Dependencies are pinned with hashes. After changing `pyproject.toml`, regenerate both files:
 

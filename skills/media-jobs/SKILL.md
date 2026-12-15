@@ -1,0 +1,35 @@
+---
+name: media-jobs
+description: Use when a media tool answered with a job id instead of its result, when the user asks about an earlier image or video (also from another chat or day), or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs or list_results tools of the media MCP server are available.
+---
+
+# Jobs and earlier results of the media tools
+
+Every call of `generate_image`, `edit_image` and `generate_video` runs as a job on the media server. The server keeps each job, and each result with its prompt, in its database, so they can be found again later, also after the server restarted. Users only ever see their own jobs and results.
+
+## A job id instead of a result
+
+A call answers with its result as usual. It answers with a job id (`job_...`) instead when it was called with `background` set to true, or when it took longer than the server waits for one call:
+
+```
+Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call check_job with job_id job_3vQk9xYb2LmNpR7tWcZd1A to get its result.
+```
+
+- Call `check_job` with that `job_id`. It waits up to `wait_seconds` (20 by default) for the job to end. A finished job answers with the result exactly as the tool would have: the image is shown, a video comes with its link. Treat it as that tool's result.
+- A job that is still running answers `running`. Tell the user it is still being made, and check again later (each check waits again); do not start the same request again.
+- A job that failed answers with the tool's error; a cancelled job says so.
+- Use `background` set to true when the user wants to go on chatting while a video is made, or asks for several things at once. Otherwise leave it out.
+
+## Stopping a job
+
+`cancel_job` stops a job that is still running, only when the user asks to stop it. A video the model had already started may still be billed; the answer says so, and then tell the user.
+
+## Earlier results
+
+`list_results` lists the user's images and videos, newest first, from every chat: the handle, kind, model, the start of the prompt, when it was made and when it expires, and a link while the file is kept. Use it when the user refers to an earlier result ("the video from yesterday"). `kind` limits it to images or videos; `limit` sets how many (20 by default); for the next page pass the last handle of the page as `before`. A result that expired stays listed, marked expired and without a link: it cannot be shown or edited any more, so offer to make it again.
+
+A handle from another chat can be shown with its link, but `edit_image` and `generate_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it.
+
+## The job list
+
+`list_jobs` lists the user's jobs, newest first, with their state (`queued`, `running`, `succeeded`, `failed`, `cancelled`), result handle or error. `state` limits it to one state, and `before` (the last job id of a page) gives the next page. `delete_jobs` removes finished jobs from the list, named by `job_ids` or all those that ended longer ago than `finished_older_than_hours`; it never deletes a running job or a result.

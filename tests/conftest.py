@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import os
 import pathlib
+import secrets
 from collections.abc import Callable, Iterator
+from urllib.parse import quote
 
+import psycopg
 import pytest
 
 from media_mcp.app import create_app
@@ -22,6 +27,7 @@ class Stack:
     gateway_url: str
     servers: ServerThread
     store_dir: pathlib.Path
+    database_url: str
     url: str = ""
     settings: Settings | None = None
     _server: object = None
@@ -43,6 +49,7 @@ class Stack:
             "video_poll_interval": 0.01,
             "video_timeout": 10.0,
             "openwebui_url": self.openwebui_url,
+            "database_url": self.database_url,
             "store_dir": str(self.store_dir),
             # Results are shown in full unless a test lowers these.
             "preview_max_side": 4096,
@@ -67,6 +74,52 @@ class Stack:
         return client
 
 
+# A PostgreSQL server for the tests that need the database: each test gets a schema of its own, dropped
+# after it. Unset, those tests are skipped, except in CI, where they must run.
+TEST_DATABASE_ENV = "MEDIA_MCP_TEST_DATABASE_URL"
+
+
+@pytest.fixture(scope="session")
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture(scope="session")
+def database_server() -> str:
+    url = os.environ.get(TEST_DATABASE_ENV, "").strip()
+    if not url:
+        if os.environ.get("CI"):
+            pytest.fail(
+                f"{TEST_DATABASE_ENV} must be set in CI: the database tests must not be skipped there"
+            )
+        pytest.skip(f"{TEST_DATABASE_ENV} is not set (a PostgreSQL URL for disposable test schemas)")
+    return url
+
+
+def with_schema(url: str, schema: str) -> str:
+    """The URL with `schema` as the only schema its connections use."""
+    return url + ("&" if "?" in url else "?") + "options=" + quote(f"-csearch_path={schema}")
+
+
+@contextlib.contextmanager
+def new_schema(server_url: str) -> Iterator[str]:
+    """A URL whose connections use a new empty schema, dropped at the end."""
+    schema = f"test_{secrets.token_hex(6)}"
+    with psycopg.connect(server_url, autocommit=True) as connection:
+        connection.execute(f"CREATE SCHEMA {schema}")
+    try:
+        yield with_schema(server_url, schema)
+    finally:
+        with psycopg.connect(server_url, autocommit=True) as connection:
+            connection.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@pytest.fixture
+def database_url(database_server: str) -> Iterator[str]:
+    with new_schema(database_server) as url:
+        yield url
+
+
 @pytest.fixture(scope="session")
 def servers() -> Iterator[ServerThread]:
     thread = ServerThread()
@@ -86,12 +139,15 @@ def stub_urls(servers: ServerThread) -> Iterator[tuple[OpenWebUIStub, str, Gatew
 
 @pytest.fixture
 def stack(
-    servers: ServerThread, stub_urls: tuple[OpenWebUIStub, str, GatewayStub, str], tmp_path: pathlib.Path
+    servers: ServerThread,
+    stub_urls: tuple[OpenWebUIStub, str, GatewayStub, str],
+    tmp_path: pathlib.Path,
+    database_url: str,
 ) -> Iterator[Stack]:
     openwebui, openwebui_url, gateway, gateway_url = stub_urls
     openwebui.reset()
     gateway.reset()
-    stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers, tmp_path / "store")
+    stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers, tmp_path / "store", database_url)
     yield stack
     stack.stop()
 

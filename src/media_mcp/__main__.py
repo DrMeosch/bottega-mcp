@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import sys
 
+import anyio
 import uvicorn
 
 from .app import create_app
 from .config import ConfigError, Settings
+from .db import StartupError, prepare
 from .store import StoreDirectoryError
 
 
@@ -29,6 +31,12 @@ def main() -> None:
         app = create_app(settings)
     except StoreDirectoryError as exc:
         print(f"media-mcp: MEDIA_MCP_STORE_DIR: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    try:
+        # Reach and migrate the database before serving, so that a wrong URL or password is one clear line.
+        anyio.run(lambda: prepare(settings.database_url))
+    except StartupError as exc:
+        print(f"media-mcp: MEDIA_MCP_DATABASE_URL: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     uvicorn.run(
         app,

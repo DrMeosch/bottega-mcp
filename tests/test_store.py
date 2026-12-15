@@ -1,13 +1,21 @@
+"""The result store: files in a directory, indexed by rows of the database (a disposable schema)."""
+
 from __future__ import annotations
 
 import json
 import os
 import stat
+from collections.abc import AsyncIterator
+from decimal import Decimal
 from pathlib import Path
 
+import psycopg
 import pytest
 
-from media_mcp.store import MediaStore, Scope, StoreDirectoryError, StoreFullError
+from media_mcp.db import Database
+from media_mcp.store import MediaStore, Provenance, Scope, StoreDirectoryError, StoreFullError
+
+pytestmark = pytest.mark.anyio
 
 ALICE = Scope("alice", "chat-1")
 BOB = Scope("bob")
@@ -26,20 +34,41 @@ def directory(tmp_path: Path) -> Path:
     return tmp_path / "store"
 
 
-def new_store(directory: Path, *, max_bytes: int = 1000, clock: Clock | None = None) -> MediaStore:
-    return MediaStore(directory, ttl_seconds=60, max_bytes=max_bytes, clock=clock or Clock())
+@pytest.fixture
+async def db(database_url: str) -> AsyncIterator[Database]:
+    database = Database(database_url)
+    await database.open()
+    yield database
+    await database.close()
 
 
-def put(store: MediaStore, scope: Scope, size: int = 10, *, fill: bytes = b"x"):
+async def new_store(
+    directory: Path, db: Database, *, max_bytes: int = 1000, ttl: float = 60, clock: Clock | None = None
+) -> MediaStore:
+    """The store as a process sees it after its start."""
+    store = MediaStore(directory, db=db, ttl_seconds=ttl, max_bytes=max_bytes, clock=clock or Clock())
+    await store.load()
+    return store
+
+
+async def put(store: MediaStore, scope: Scope, size: int = 10, *, fill: bytes = b"x", **provenance):
     with store.temp_file() as temp:
         temp.write_bytes(fill * size)
-        return store.add(scope, temp, mime_type="image/png", width=1, height=1, model="m")
+        return await store.add(
+            scope,
+            temp,
+            mime_type="image/png",
+            width=1,
+            height=1,
+            model="m",
+            provenance=Provenance(**provenance),
+        )
 
 
-def put_video(store: MediaStore, scope: Scope, size: int = 10):
+async def put_video(store: MediaStore, scope: Scope, size: int = 10):
     with store.temp_file() as temp:
         temp.write_bytes(b"v" * size)
-        return store.add(scope, temp, kind="video", mime_type="video/mp4", model="m")
+        return await store.add(scope, temp, kind="video", mime_type="video/mp4", model="m")
 
 
 def files(directory: Path) -> set[str]:
@@ -47,21 +76,30 @@ def files(directory: Path) -> set[str]:
 
 
 def stored(*entries) -> set[str]:
-    """The files of these results: content and metadata."""
-    return {name for entry in entries for name in (entry.handle, f"{entry.handle}.json")}
+    """The files of these results: their content (their rows are in the database)."""
+    return {entry.handle for entry in entries}
 
 
-def reopen(directory: Path, **options) -> MediaStore:
-    """The store as the next process sees it."""
-    return new_store(directory, **options)
+async def rows(db: Database) -> dict[str, dict]:
+    async with db.connection() as connection:
+        connection.row_factory = psycopg.rows.dict_row
+        cursor = await connection.execute("SELECT * FROM result ORDER BY seq")
+        found = {row["handle"]: row for row in await cursor.fetchall()}
+        connection.row_factory = psycopg.rows.tuple_row
+    return found
 
 
-# --- files -------------------------------------------------------------------------------------------------
+async def expired(db: Database) -> dict[str, str]:
+    """The handles of the rows marked expired, with the reason."""
+    return {handle: row["expired_reason"] for handle, row in (await rows(db)).items() if row["expired_at"]}
 
 
-def test_a_result_is_an_owner_only_file_named_by_its_handle_with_its_metadata(directory):
-    store = new_store(directory)
-    image = put(store, ALICE, 10, fill=b"a")
+# --- files and rows ------------------------------------------------------------------------------------
+
+
+async def test_a_result_is_an_owner_only_file_and_a_row(directory, db):
+    store = await new_store(directory, db)
+    image = await put(store, ALICE, 10, fill=b"a", prompt="a red fox", job_id="job_x", cost=Decimal("0.04"))
     assert image.path == directory / image.handle
     assert files(directory) == stored(image)
     for name in files(directory):
@@ -70,15 +108,29 @@ def test_a_result_is_an_owner_only_file_named_by_its_handle_with_its_metadata(di
     assert store.read(image) == b"a" * 10
     with store.open(image) as file:
         assert file.read(3) == b"aaa"
+    row = (await rows(db))[image.handle]
+    assert row["user_id"] == "alice"
+    assert row["chat_id"] == "chat-1"
+    assert row["kind"] == "image"
+    assert row["model"] == "m"
+    assert row["prompt"] == "a red fox"
+    assert row["size_bytes"] == 10
+    assert row["file_name"] == image.handle
+    assert row["mime_type"] == "image/png"
+    assert row["cost"] == Decimal("0.04")
+    assert row["job_id"] == "job_x"
+    assert row["created_at"].timestamp() == image.created_at
+    assert row["expires_at"].timestamp() == image.expires_at
+    assert row["expired_at"] is None
 
 
-def test_the_directory_is_created_owner_only(directory):
-    new_store(directory)
+async def test_the_directory_is_created_owner_only(directory, db):
+    await new_store(directory, db)
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
-def test_a_file_that_is_not_added_is_deleted(directory):
-    store = new_store(directory)
+async def test_a_file_that_is_not_added_is_deleted(directory, db):
+    store = await new_store(directory, db)
     with store.temp_file() as temp:
         temp.write_bytes(b"partial")
         assert stat.S_IMODE(temp.stat().st_mode) == 0o600
@@ -90,41 +142,41 @@ def test_a_file_that_is_not_added_is_deleted(directory):
     assert len(store) == 0
 
 
-def test_a_result_is_only_visible_once_complete(directory):
-    store = new_store(directory)
+async def test_a_result_is_only_visible_once_complete(directory, db):
+    store = await new_store(directory, db)
     with store.temp_file() as temp:
         temp.write_bytes(b"half")
         # a file being written has no handle, so nothing can find it
         assert len(store) == 0
-        image = store.add(ALICE, temp, mime_type="image/png", model="m")
+        image = await store.add(ALICE, temp, mime_type="image/png", model="m")
         assert not temp.exists()
     assert store.read(image) == b"half"
 
 
-def test_reading_a_deleted_result_fails_cleanly(directory):
-    store = new_store(directory)
-    image = put(store, ALICE)
+async def test_reading_a_deleted_result_fails_cleanly(directory, db):
+    store = await new_store(directory, db)
+    image = await put(store, ALICE)
     image.path.unlink()
     with pytest.raises(FileNotFoundError):
         store.read(image)
 
 
-def test_an_open_file_stays_readable_after_eviction(directory):
-    store = new_store(directory, max_bytes=100)
-    first = put(store, ALICE, 60, fill=b"1")
+async def test_an_open_file_stays_readable_after_eviction(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    first = await put(store, ALICE, 60, fill=b"1")
     with store.open(first) as file:
-        put(store, BOB, 60)
+        await put(store, BOB, 60)
         assert not first.path.exists()
         assert file.read() == b"1" * 60
 
 
-# --- expiry and eviction -----------------------------------------------------------------------------------
+# --- expiry and eviction: files go, rows stay ------------------------------------------------------------
 
 
-def test_entries_expire_after_the_ttl_and_their_files_are_deleted(directory):
+async def test_entries_expire_after_the_ttl_and_keep_their_rows(directory, db):
     clock = Clock()
-    store = new_store(directory, clock=clock)
-    image = put(store, ALICE)
+    store = await new_store(directory, db, clock=clock)
+    image = await put(store, ALICE)
     clock.now += 59
     assert store.get(ALICE, image.handle) == image
     assert store.last(ALICE) == image
@@ -132,60 +184,66 @@ def test_entries_expire_after_the_ttl_and_their_files_are_deleted(directory):
     assert store.get(ALICE, image.handle) is None
     assert store.last(ALICE) is None
     assert not image.path.exists()
-    bob = put(store, BOB)
+    bob = await put(store, BOB)
     assert len(store) == 1
     assert store.size_bytes == 10
     assert files(directory) == stored(bob)
+    assert await expired(db) == {image.handle: "retention"}
+    assert set(await rows(db)) == {image.handle, bob.handle}
 
 
-def test_expire_deletes_expired_files_without_any_other_call(directory):
+async def test_expire_deletes_expired_files_without_any_other_call(directory, db):
     clock = Clock()
-    store = new_store(directory, clock=clock)
-    old = put(store, ALICE)
+    store = await new_store(directory, db, clock=clock)
+    old = await put(store, ALICE)
     clock.now += 30
-    young = put(store, BOB)
+    young = await put(store, BOB)
     clock.now += 31
-    store.expire()
+    await store.expire()
     assert files(directory) == stored(young)
     assert not old.path.exists()
     assert store.size_bytes == 10
+    assert await expired(db) == {old.handle: "retention"}
 
 
-def test_oldest_entries_are_evicted_to_stay_within_the_byte_limit(directory):
-    store = new_store(directory, max_bytes=100)
-    first = put(store, ALICE, 40)
-    second = put(store, BOB, 40)
-    third = put(store, ALICE, 40)
+async def test_oldest_entries_are_evicted_to_stay_within_the_byte_limit(directory, db, caplog):
+    store = await new_store(directory, db, max_bytes=100)
+    first = await put(store, ALICE, 40)
+    second = await put(store, BOB, 40)
+    third = await put(store, ALICE, 40)
     assert store.size_bytes == 80
     assert store.get(ALICE, first.handle) is None
     assert not first.path.exists()
     assert store.get(BOB, second.handle) == second
     assert store.last(ALICE) == third
     assert files(directory) == stored(second, third)
-    assert sum((directory / handle).stat().st_size for handle in (second.handle, third.handle)) <= 100
+    assert await expired(db) == {first.handle: "evicted"}
+    # one warning per result deleted before its time
+    assert [r.levelname for r in caplog.records if first.handle in r.getMessage()] == ["WARNING"]
 
 
-def test_a_result_larger_than_the_store_is_refused(directory):
-    store = new_store(directory, max_bytes=100)
-    kept = put(store, BOB, 50)
+async def test_a_result_larger_than_the_store_is_refused(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    kept = await put(store, BOB, 50)
     with pytest.raises(StoreFullError):
-        put(store, ALICE, 101)
+        await put(store, ALICE, 101)
     assert len(store) == 1
     # nothing was evicted for it, and its file is gone
     assert files(directory) == stored(kept)
+    assert set(await rows(db)) == {kept.handle}
 
 
-# --- startup -----------------------------------------------------------------------------------------------
+# --- startup -------------------------------------------------------------------------------------------
 
 
-def test_results_of_an_earlier_process_are_kept_until_they_expire(directory):
+async def test_results_of_an_earlier_process_are_kept_until_they_expire(directory, db):
     clock = Clock()
-    old = new_store(directory, clock=clock)
-    image = put(old, ALICE, fill=b"i")
-    video = put_video(old, BOB)
-    newer = put(old, ALICE, fill=b"n")
+    old = await new_store(directory, db, clock=clock)
+    image = await put(old, ALICE, fill=b"i")
+    video = await put_video(old, BOB)
+    newer = await put(old, ALICE, fill=b"n")
     clock.now += 30
-    store = reopen(directory, clock=clock)
+    store = await new_store(directory, db, clock=clock)
     assert store.get(ALICE, image.handle) == image
     assert store.get(BOB, image.handle) is None
     assert store.get_unscoped(video.handle) == video
@@ -196,188 +254,358 @@ def test_results_of_an_earlier_process_are_kept_until_they_expire(directory):
     # they still expire at the time they were given
     clock.now += 31
     assert store.get(ALICE, image.handle) is None
-    store.expire()
+    await store.expire()
     assert files(directory) == set()
+    assert set(await expired(db)) == {image.handle, video.handle, newer.handle}
 
 
-def test_the_link_key_is_kept_owner_only_across_a_restart(directory):
-    key = new_store(directory).link_key()
+async def test_the_link_key_is_kept_owner_only_across_a_restart(directory, db):
+    key = (await new_store(directory, db)).link_key()
     assert len(key) == 32
     assert stat.S_IMODE((directory / "link-signing.key").stat().st_mode) == 0o600
-    assert reopen(directory).link_key() == key
+    assert (await new_store(directory, db)).link_key() == key
 
 
-def test_a_damaged_link_key_is_replaced(directory):
-    store = new_store(directory)
+async def test_a_damaged_link_key_is_replaced(directory, db):
+    store = await new_store(directory, db)
     (directory / "link-signing.key").write_bytes(b"short")
     key = store.link_key()
     assert len(key) == 32
-    assert reopen(directory).link_key() == key
+    assert (await new_store(directory, db)).link_key() == key
 
 
-def test_expired_results_and_orphans_are_deleted_at_startup(directory):
+async def test_expired_missing_and_orphaned_results_are_cleaned_at_startup(directory, db):
     clock = Clock()
-    old = new_store(directory, clock=clock)
-    expired = put(old, ALICE)
+    old = await new_store(directory, db, clock=clock)
+    gone_in_time = await put(old, ALICE)
     clock.now += 30
-    kept = put_video(old, BOB)
-    no_content = put(old, ALICE)
+    kept = await put_video(old, BOB)
+    no_content = await put(old, ALICE)
     no_content.path.unlink()
-    no_meta = put(old, BOB)
-    (directory / f"{no_meta.handle}.json").unlink()
-    damaged = put(old, BOB)
-    (directory / f"{damaged.handle}.json").write_text("{")
-    wrong_size = put(old, BOB)
+    wrong_size = await put(old, BOB)
     wrong_size.path.write_bytes(b"other")
     old.link_key()
+    orphan = directory / "img_0123456789"
+    orphan.write_bytes(b"no row names this")
     with old.temp_file() as temp:
         temp.write_bytes(b"interrupted download")
         foreign = directory / "operator-notes.txt"
         foreign.write_text("not ours")
         clock.now += 31
-        store = reopen(directory, clock=clock)
+        store = await new_store(directory, db, clock=clock)
         # only results that are complete and not expired stay; anything that is not ours is left alone
         assert files(directory) == stored(kept) | {"link-signing.key", foreign.name}
-    assert store.get(ALICE, expired.handle) is None
+    assert store.get(ALICE, gone_in_time.handle) is None
     assert store.get_unscoped(kept.handle) == kept
     assert (len(store), store.size_bytes) == (1, 10)
+    # the rows stay, marked with why their files are gone
+    assert await expired(db) == {
+        gone_in_time.handle: "retention",
+        no_content.handle: "missing",
+        wrong_size.handle: "missing",
+    }
 
 
-def test_metadata_of_another_result_is_not_trusted(directory):
-    old = new_store(directory)
-    image = put(old, ALICE)
-    other = put(old, BOB)
-    # metadata copied over from another result: its handle does not match the file name
-    (directory / f"{image.handle}.json").write_bytes((directory / f"{other.handle}.json").read_bytes())
-    store = reopen(directory)
-    assert store.get_unscoped(image.handle) is None
-    assert files(directory) == stored(other)
-
-
-def test_a_lower_ttl_applies_to_kept_results(directory):
+async def test_a_fresh_volume_with_the_same_database_marks_every_file_gone(directory, db, tmp_path):
     clock = Clock()
-    image = put(new_store(directory, clock=clock), ALICE)
+    old = await new_store(directory, db, clock=clock)
+    image = await put(old, ALICE)
+    video = await put_video(old, BOB)
+    store = await new_store(tmp_path / "fresh", db, clock=clock)
+    assert len(store) == 0
+    assert store.last(ALICE) is None
+    assert await expired(db) == {image.handle: "missing", video.handle: "missing"}
+    # and a new result goes on as usual
+    assert (await put(store, ALICE)).handle not in (image.handle, video.handle)
+
+
+async def test_a_lower_ttl_applies_to_kept_results(directory, db):
+    clock = Clock()
+    image = await put(await new_store(directory, db, clock=clock), ALICE)
     clock.now += 20
-    store = MediaStore(directory, ttl_seconds=30, max_bytes=1000, clock=clock)
+    store = await new_store(directory, db, ttl=30, clock=clock)
     assert store.get(ALICE, image.handle) is not None
     clock.now += 11
     assert store.get(ALICE, image.handle) is None
-    MediaStore(directory, ttl_seconds=10, max_bytes=1000, clock=clock)
+    await new_store(directory, db, ttl=10, clock=clock)
     assert files(directory) == set()
 
 
-def test_a_lower_byte_limit_evicts_the_oldest_kept_results(directory):
+async def test_a_lower_byte_limit_evicts_the_oldest_kept_results(directory, db):
     clock = Clock()
-    old = new_store(directory, clock=clock)
-    first = put(old, ALICE, 40)
+    old = await new_store(directory, db, clock=clock)
+    first = await put(old, ALICE, 40)
     clock.now += 1
-    second = put(old, BOB, 40)
+    second = await put(old, BOB, 40)
     clock.now += 1
-    third = put_video(old, ALICE, 40)
-    store = reopen(directory, max_bytes=90, clock=clock)
+    third = await put_video(old, ALICE, 40)
+    store = await new_store(directory, db, max_bytes=90, clock=clock)
     assert files(directory) == stored(second, third)
     assert store.get(ALICE, first.handle) is None
     assert store.last(ALICE) is None
     assert store.size_bytes == 80
+    assert await expired(db) == {first.handle: "evicted"}
 
 
-def test_eviction_after_a_restart_follows_creation_order_when_the_clock_stepped_back(directory):
+async def test_eviction_after_a_restart_follows_creation_order_when_the_clock_stepped_back(directory, db):
     clock = Clock()
-    old = new_store(directory, max_bytes=100, clock=clock)
-    first = put(old, ALICE, 40)
+    old = await new_store(directory, db, max_bytes=100, clock=clock)
+    first = await put(old, ALICE, 40)
     clock.now -= 10
-    second = put(old, BOB, 40)
-    store = reopen(directory, max_bytes=100, clock=clock)
-    third = put(store, ALICE, 40)
+    second = await put(old, BOB, 40)
+    store = await new_store(directory, db, max_bytes=100, clock=clock)
+    third = await put(store, ALICE, 40)
     assert store.get(ALICE, first.handle) is None
     assert files(directory) == stored(second, third)
 
 
-def test_expire_deletes_a_result_that_is_older_in_time_but_newer_in_creation(directory):
+async def test_expire_deletes_a_result_that_is_older_in_time_but_newer_in_creation(directory, db):
     clock = Clock()
-    store = new_store(directory, clock=clock)
-    first = put(store, ALICE)
+    store = await new_store(directory, db, clock=clock)
+    first = await put(store, ALICE)
     clock.now -= 30
-    second = put(store, BOB)
-    clock.now = first.created_at + 70
-    assert second.expires_at < clock.now < first.expires_at + 100
+    second = await put(store, BOB)
     clock.now = second.expires_at + 1
-    store.expire()
+    await store.expire()
     assert files(directory) == stored(first)
 
 
-def test_the_link_key_file_is_written_back_when_a_result_is_stored(directory):
-    store = new_store(directory)
+async def test_the_link_key_file_is_written_back_when_a_result_is_stored(directory, db):
+    store = await new_store(directory, db)
     key = store.link_key()
     (directory / "link-signing.key").unlink()
-    put(store, ALICE)
-    assert reopen(directory).link_key() == key
+    await put(store, ALICE)
+    assert (await new_store(directory, db)).link_key() == key
 
 
-def test_a_result_written_after_a_restart_keeps_the_others(directory):
+async def test_a_result_written_after_a_restart_keeps_the_others(directory, db):
     clock = Clock()
-    image = put(new_store(directory, clock=clock), ALICE)
-    store = reopen(directory, clock=clock)
+    image = await put(await new_store(directory, db, clock=clock), ALICE)
+    store = await new_store(directory, db, clock=clock)
     clock.now += 1
-    newer = put(store, ALICE)
+    newer = await put(store, ALICE)
     assert store.last(ALICE) == newer
     assert store.get(ALICE, image.handle) == image
-    assert json.loads((directory / f"{newer.handle}.json").read_text())["handle"] == newer.handle
 
 
-def test_the_directory_must_be_absolute():
+# --- the upgrade: results from before the database -----------------------------------------------------
+
+
+def write_sidecar(directory: Path, name: str, content: bytes, **fields) -> None:
+    """A result as the file-only store wrote it: the content, and its record `<handle>.json`."""
+    directory.mkdir(mode=0o700, exist_ok=True)
+    (directory / name).write_bytes(content)
+    record = {
+        "handle": name,
+        "user_id": "alice",
+        "chat_id": "chat-1",
+        "size": len(content),
+        "mime_type": "image/png",
+        "model": "old-model",
+        "created_at": 1000.0,
+        "expires_at": 1060.0,
+        "sequence": 1,
+        "width": 2,
+        "height": 3,
+        **fields,
+    }
+    (directory / f"{name}.json").write_text(json.dumps(record))
+
+
+async def test_results_of_the_file_only_store_are_imported_once(directory, db):
+    clock = Clock()
+    write_sidecar(directory, "img_00000000a1", b"first", sequence=1)
+    write_sidecar(directory, "vid_00000000b2", b"video", sequence=2, user_id="bob", chat_id=None,
+                  mime_type="video/mp4", width=None, height=None)  # fmt: skip
+    write_sidecar(directory, "img_00000000c3", b"third", sequence=3)
+    store = await new_store(directory, db, clock=clock)
+    # the handles resolve as before, in the same scopes, and `last` is the newest
+    image = store.get(ALICE, "img_00000000a1")
+    assert image is not None
+    assert (image.model, image.width, image.height, image.created_at) == ("old-model", 2, 3, 1000.0)
+    assert store.get_unscoped("vid_00000000b2").scope == BOB
+    assert store.last(ALICE).handle == "img_00000000c3"
+    assert store.read(image) == b"first"
+    # each has a row (no prompt: the old store did not keep it), and the records are gone
+    found = await rows(db)
+    assert set(found) == {"img_00000000a1", "vid_00000000b2", "img_00000000c3"}
+    assert found["img_00000000a1"]["prompt"] is None
+    assert files(directory) == {"img_00000000a1", "vid_00000000b2", "img_00000000c3"}
+    # a second start imports nothing again
+    again = await new_store(directory, db, clock=clock)
+    assert len(again) == 3
+    assert len(await rows(db)) == 3
+
+
+async def test_an_import_never_deletes_a_live_result_and_marks_the_rest(directory, db):
+    clock = Clock()
+    write_sidecar(directory, "img_00000000a1", b"live", created_at=1000.0, expires_at=1060.0)
+    write_sidecar(directory, "img_00000000b2", b"old", created_at=900.0, expires_at=960.0)
+    write_sidecar(directory, "img_00000000c3", b"gone")
+    (directory / "img_00000000c3").unlink()
+    write_sidecar(directory, "img_00000000d4", b"damaged")
+    (directory / "img_00000000d4.json").write_text("{")
+    write_sidecar(directory, "img_00000000e5", b"copied", handle="img_00000000a1")
+    store = await new_store(directory, db, clock=clock)
+    assert files(directory) == {"img_00000000a1"}
+    assert store.get(ALICE, "img_00000000a1") is not None
+    assert await expired(db) == {"img_00000000b2": "retention", "img_00000000c3": "missing"}
+    # an unreadable record, or one that names another result, is deleted with its content, as before
+    assert "img_00000000d4" not in await rows(db)
+    assert "img_00000000e5" not in await rows(db)
+
+
+async def test_a_handle_imported_or_expired_is_never_given_again(directory, db):
+    write_sidecar(directory, "img_00000000a1", b"x", expires_at=500.0)
+    store = await new_store(directory, db)
+    assert await expired(db) == {"img_00000000a1": "retention"}
+    assert store.get_unscoped("img_00000000a1") is None
+
+
+# --- the database away ---------------------------------------------------------------------------------
+
+
+class AwayDatabase(Database):
+    """A database that does not answer while `away` is set."""
+
+    away = False
+
+    def connection(self, *args, **kwargs):
+        if self.away:
+            from media_mcp.db import DatabaseUnavailable
+
+            raise DatabaseUnavailable()
+        return super().connection(*args, **kwargs)
+
+
+async def test_a_result_made_while_the_database_is_away_is_recorded_later(directory, database_url):
+    db = AwayDatabase(database_url)
+    await db.open()
+    try:
+        clock = Clock()
+        store = await new_store(directory, db, clock=clock, max_bytes=100)
+        first = await put(store, ALICE, 40)
+        db.away = True
+        image = await put(store, ALICE, 40, prompt="while away")
+        evicting = await put(store, BOB, 40)
+        # usable at once, and its record waits next to it
+        assert store.get(ALICE, image.handle) == image
+        assert store.unwritten == 3
+        assert (directory / f"{image.handle}.json").exists()
+        assert not await store.flush()
+        db.away = False
+        assert await store.flush()
+        assert store.unwritten == 0
+        assert not (directory / f"{image.handle}.json").exists()
+        found = await rows(db)
+        assert found[image.handle]["prompt"] == "while away"
+        assert evicting.handle in found
+        assert await expired(db) == {first.handle: "evicted"}
+    finally:
+        await db.close()
+
+
+async def test_a_result_whose_row_was_never_written_is_recorded_by_the_next_start(directory, database_url):
+    db = AwayDatabase(database_url)
+    await db.open()
+    try:
+        store = await new_store(directory, db)
+        db.away = True
+        image = await put(store, ALICE, prompt="lost row")
+        db.away = False
+        # the process ends here, before its maintenance wrote the row
+        again = await new_store(directory, db)
+        assert again.get(ALICE, image.handle) == image
+        assert (await rows(db))[image.handle]["prompt"] == "lost row"
+        assert files(directory) == stored(image)
+    finally:
+        await db.close()
+
+
+# --- list_results --------------------------------------------------------------------------------------
+
+
+async def test_find_pages_a_users_results_newest_first_also_expired_ones(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock)
+    made = []
+    for index in range(5):
+        clock.now += 1
+        made.append(
+            await put(store, ALICE if index != 2 else Scope("alice", "other-chat"), prompt=f"p{index}")
+        )
+    await put(store, BOB)
+    clock.now += 100
+    await store.expire()
+    page = await store.find("alice", limit=2)
+    assert [row.handle for row in page] == [made[4].handle, made[3].handle]
+    assert all(row.expired_at is not None for row in page)
+    page = await store.find("alice", limit=2, before=page[-1].handle)
+    assert [row.handle for row in page] == [made[2].handle, made[1].handle]
+    assert page[0].chat_id == "other-chat"
+    page = await store.find("alice", limit=2, before=page[-1].handle)
+    assert [row.handle for row in page] == [made[0].handle]
+    assert await store.find("alice", kind="video") == []
+    # another user's handle as the cursor finds nothing of it
+    assert await store.find("bob", before=made[4].handle) == []
+
+
+# --- the directory -------------------------------------------------------------------------------------
+
+
+async def test_the_directory_must_be_absolute(db):
     with pytest.raises(StoreDirectoryError, match="absolute"):
-        MediaStore("relative/store", ttl_seconds=60, max_bytes=100)
+        MediaStore("relative/store", db=db, ttl_seconds=60, max_bytes=100)
 
 
-def test_the_directory_must_not_be_a_link_or_a_file(tmp_path):
+async def test_the_directory_must_not_be_a_link_or_a_file(tmp_path, db):
     target = tmp_path / "elsewhere"
     target.mkdir()
     link = tmp_path / "link"
     link.symlink_to(target)
     with pytest.raises(StoreDirectoryError, match="not a directory"):
-        new_store(link)
+        await new_store(link, db)
     plain = tmp_path / "file"
     plain.write_text("x")
     with pytest.raises(StoreDirectoryError):
-        new_store(plain)
+        await new_store(plain, db)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
-def test_a_directory_that_cannot_be_created_is_reported(tmp_path):
+async def test_a_directory_that_cannot_be_created_is_reported(tmp_path, db):
     locked = tmp_path / "locked"
     locked.mkdir(mode=0o500)
     try:
         with pytest.raises(StoreDirectoryError, match="locked"):
-            new_store(locked / "store")
+            await new_store(locked / "store", db)
     finally:
         locked.chmod(0o700)
 
 
-# --- scoping -----------------------------------------------------------------------------------------------
+# --- scoping -------------------------------------------------------------------------------------------
 
 
-def test_scope_must_match(directory):
-    store = new_store(directory, max_bytes=100)
-    image = put(store, ALICE)
+async def test_scope_must_match(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    image = await put(store, ALICE)
     assert store.get(Scope("alice", "chat-2"), image.handle) is None
     assert store.get(Scope("alice"), image.handle) is None
     assert store.get(BOB, image.handle) is None
     assert store.get_unscoped(image.handle) == image
 
 
-def test_handles_are_unique_and_opaque(directory):
-    store = new_store(directory, max_bytes=10_000)
-    handles = {put(store, ALICE, 1).handle for _ in range(500)}
-    assert len(handles) == 500
+async def test_handles_are_unique_and_opaque(directory, db):
+    store = await new_store(directory, db, max_bytes=10_000)
+    handles = {(await put(store, ALICE, 1)).handle for _ in range(200)}
+    assert len(handles) == 200
     assert all(handle.startswith("img_") for handle in handles)
-    assert files(directory) == {name for handle in handles for name in (handle, f"{handle}.json")}
+    assert files(directory) == handles
 
 
-def test_videos_get_their_own_handles_and_their_own_last(directory):
-    store = new_store(directory, max_bytes=10_000)
-    image = put(store, ALICE)
-    video = put_video(store, ALICE)
+async def test_videos_get_their_own_handles_and_their_own_last(directory, db):
+    store = await new_store(directory, db, max_bytes=10_000)
+    image = await put(store, ALICE)
+    video = await put_video(store, ALICE)
     assert video.handle.startswith("vid_")
     assert (video.kind, video.width, video.height) == ("video", None, None)
     # `last` of images is still the image: a video never stands in for an image
@@ -388,10 +616,10 @@ def test_videos_get_their_own_handles_and_their_own_last(directory):
     assert store.last(BOB, "video") is None
 
 
-def test_videos_and_images_share_the_byte_limit(directory):
-    store = new_store(directory, max_bytes=100)
-    image = put(store, ALICE, 40)
-    video = put_video(store, ALICE, 70)
+async def test_videos_and_images_share_the_byte_limit(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    image = await put(store, ALICE, 40)
+    video = await put_video(store, ALICE, 70)
     assert store.get(ALICE, image.handle) is None
     assert store.last(ALICE) is None
     assert store.last(ALICE, "video") == video

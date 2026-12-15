@@ -11,6 +11,7 @@ MINIMAL = {
     "MEDIA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
     "MEDIA_MCP_DEFAULT_MODEL": "some-model",
     "MEDIA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
+    "MEDIA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
 }
 
 
@@ -101,8 +102,13 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
         "MEDIA_MCP_PORT": "9000",
         "MEDIA_MCP_LOG_LEVEL": "debug",
+        "MEDIA_MCP_JOB_WAIT_SECONDS": "45",
+        "MEDIA_MCP_SHUTDOWN_GRACE_SECONDS": "3",
     }
     settings = Settings.from_env(env)
+    assert settings.database_url == MINIMAL["MEDIA_MCP_DATABASE_URL"]
+    assert settings.job_wait == 45
+    assert settings.shutdown_grace_seconds == 3
     assert settings.gateway_timeout == 30
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
@@ -132,6 +138,24 @@ def test_secrets_are_not_in_the_repr():
     )
     assert "dummy-key-value" not in repr(settings)
     assert "dummy-link-signing-key" not in repr(settings)
+    assert "secret" not in repr(settings)
+
+
+def test_a_missing_database_url_is_refused_with_a_clear_message():
+    env = {key: value for key, value in MINIMAL.items() if key != "MEDIA_MCP_DATABASE_URL"}
+    with pytest.raises(ConfigError, match=r"MEDIA_MCP_DATABASE_URL is required.*PostgreSQL.*README"):
+        Settings.from_env(env)
+    with pytest.raises(ConfigError, match="postgresql://"):
+        Settings.from_env({**MINIMAL, "MEDIA_MCP_DATABASE_URL": "mysql://media@db/media"})
+
+
+def test_an_ordinary_video_call_answers_within_the_default_job_wait():
+    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_VIDEO_TIMEOUT_SECONDS": "900"})
+    # the primary model and the fallback may each take the whole video timeout
+    assert settings.job_wait > 2 * settings.video_timeout
+    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS": "1200"})
+    assert settings.job_wait > 2 * settings.gateway_timeout
+    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_JOB_WAIT_SECONDS": "0"}).job_wait == 0
 
 
 def test_example_configuration_is_valid():
@@ -142,7 +166,9 @@ def test_example_configuration_is_valid():
             name, _, value = line.partition("=")
             env[name] = value
     assert all(name.startswith("MEDIA_MCP_") for name in env)
-    settings = Settings.from_env(env)
+    # the database URL holds a password, so the example only shows it in a comment
+    assert "# MEDIA_MCP_DATABASE_URL=postgresql://" in (ROOT / "examples" / "media-mcp.env").read_text()
+    settings = Settings.from_env({**env, "MEDIA_MCP_DATABASE_URL": MINIMAL["MEDIA_MCP_DATABASE_URL"]})
     # the example routes every case to a model
     assert settings.default_model
     assert settings.quality_model

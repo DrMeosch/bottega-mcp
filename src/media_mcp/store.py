@@ -1,18 +1,18 @@
-"""Bounded store of result images and videos on disk, scoped per user and chat.
+"""Bounded store of result images and videos: files on disk, indexed by rows in the database.
 
-Each result is two files in the store directory, readable by the server's user only: the content,
-named by its handle, and its metadata (`<handle>.json`: scope, type, size, model, creation order,
-expiry). Memory holds an index of the metadata. Results expire after a TTL, and the oldest results are
-evicted when the files would grow past the byte limit; their files are deleted.
+Each result is a file in the store directory, readable by the server's user only, named by its handle,
+and a row of the table `result` (owner, chat, kind, model, prompt, size, file, type, creation, expiry,
+cost). Memory holds an index of the rows whose files exist, rebuilt from the database at startup. A
+result expires after a TTL, and the oldest results are evicted when the files would grow past the byte
+limit: their files are deleted and their rows marked expired, never deleted, so that the history stays.
+A handle only resolves inside the scope that created it.
 
-Results survive a restart until they expire: a store that opens a directory rebuilds its index from the
-metadata files, and deletes expired results and orphans (content without metadata, metadata without
-content, files that were being written). A handle only resolves inside the scope that created it.
-
-Files are written under a temporary name and renamed into place, so a result is never seen half
-written. Content is renamed into place before its metadata and deleted after it, so a result whose
-metadata exists always has its content. The index is changed only from the event loop thread; writing
-and reading file contents may happen in worker threads.
+A result is written in this order: its content goes to a temporary file, which is renamed into place,
+then its record is written next to it as `<handle>.json`, then its row is inserted and the record file
+removed. A row the database did not take (it was away) is inserted again later from the record file, by
+this process or by the next one, so that no result is lost while the database is away. The record files
+of results made before the database existed are imported the same way at startup. The index is changed
+only from the event loop thread; writing and reading file contents may happen in worker threads.
 """
 
 from __future__ import annotations
@@ -28,18 +28,24 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
+
+import anyio
+
+from .db import Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
 
 Kind = Literal["image", "video"]
+ExpiredReason = Literal["retention", "evicted", "missing"]
 
 # Handle prefix per kind: img_<10 hex> and vid_<10 hex>.
 PREFIXES: dict[Kind, str] = {"image": "img_", "video": "vid_"}
 KINDS: dict[str, Kind] = {prefix: kind for kind, prefix in PREFIXES.items()}
 
-# A result's content is named by its handle and its metadata by the handle plus ".json"; a file being
+# A result's content is named by its handle and its record file by the handle plus ".json"; a file being
 # written is named by 16 random hex digits plus ".part". Only names of these forms are ever deleted.
 _HANDLE = re.compile(r"(?:img|vid)_[0-9a-f]{10}")
 _PART = re.compile(r"[0-9a-f]{16}\.part")
@@ -48,6 +54,10 @@ META_SUFFIX = ".json"
 # The key that signs download links, kept with the results so that links work after a restart.
 LINK_KEY_FILE = "link-signing.key"
 LINK_KEY_BYTES = 32
+
+# How many results list_results answers by default and at most.
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -70,11 +80,36 @@ class StoredMedia:
     # Unix times (seconds).
     created_at: float
     expires_at: float
-    # Creation order in the directory, also across restarts (the clock can tie or step back).
-    sequence: int = 0
     # Pixel size of an image; None for a video.
     width: int | None = None
     height: int | None = None
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """What made a result, kept in its row only: the prompt, the job, the cost and the gateway's video id."""
+
+    prompt: str | None = None
+    job_id: str | None = None
+    cost: Decimal | None = None
+    gateway_video_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ResultRow:
+    """A result as list_results shows it, also after its file is gone."""
+
+    handle: str
+    kind: Kind
+    chat_id: str | None
+    model: str
+    prompt: str | None
+    created_at: float
+    expires_at: float
+    expired_at: float | None
+    expired_reason: str | None
+    size: int
+    cost: Decimal | None
 
 
 class StoreFullError(Exception):
@@ -90,25 +125,39 @@ class MediaStore:
         self,
         directory: str | os.PathLike[str],
         *,
+        db: Database,
         ttl_seconds: float,
         max_bytes: int,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._dir = _open_directory(Path(directory))
+        self._db = db
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
         self._clock = clock
-        # In creation order (the persisted sequence), which is the eviction order.
+        # In creation order, which is the eviction order.
         self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
         self._last: dict[tuple[Scope, Kind], str] = {}
         self._bytes = 0
-        self._sequence = 0
         self._key: bytes | None = None
-        self._load()
+        # Rows not written yet (the database was away): their record files are on disk.
+        self._unrecorded: dict[str, tuple[StoredMedia, Provenance]] = {}
+        # Rows to mark expired, not written yet: handle -> (reason, time).
+        self._marks: dict[str, tuple[ExpiredReason, float]] = {}
+        self._flush_lock = anyio.Lock()
 
     @property
     def size_bytes(self) -> int:
         return self._bytes
+
+    @property
+    def directory(self) -> Path:
+        return self._dir
+
+    @property
+    def unwritten(self) -> int:
+        """How many rows (new results and expiry marks) wait for the database."""
+        return len(self._unrecorded) + len(self._marks)
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -129,7 +178,7 @@ class MediaStore:
         finally:
             path.unlink(missing_ok=True)
 
-    def add(
+    async def add(
         self,
         scope: Scope,
         temp: Path,
@@ -139,18 +188,28 @@ class MediaStore:
         model: str,
         width: int | None = None,
         height: int | None = None,
+        provenance: Provenance | None = None,
     ) -> StoredMedia:
         """Store the complete file `temp` (from `temp_file`) as a new result: the file moves into place.
 
-        The oldest results are deleted to make room. StoreFullError when it is larger than the store.
+        The oldest results are deleted to make room. StoreFullError when it is larger than the store. The
+        result is usable at once; its row is written now, or later when the database is away.
         """
-        size = temp.stat().st_size
+        provenance = provenance or Provenance()
+        size = os.stat(temp).st_size
         if size > self._max_bytes:
             raise StoreFullError(f"{kind} is larger than the result store")
-        self.expire()
-        while self._bytes + size > self._max_bytes:
-            self._drop(next(iter(self._entries)))
-        handle = self._new_handle(kind)
+        self._expire_now()
+        while self._entries and self._bytes + size > self._max_bytes:
+            oldest = self._entries[next(iter(self._entries))]
+            logger.warning(
+                "result store is full: deleting %s with %d seconds of retention left; "
+                "raise MEDIA_MCP_STORE_MAX_MB or lower MEDIA_MCP_STORE_TTL_SECONDS",
+                oldest.handle,
+                max(0, round(oldest.expires_at - self._clock())),
+            )
+            self._drop(oldest.handle, "evicted")
+        handle = await self._new_handle(kind)
         now = self._clock()
         entry = StoredMedia(
             handle=handle,
@@ -162,18 +221,18 @@ class MediaStore:
             model=model,
             created_at=now,
             expires_at=now + self._ttl,
-            sequence=self._sequence + 1,
             width=width,
             height=height,
         )
-        self._sequence = entry.sequence
-        temp.rename(entry.path)
+        os.rename(temp, entry.path)
         try:
-            self._write_meta(entry)
+            self._write_record(entry, provenance)
         except BaseException:
             entry.path.unlink(missing_ok=True)
             raise
         self._index(entry)
+        self._unrecorded[handle] = (entry, provenance)
+        await self.flush()
         return entry
 
     # --- reading ---------------------------------------------------------------------------------------
@@ -208,6 +267,59 @@ class MediaStore:
         with cls.open(entry) as file:
             return file.read()
 
+    async def find(
+        self,
+        user_id: str,
+        *,
+        kind: Kind | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        before: str | None = None,
+    ) -> list[ResultRow]:
+        """The results of `user_id` (all chats), newest first, after the result `before` when given.
+
+        Results whose rows are not written yet are not listed. DatabaseUnavailable when it is away.
+        """
+        limit = max(1, min(limit, MAX_LIST_LIMIT))
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT handle, kind, chat_id, model, prompt, created_at, expires_at, expired_at, "
+                "expired_reason, size_bytes, cost FROM result "
+                "WHERE user_id = %(user)s AND (%(kind)s::text IS NULL OR kind = %(kind)s) "
+                "AND (%(before)s::text IS NULL OR (created_at, seq) < "
+                "(SELECT created_at, seq FROM result WHERE handle = %(before)s AND user_id = %(user)s)) "
+                "ORDER BY created_at DESC, seq DESC LIMIT %(limit)s",
+                {"user": user_id, "kind": kind, "before": before, "limit": limit},
+            )
+            rows = await cursor.fetchall()
+        return [
+            ResultRow(
+                handle=handle,
+                kind=row_kind,
+                chat_id=chat_id,
+                model=model,
+                prompt=prompt,
+                created_at=created_at.timestamp(),
+                expires_at=expires_at.timestamp(),
+                expired_at=epoch(expired_at),
+                expired_reason=reason,
+                size=size,
+                cost=cost,
+            )
+            for (
+                handle,
+                row_kind,
+                chat_id,
+                model,
+                prompt,
+                created_at,
+                expires_at,
+                expired_at,
+                reason,
+                size,
+                cost,
+            ) in rows
+        ]
+
     def link_key(self) -> bytes:
         """The key that signs download links, made on first use and kept in the store directory.
 
@@ -240,19 +352,73 @@ class MediaStore:
 
     # --- housekeeping ----------------------------------------------------------------------------------
 
-    def expire(self) -> None:
-        """Delete the results whose time is up."""
+    async def expire(self) -> None:
+        """Delete the files of the results whose time is up, and mark their rows expired."""
+        self._expire_now()
+        await self.flush()
+
+    def _expire_now(self) -> None:
         now = self._clock()
         for handle, entry in list(self._entries.items()):
             if entry.expires_at <= now:
-                self._drop(handle)
+                self._drop(handle, "retention")
+
+    async def flush(self) -> bool:
+        """Write the rows that wait for the database; True when none waits any more."""
+        async with self._flush_lock:
+            try:
+                for handle, (entry, provenance) in list(self._unrecorded.items()):
+                    await self._insert(entry, provenance)
+                    self._unrecorded.pop(handle, None)
+                    self._remove(handle + META_SUFFIX)
+                if self._marks:
+                    async with self._db.connection() as connection:
+                        for handle, (reason, when) in list(self._marks.items()):
+                            await connection.execute(
+                                "UPDATE result SET expired_at = %s, expired_reason = %s "
+                                "WHERE handle = %s AND expired_at IS NULL",
+                                (utc(when), reason, handle),
+                            )
+                            self._marks.pop(handle, None)
+            except DatabaseUnavailable:
+                logger.warning("%d result rows wait for the database", self.unwritten)
+                return False
+        return True
+
+    async def _insert(self, entry: StoredMedia, provenance: Provenance) -> None:
+        """Insert the row of `entry` unless it is there already."""
+        async with self._db.connection() as connection:
+            await connection.execute(
+                "INSERT INTO result (handle, kind, user_id, chat_id, model, prompt, size_bytes, file_name, "
+                "mime_type, width, height, created_at, expires_at, cost, gateway_video_id, job_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (handle) DO NOTHING",
+                (
+                    entry.handle,
+                    entry.kind,
+                    entry.scope.user_id,
+                    entry.scope.chat_id,
+                    entry.model,
+                    provenance.prompt,
+                    entry.size,
+                    entry.path.name,
+                    entry.mime_type,
+                    entry.width,
+                    entry.height,
+                    utc(entry.created_at),
+                    utc(entry.expires_at),
+                    provenance.cost,
+                    provenance.gateway_video_id,
+                    provenance.job_id,
+                ),
+            )
 
     def _live(self, handle: str) -> StoredMedia | None:
         entry = self._entries.get(handle)
         if entry is None:
             return None
         if entry.expires_at <= self._clock():
-            self._drop(handle)
+            self._drop(handle, "retention")
             return None
         return entry
 
@@ -261,23 +427,33 @@ class MediaStore:
         self._bytes += entry.size
         self._last[entry.scope, entry.kind] = entry.handle
 
-    def _drop(self, handle: str) -> None:
+    def _drop(self, handle: str, reason: ExpiredReason) -> None:
+        """Forget a result, delete its file and note that its row is to be marked expired."""
         entry = self._entries.pop(handle)
         self._bytes -= entry.size
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
-        # Metadata first: content left without metadata is an orphan, deleted at the next startup.
-        self._remove(handle + META_SUFFIX, handle)
+        self._remove(handle)
+        self._marks[handle] = (reason, self._clock())
 
-    def _new_handle(self, kind: Kind) -> str:
+    async def _new_handle(self, kind: Kind) -> str:
         while True:
             handle = PREFIXES[kind] + secrets.token_hex(5)
             taken = (self._dir / handle).exists() or (self._dir / (handle + META_SUFFIX)).exists()
-            if handle not in self._entries and not taken:
-                return handle
+            if handle in self._entries or handle in self._marks or taken:
+                continue
+            # A handle is never reused, also not one whose file expired long ago.
+            try:
+                async with self._db.connection() as connection:
+                    cursor = await connection.execute("SELECT 1 FROM result WHERE handle = %s", (handle,))
+                    if await cursor.fetchone() is not None:
+                        continue
+            except DatabaseUnavailable:
+                pass  # 40 random bits: a clash is unlikely, and the row is written later anyway
+            return handle
 
-    def _write_meta(self, entry: StoredMedia) -> None:
-        meta = {
+    def _write_record(self, entry: StoredMedia, provenance: Provenance) -> None:
+        record = {
             "handle": entry.handle,
             "user_id": entry.scope.user_id,
             "chat_id": entry.scope.chat_id,
@@ -286,11 +462,14 @@ class MediaStore:
             "model": entry.model,
             "created_at": entry.created_at,
             "expires_at": entry.expires_at,
-            "sequence": entry.sequence,
             "width": entry.width,
             "height": entry.height,
+            "prompt": provenance.prompt,
+            "job_id": provenance.job_id,
+            "cost": None if provenance.cost is None else str(provenance.cost),
+            "gateway_video_id": provenance.gateway_video_id,
         }
-        self._write_atomically(self._dir / (entry.handle + META_SUFFIX), json.dumps(meta).encode())
+        self._write_atomically(self._dir / (entry.handle + META_SUFFIX), json.dumps(record).encode())
 
     def _write_atomically(self, path: Path, data: bytes) -> None:
         temp = _create_exclusive(self._dir)
@@ -309,46 +488,84 @@ class MediaStore:
 
     # --- startup ---------------------------------------------------------------------------------------
 
-    def _load(self) -> None:
-        """Rebuild the index from the directory; delete expired results and orphans."""
+    async def load(self) -> None:
+        """Import the record files, then rebuild the index from the rows whose files are complete.
+
+        Files being written when the earlier process stopped, and content that no live row names, are
+        deleted. Rows whose time is up, or whose files are gone, are marked expired. DatabaseUnavailable
+        when the database is away.
+        """
         now = self._clock()
         names = {path.name for path in self._dir.iterdir()}
-        kept: list[StoredMedia] = []
         for name in names:
             if _PART.fullmatch(name):
                 self._remove(name)  # being written when the earlier process stopped
-            elif _HANDLE.fullmatch(name):
-                if name + META_SUFFIX not in names:
-                    self._remove(name)  # content without metadata
-            elif name.endswith(META_SUFFIX) and _HANDLE.fullmatch(handle := name.removesuffix(META_SUFFIX)):
-                entry = self._read_meta(handle)
-                if entry is not None:
-                    # A TTL lowered since the result was made applies to it too.
-                    entry = replace(entry, expires_at=min(entry.expires_at, entry.created_at + self._ttl))
-                if entry is None or entry.expires_at <= now:
-                    self._remove(name, handle)
-                else:
-                    kept.append(entry)
-        for entry in sorted(kept, key=lambda entry: entry.sequence):
-            self._index(entry)
-        # `last` is the most recently made result of each scope and kind.
-        self._last = {}
-        for entry in sorted(kept, key=lambda entry: entry.sequence):
-            self._last[entry.scope, entry.kind] = entry.handle
-        self._sequence = max((entry.sequence for entry in kept), default=0)
+        await self._import_records(names, now)
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT handle, kind, user_id, chat_id, model, size_bytes, file_name, mime_type, width, "
+                "height, created_at, expires_at FROM result WHERE expired_at IS NULL ORDER BY seq"
+            )
+            rows = await cursor.fetchall()
+        live: set[str] = set()
+        for row in rows:
+            entry = _entry_of(self._dir, row)
+            # A TTL lowered since the result was made applies to it too.
+            entry = replace(entry, expires_at=min(entry.expires_at, entry.created_at + self._ttl))
+            if entry.expires_at <= now:
+                self._remove(entry.handle)
+                self._marks[entry.handle] = ("retention", now)
+            elif not _complete(entry):
+                logger.warning("result %s has no complete file any more; marking it expired", entry.handle)
+                self._remove(entry.handle)
+                self._marks[entry.handle] = ("missing", now)
+            else:
+                self._index(entry)
+                live.add(entry.handle)
+        # Content that no live row names: an orphan, or the leftover of an expired result.
+        for name in names:
+            if _HANDLE.fullmatch(name) and name not in live and name not in self._unrecorded:
+                self._remove(name)
         # A byte limit lowered since the results were made applies to them too.
         while self._bytes > self._max_bytes:
-            self._drop(next(iter(self._entries)))
+            self._drop(next(iter(self._entries)), "evicted")
+        await self.flush()
         if self._entries:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)
 
-    def _read_meta(self, handle: str) -> StoredMedia | None:
-        """The result `handle` as its metadata describes it, or None when it is unusable."""
+    async def _import_records(self, names: set[str], now: float) -> None:
+        """Insert the row of every record file that has none: results made before the database existed, and
+        results whose rows the database did not take. The record file is removed once its row is written."""
+        records: list[tuple[int, StoredMedia, Provenance]] = []
+        for name in names:
+            if not name.endswith(META_SUFFIX) or not _HANDLE.fullmatch(
+                handle := name.removesuffix(META_SUFFIX)
+            ):
+                continue
+            read = self._read_record(handle)
+            if read is None:
+                self._remove(name, handle)
+                continue
+            records.append(read)
+        imported = 0
+        for _, entry, provenance in sorted(records, key=lambda item: (item[0], item[1].created_at)):
+            missing = not _complete(entry)
+            expired = min(entry.expires_at, entry.created_at + self._ttl) <= now
+            await self._insert(entry, provenance)
+            if missing or expired:
+                self._remove(entry.handle)
+                self._marks[entry.handle] = ("missing" if missing else "retention", now)
+            self._remove(entry.handle + META_SUFFIX)
+            imported += 1
+        if imported:
+            logger.info("imported %d results from their record files", imported)
+
+    def _read_record(self, handle: str) -> tuple[int, StoredMedia, Provenance] | None:
+        """The result `handle` as its record file describes it, or None when the file is unusable."""
         path = self._dir / handle
         try:
             with _open_no_follow(self._dir / (handle + META_SUFFIX)) as file:
-                meta = json.loads(file.read(64 * 1024))
-            content = path.lstat()
+                meta = json.loads(file.read(256 * 1024))
             entry = StoredMedia(
                 handle=handle,
                 kind=KINDS[handle[:4]],
@@ -359,18 +576,64 @@ class MediaStore:
                 model=_text(meta["model"]),
                 created_at=_number(meta["created_at"]),
                 expires_at=_number(meta["expires_at"]),
-                sequence=_whole(meta["sequence"]),
                 width=_optional_whole(meta.get("width")),
                 height=_optional_whole(meta.get("height")),
             )
+            cost = meta.get("cost")
+            provenance = Provenance(
+                prompt=_optional_text(meta.get("prompt")),
+                job_id=_optional_text(meta.get("job_id")),
+                cost=None if cost is None else Decimal(_text(cost)),
+                gateway_video_id=_optional_text(meta.get("gateway_video_id")),
+            )
+            sequence = _whole(meta.get("sequence", 0))
             matches = meta.get("handle") == handle
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as exc:
             logger.warning("deleting unreadable result %s: %s", handle, exc)
             return None
-        if not matches or not stat.S_ISREG(content.st_mode) or content.st_size != entry.size:
-            logger.warning("deleting result %s: its content does not match its metadata", handle)
+        if not matches:
+            logger.warning("deleting result %s: its record names another result", handle)
             return None
-        return entry
+        return sequence, entry, provenance
+
+
+def _entry_of(directory: Path, row: Any) -> StoredMedia:
+    (
+        handle,
+        kind,
+        user_id,
+        chat_id,
+        model,
+        size,
+        file_name,
+        mime_type,
+        width,
+        height,
+        created,
+        expires,
+    ) = row
+    return StoredMedia(
+        handle=handle,
+        kind=kind,
+        scope=Scope(user_id, chat_id),
+        path=directory / file_name,
+        size=size,
+        mime_type=mime_type,
+        model=model,
+        created_at=created.timestamp(),
+        expires_at=expires.timestamp(),
+        width=width,
+        height=height,
+    )
+
+
+def _complete(entry: StoredMedia) -> bool:
+    """Whether the result's file is there, a regular file of the recorded size."""
+    try:
+        info = entry.path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == entry.size
 
 
 def _create_exclusive(directory: Path) -> Path:

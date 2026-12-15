@@ -8,15 +8,16 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator
-from typing import Annotated, BinaryIO
+import time
+from collections.abc import AsyncIterator, Awaitable
+from typing import Annotated, Any, BinaryIO, Literal
 
 import anyio
 import httpx2
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ContentBlock, ToolAnnotations
+from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -27,10 +28,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__, images, videos
 from .config import Settings
+from .db import Database, DatabaseUnavailable
 from .gateway import Gateway
+from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
 from .openwebui import AuthError, OpenWebUI
-from .service import Aspect, Caller, LinkSigner, MediaService, Quality, VideoAspect
-from .store import MediaStore
+from .service import Aspect, Caller, LinkSigner, MediaService, Plan, Quality, VideoAspect
+from .store import MediaStore, ResultRow
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +41,9 @@ CALLER_KEY = "media_mcp_caller"
 
 INSTRUCTIONS = (
     "Image tools. Use generate_image to create a new image and edit_image to change an image that is "
-    "already in the chat. Every result ends with a handle (img_...) that later calls can use."
+    "already in the chat. Every result ends with a handle (img_...) that later calls can use. Every call "
+    "runs as a job: when one answers with a job id instead of its result, call check_job with that id. "
+    "list_results lists the user's earlier results, also those of other chats and days."
 )
 
 VIDEO_INSTRUCTIONS = (
@@ -86,6 +91,49 @@ The video is not shown in the chat by itself. The text result names the video's 
 a link to the video: give that link to the user as a markdown link. \
 Videos cannot be passed to the image tools."""
 
+BACKGROUND_HELP = (
+    "true: answer at once with a job id and make the result in the background; get it with check_job. "
+    "Default false: wait for the result (a very long call answers with the job id instead)."
+)
+
+CHECK_JOB_DESCRIPTION = """Get the state of a job, and its result once it has one.
+
+Use this with the job id that generate_image, edit_image or generate_video answered with instead of a \
+result (called with background=true, or when the call took very long). A finished job answers with the \
+result exactly as the tool would have: the image is shown, a video comes with its link. A running job \
+answers `running`: wait and check again. Results stay available until they expire, also after the \
+server restarts."""
+
+CANCEL_JOB_DESCRIPTION = """Cancel a job that is still running.
+
+Use this only when the user asks to stop a generation. A video the model had already started may still \
+be billed; the answer says so."""
+
+LIST_JOBS_DESCRIPTION = """List the user's jobs (tool calls), newest first.
+
+Each job has its id, tool, state (queued, running, succeeded, failed, cancelled), times, and its result \
+handle or error. Pass `before` (the last job id of a page) for the next page."""
+
+DELETE_JOBS_DESCRIPTION = """Delete finished jobs from the user's job list.
+
+Give `job_ids`, or `finished_older_than_hours` to delete every finished job older than that. Running \
+jobs are never deleted (cancel them first). The results the jobs made are not deleted."""
+
+LIST_RESULTS_DESCRIPTION = """List the user's results (images and videos), newest first, from every chat.
+
+Use this when the user refers to an earlier result ("the video from yesterday"). Each item has the \
+handle, kind, model, the start of the prompt, when it was made and when it expires, and a link while \
+the file is kept. Expired results stay listed, without a link. Pass `before` (the last handle of a page) \
+for the next page."""
+
+# How long check_job waits for a running job by default, and at most.
+CHECK_WAIT_SECONDS = 20.0
+MAX_CHECK_WAIT_SECONDS = 60.0
+# How much of a prompt list_results shows.
+PROMPT_EXCERPT_CHARS = 200
+# How often the heartbeats of the jobs are renewed (and what waits for the database is written).
+MAINTENANCE_SECONDS = 5.0
+
 ImageRef = Annotated[
     str,
     Field(
@@ -97,14 +145,17 @@ ImageRef = Annotated[
 
 
 def create_app(settings: Settings) -> Starlette:
-    """Build the server. One process owns the result store and its directory, so run a single worker.
+    """Build the server. One process owns the result store, its directory and its database, so run a
+    single worker, and one server per database.
 
     Raises StoreDirectoryError when the store directory cannot be used.
     """
-    # Opening the store takes over the results an earlier process left, and deletes expired ones.
+    db = Database(settings.database_url)
+    # Loading the store at startup takes over the results an earlier process left.
     store = MediaStore(
-        settings.store_dir, ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes
+        settings.store_dir, db=db, ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes
     )
+    runner = JobRunner(db)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
@@ -159,9 +210,15 @@ def create_app(settings: Settings) -> Starlette:
         reference_images: Annotated[
             list[ImageRef] | None, Field(description="Optional images to take style or content from")
         ] = None,
+        background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
     ) -> list[ContentBlock]:
-        return await service.generate(
-            _caller(ctx), prompt=prompt, aspect=aspect, quality=quality, reference_images=reference_images
+        caller = _caller(ctx)
+        return await run(
+            caller,
+            service.generate(
+                caller, prompt=prompt, aspect=aspect, quality=quality, reference_images=reference_images
+            ),
+            background,
         )
 
     @mcp.tool(
@@ -183,9 +240,13 @@ def create_app(settings: Settings) -> Starlette:
             str | None,
             Field(description="Optional mask image (handle or Open WebUI file URL) from the user"),
         ] = None,
+        background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
     ) -> list[ContentBlock]:
-        return await service.edit(
-            _caller(ctx), prompt=prompt, image=image, reference_images=reference_images, mask=mask
+        caller = _caller(ctx)
+        return await run(
+            caller,
+            service.edit(caller, prompt=prompt, image=image, reference_images=reference_images, mask=mask),
+            background,
         )
 
     if video_enabled:
@@ -223,10 +284,188 @@ def create_app(settings: Settings) -> Starlette:
                     "lengths (for example 4, 6 or 8)",
                 ),
             ] = None,
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
         ) -> list[ContentBlock]:
-            return await service.generate_video(
-                _caller(ctx), prompt=prompt, image=image, aspect=aspect, seconds=seconds
+            caller = _caller(ctx)
+            return await run(
+                caller,
+                service.generate_video(caller, prompt=prompt, image=image, aspect=aspect, seconds=seconds),
+                background,
             )
+
+    async def run(caller: Caller, planning: Awaitable[Plan], background: bool) -> list[ContentBlock]:
+        """Run a checked tool call as a job, and answer with its result or, when it takes long, its id."""
+        plan = await planning
+        try:
+            job_id = await runner.create(
+                user_id=caller.user.id, chat_id=caller.chat_id, tool=plan.tool, arguments=plan.arguments
+            )
+        except DatabaseUnavailable as exc:
+            raise ToolError(str(exc)) from None
+        # The job is the runner's: a client that goes away stops waiting for it, not the job.
+        runner.launch(job_id, caller.user.id, plan.work)
+        if background:
+            return _text(
+                f"Started job {job_id} ({plan.tool}) in the background. "
+                f"Call check_job with job_id {job_id} to get its result."
+            )
+        outcome = await runner.wait(job_id, settings.job_wait)
+        if outcome is None:
+            return _text(
+                f"Job {job_id} ({plan.tool}) is still running. "
+                f"Call check_job with job_id {job_id} to get its result."
+            )
+        return await answer(caller.user.id, plan.tool, outcome)
+
+    async def answer(user_id: str, tool: str, outcome: Outcome) -> list[ContentBlock]:
+        """What the tool answers for a job that ended."""
+        if outcome.state == "succeeded" and outcome.handle:
+            return await service.render(user_id, tool, Done(outcome.handle, outcome.note))
+        if outcome.state == "cancelled":
+            return _text("The call was cancelled.")
+        raise ToolError(outcome.error or "The call failed.")
+
+    @mcp.tool(
+        name="check_job",
+        description=CHECK_JOB_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(title="Check job", read_only_hint=True, open_world_hint=False),
+    )
+    async def check_job(
+        job_id: Annotated[str, Field(description="The job id a tool answered with (job_...)")],
+        ctx: Context,
+        wait_seconds: Annotated[
+            float,
+            Field(
+                ge=0,
+                le=MAX_CHECK_WAIT_SECONDS,
+                description="How long to wait for a running job to end before answering `running`",
+            ),
+        ] = CHECK_WAIT_SECONDS,
+    ) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        job_id = job_id.strip()
+        job = await _database(runner.get(caller.user.id, job_id))
+        if job is None:
+            raise ToolError(_no_job(job_id))
+        if not job.finished and wait_seconds > 0:
+            await runner.wait(job_id, wait_seconds)
+            job = await _database(runner.get(caller.user.id, job_id)) or job
+        status = f"Job {job.id} ({job.tool}) {job.state}."
+        if not job.finished:
+            return _text(f"{status} Check again in a minute.")
+        if job.state == "succeeded" and job.result_handle:
+            blocks = await service.render(caller.user.id, job.tool, Done(job.result_handle, job.result_note))
+            return [TextContent(type="text", text=status), *blocks]
+        if job.state == "cancelled":
+            return _text(status)
+        raise ToolError(f"Job {job.id} ({job.tool}) failed: {job.error or 'unknown error'}")
+
+    @mcp.tool(
+        name="cancel_job",
+        description=CANCEL_JOB_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(
+            title="Cancel job", read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
+    )
+    async def cancel_job(
+        job_id: Annotated[str, Field(description="The id of the job to cancel (job_...)")], ctx: Context
+    ) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        job_id = job_id.strip()
+        cancellation = await _database(runner.cancel(caller.user.id, job_id))
+        if cancellation is None:
+            raise ToolError(_no_job(job_id))
+        job = cancellation.job
+        if not cancellation.cancelled:
+            return _text(f"Job {job.id} ({job.tool}) had already ended: {job.state}. Nothing was cancelled.")
+        billing = " The model had already started the video, so it may still be billed."
+        return _text(f"Cancelled job {job.id} ({job.tool}).{billing if cancellation.billed else ''}")
+
+    @mcp.tool(
+        name="list_jobs",
+        description=LIST_JOBS_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(title="List jobs", read_only_hint=True, open_world_hint=False),
+    )
+    async def list_jobs(
+        ctx: Context,
+        state: Annotated[
+            Literal["queued", "running", "succeeded", "failed", "cancelled"] | None,
+            Field(description="Only jobs in this state"),
+        ] = None,
+        limit: Annotated[int, Field(ge=1, le=100, description="How many jobs at most")] = 20,
+        before: Annotated[str | None, Field(description="List the jobs older than this job id")] = None,
+    ) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        jobs = await _database(runner.find(caller.user.id, state=state, limit=limit, before=before))
+        items = [_job_item(job) for job in jobs]
+        page = {"jobs": items, "next_before": items[-1]["job_id"] if len(items) == limit else None}
+        return _text(json.dumps(page, ensure_ascii=False))
+
+    @mcp.tool(
+        name="delete_jobs",
+        description=DELETE_JOBS_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(
+            title="Delete jobs", read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
+    )
+    async def delete_jobs(
+        ctx: Context,
+        job_ids: Annotated[list[str] | None, Field(description="The ids of the jobs to delete")] = None,
+        finished_older_than_hours: Annotated[
+            float | None, Field(ge=0, description="Delete every finished job that ended longer ago than this")
+        ] = None,
+    ) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        if not job_ids and finished_older_than_hours is None:
+            raise ToolError("Give job_ids, or finished_older_than_hours.")
+        before = None if job_ids else time.time() - (finished_older_than_hours or 0) * 3600
+        deleted, kept = await _database(
+            runner.delete(caller.user.id, job_ids=[i.strip() for i in job_ids or []], finished_before=before)
+        )
+        line = f"Deleted {len(deleted)} job{'' if len(deleted) == 1 else 's'}."
+        if kept:
+            line += f" Still running, so kept (cancel them first): {', '.join(kept)}."
+        return _text(line)
+
+    @mcp.tool(
+        name="list_results",
+        description=LIST_RESULTS_DESCRIPTION,
+        structured_output=False,
+        annotations=ToolAnnotations(title="List results", read_only_hint=True, open_world_hint=False),
+    )
+    async def list_results(
+        ctx: Context,
+        kind: Annotated[
+            Literal["image", "video"] | None, Field(description="Only images or only videos")
+        ] = None,
+        limit: Annotated[int, Field(ge=1, le=100, description="How many results at most")] = 20,
+        before: Annotated[str | None, Field(description="List the results older than this handle")] = None,
+    ) -> list[ContentBlock]:
+        caller = _caller(ctx)
+        rows = await _database(store.find(caller.user.id, kind=kind, limit=limit, before=before))
+        items = [result_item(caller.user.id, row) for row in rows]
+        page = {"results": items, "next_before": items[-1]["handle"] if len(items) == limit else None}
+        return _text(json.dumps(page, ensure_ascii=False))
+
+    def result_item(user_id: str, row: ResultRow) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "handle": row.handle,
+            "kind": row.kind,
+            "model": row.model,
+            "prompt": None if row.prompt is None else _excerpt(row.prompt),
+            "created_at": iso(row.created_at),
+            "expires_at": iso(row.expires_at),
+            # Also when its time is up but the next sweep has not deleted it yet.
+            "expired": row.expired_at is not None or row.expires_at <= time.time(),
+        }
+        stored = None if item["expired"] else store.get_unscoped(row.handle)
+        if links is not None and stored is not None and stored.scope.user_id == user_id:
+            item["link"] = links.url(stored)
+        return item
 
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
@@ -239,8 +478,16 @@ def create_app(settings: Settings) -> Starlette:
         host="0.0.0.0",  # noqa: S104
     )
 
+    ready = False
+
     async def healthz(_: Request) -> Response:
         return JSONResponse({"status": "ok"})
+
+    async def readyz(_: Request) -> Response:
+        """Ready once the database is migrated and the results are loaded, while the database answers."""
+        if ready and await db.ping():
+            return JSONResponse({"status": "ready"})
+        return JSONResponse({"status": "not ready"}, status_code=503)
 
     async def download(request: Request) -> Response:
         handle = request.path_params["handle"]
@@ -263,30 +510,49 @@ def create_app(settings: Settings) -> Starlette:
         }
         return _ranged(request, file, media_type=entry.mime_type, headers=headers)
 
-    async def sweep() -> None:
-        """Delete expired results on time, also while nobody uses the server."""
+    async def maintain() -> None:
+        """Renew the jobs' heartbeats, write what waited for the database, and delete expired results on
+        time, also while nobody uses the server."""
+        swept = time.monotonic()
         while True:
-            await anyio.sleep(SWEEP_SECONDS)
-            store.expire()
+            await anyio.sleep(MAINTENANCE_SECONDS)
+            await runner.maintain()
+            if time.monotonic() - swept >= SWEEP_SECONDS:
+                swept = time.monotonic()
+                await store.expire()
+            elif store.unwritten:
+                await store.flush()
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        async with (
-            openwebui_client,
-            gateway_client,
-            mcp.session_manager.run(),
-            anyio.create_task_group() as tasks,
-        ):
-            tasks.start_soon(sweep)
-            try:
-                yield
-            finally:
-                # Results stay on disk until they expire, also across a restart.
-                tasks.cancel_scope.cancel()
+        nonlocal ready
+        # Connects (waiting for a database that starts after the server), migrates, loads the results.
+        await db.open()
+        try:
+            await store.load()
+            async with (
+                openwebui_client,
+                gateway_client,
+                runner.running(grace_seconds=settings.shutdown_grace_seconds),
+            ):
+                await runner.recover(service.resume)
+                async with mcp.session_manager.run(), anyio.create_task_group() as tasks:
+                    tasks.start_soon(maintain)
+                    ready = True
+                    try:
+                        yield
+                    finally:
+                        ready = False
+                        # Results stay on disk until they expire, also across a restart.
+                        tasks.cancel_scope.cancel()
+        finally:
+            with anyio.CancelScope(shield=True):
+                await db.close()
 
     return Starlette(
         routes=[
             Route("/healthz", healthz, methods=["GET"]),
+            Route("/readyz", readyz, methods=["GET"]),
             Route("/images/{handle}", download, methods=["GET"]),
             Mount("/", app=SessionAuth(mcp_app, openwebui)),
         ],
@@ -349,6 +615,50 @@ async def _chunks(file: BinaryIO, start: int, stop: int) -> AsyncIterator[bytes]
             yield chunk
     finally:
         file.close()
+
+
+def _text(text: str) -> list[ContentBlock]:
+    return [TextContent(type="text", text=text)]
+
+
+async def _database[T](call: Awaitable[T]) -> T:
+    try:
+        return await call
+    except DatabaseUnavailable as exc:
+        raise ToolError(str(exc)) from None
+
+
+def _no_job(job_id: str) -> str:
+    if not ID_PATTERN.fullmatch(job_id):
+        return f"{job_id[:40]!r} is not a job id: job ids look like job_ followed by 22 characters."
+    return f"You have no job {job_id}: the id is wrong, or the job was deleted."
+
+
+def _job_item(job: Job) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "job_id": job.id,
+        "tool": job.tool,
+        "state": job.state,
+        "created_at": iso(job.created_at),
+        "finished_at": iso(job.finished_at),
+    }
+    if job.result_handle:
+        item["result"] = job.result_handle
+    if job.error:
+        item["error"] = job.error
+    if job.chat_id:
+        item["chat_id"] = job.chat_id
+    prompt = job.arguments.get("prompt")
+    if isinstance(prompt, str):
+        item["prompt"] = _excerpt(prompt)
+    return item
+
+
+def _excerpt(prompt: str) -> str:
+    """The prompt, shortened to its start when it is long."""
+    if len(prompt) <= PROMPT_EXCERPT_CHARS:
+        return prompt
+    return prompt[: PROMPT_EXCERPT_CHARS - 3].rstrip() + "..."
 
 
 def _not_found() -> Response:

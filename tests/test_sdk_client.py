@@ -34,7 +34,16 @@ def test_sdk_client(stack, mode):
             )
 
     names, kinds, edit_failed, video_kinds = anyio.run(run)
-    assert names == {"generate_image", "edit_image", "generate_video"}
+    assert names == {
+        "generate_image",
+        "edit_image",
+        "generate_video",
+        "check_job",
+        "cancel_job",
+        "list_jobs",
+        "delete_jobs",
+        "list_results",
+    }
     assert kinds == ["image", "text"]
     assert not edit_failed
     assert video_kinds == ["text"]

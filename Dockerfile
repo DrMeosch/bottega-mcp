@@ -48,6 +48,6 @@ ENV PYTHONPATH=/app \
 WORKDIR /app
 USER app
 EXPOSE 8000
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --start-interval=2s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --start-interval=2s --retries=3 \
     CMD ["python", "-m", "media_mcp.healthcheck"]
 CMD ["python", "-m", "media_mcp"]
