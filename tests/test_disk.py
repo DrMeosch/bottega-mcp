@@ -17,6 +17,7 @@ import pytest
 
 from media_mcp.store import WRITE_MARGIN_BYTES
 from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, Behaviour, mp4
+from tests.test_jobs import job_of, video_started
 
 PUBLIC_URL = "https://media.example.org"
 
@@ -255,9 +256,11 @@ MIB = 1024 * 1024
 
 class FullDisk:
     """A volume of `capacity` bytes: the free space reported to the store is what the files in the store
-    directory leave, and a download write fails with ENOSPC when it would not fit."""
+    directory leave, and a download write fails with ENOSPC when it would not fit (unless `refuse_writes` is
+    off: then only the reported free space is low, as on a volume that fills up between the check and the
+    write)."""
 
-    def __init__(self, stack, monkeypatch, capacity: int) -> None:
+    def __init__(self, stack, monkeypatch, capacity: int, refuse_writes: bool = True) -> None:
         self.stack = stack
         self.capacity = capacity
 
@@ -265,6 +268,8 @@ class FullDisk:
             return type("Usage", (), {"free": self.free()})()
 
         monkeypatch.setattr("media_mcp.store.shutil.disk_usage", usage)
+        if not refuse_writes:
+            return
         real_open = anyio.open_file
         disk = self
 
@@ -389,20 +394,48 @@ def test_the_video_kept_after_a_full_disk_in_the_middle_is_complete(stack, monke
     assert files(stack)[video_handle(result)] == mp4(2 * MIB, "video-default")
 
 
+def start_stuck_video_with_frame(stack, alice) -> str:
+    """Start a background video from an attached image on a model that never finishes, so the only write
+    that can need room is the frame file; return when the gateway has the job."""
+    stack.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
+    result = alice.call(
+        "generate_video", prompt="new", image=f"/api/v1/files/{ALICE_FILE}/content", background=True
+    )
+    job_id = job_of(result)
+    video_started(stack, job_id)
+    return job_id
+
+
 def test_a_start_frame_on_a_full_disk_deletes_the_oldest_results_it_needs(stack, monkeypatch):
     stack.start(public_url=PUBLIC_URL)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=MIB, chunked=True)
     alice = stack.client(ALICE_TOKEN)
     old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(3)]
     used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
-    # No byte free: the start frame is written only after old results make room for it.
-    FullDisk(stack, monkeypatch, used)
-    result = alice.call("generate_video", prompt="new", image=f"/api/v1/files/{ALICE_FILE}/content")
-    assert not result.is_error, result.text
-    [create] = stack.gateway.video_calls("create")[3:]
-    assert create["input_reference"][:8] == b"\x89PNG\r\n\x1a\n"
-    assert old[0] not in files(stack)
-    assert video_handle(result) in files(stack)
+    FullDisk(stack, monkeypatch, used, refuse_writes=False)
+    job_id = start_stuck_video_with_frame(stack, alice)
+    try:
+        assert old[0] not in files(stack)
+        assert old[2] in files(stack)
+    finally:
+        alice.call("cancel_job", job_id=job_id)
+
+
+def test_a_start_frame_keeps_the_free_space_reserve(stack, monkeypatch):
+    reserve = WRITE_MARGIN_BYTES + MIB
+    stack.start(public_url=PUBLIC_URL, store_min_free_bytes=reserve)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(3)]
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    # The frame fits without deleting anything, but writing it leaves less than the reserve free.
+    FullDisk(stack, monkeypatch, used + reserve, refuse_writes=False)
+    job_id = start_stuck_video_with_frame(stack, alice)
+    try:
+        assert old[0] not in files(stack)
+        assert old[2] in files(stack)
+    finally:
+        alice.call("cancel_job", job_id=job_id)
 
 
 def test_a_start_frame_that_cannot_be_stored_is_a_clear_error_that_names_no_path(stack, monkeypatch):

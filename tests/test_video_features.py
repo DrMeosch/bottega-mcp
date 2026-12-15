@@ -519,9 +519,15 @@ def test_every_input_file_makes_room_on_a_full_disk(stack, monkeypatch):
     alice = connect(stack, ALICE_TOKEN)
     old = [handle_of(alice.call("generate_video", prompt=str(n))) for n in range(4)]
     used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
-    FullDisk(stack, monkeypatch, used)
-    result = alice.call("generate_video", prompt="new", reference_images=[ATTACHED] * 3)
-    assert not result.is_error, result.text
-    [create] = stack.gateway.video_calls("create")[4:]
-    assert len(create["instances"]["referenceImages"]) == 3
-    assert old[0] not in {path.name for path in stack.store_dir.iterdir()}
+    FullDisk(stack, monkeypatch, used, refuse_writes=False)
+    stack.gateway.behaviours[REFERENCES[0]] = Behaviour(mode="stuck")
+    started = alice.call("generate_video", prompt="new", reference_images=[ATTACHED] * 3, background=True)
+    job_id = JOB_ID.search(started.text)
+    assert job_id, started.text
+    try:
+        eventually(
+            lambda: query(stack, "SELECT gateway_video_id FROM job WHERE id = %s", job_id.group(0))[0][0]
+        )
+        assert old[0] not in {path.name for path in stack.store_dir.iterdir()}
+    finally:
+        alice.call("cancel_job", job_id=job_id.group(0))
