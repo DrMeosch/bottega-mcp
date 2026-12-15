@@ -153,7 +153,11 @@ def create_app(settings: Settings) -> Starlette:
     db = Database(settings.database_url)
     # Loading the store at startup takes over the results an earlier process left.
     store = MediaStore(
-        settings.store_dir, db=db, ttl_seconds=settings.store_ttl_seconds, max_bytes=settings.store_max_bytes
+        settings.store_dir,
+        db=db,
+        ttl_seconds=settings.store_ttl_seconds,
+        max_bytes=settings.store_max_bytes,
+        min_free_bytes=settings.store_min_free_bytes,
     )
     runner = JobRunner(db)
     openwebui_client = httpx2.AsyncClient(

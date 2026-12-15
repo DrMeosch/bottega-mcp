@@ -320,6 +320,7 @@ class MediaService:
                         started.video_id,
                         poll_interval=self._settings.video_poll_interval,
                         destination=destination,
+                        make_room=self._store.make_room,
                     )
                 return Video(
                     video.path, video.size, video.mime_type, video.cost or started.cost
@@ -368,6 +369,7 @@ class MediaService:
                             video_id,
                             poll_interval=self._settings.video_poll_interval,
                             destination=destination,
+                            make_room=self._store.make_room,
                         )
                 except GatewayError as exc:
                     self._log("generate_video", model, "failed", begun, exc)
@@ -414,6 +416,7 @@ class MediaService:
 
     async def _keep_image(self, caller: Caller, result: ModelResult, *, prompt: str, job_id: str) -> Done:
         with self._store.temp_file() as temp:
+            self._store.make_room(len(result.data))
             await anyio.to_thread.run_sync(temp.write_bytes, result.data)
             try:
                 stored = await self._store.add(

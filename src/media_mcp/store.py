@@ -3,8 +3,9 @@
 Each result is a file in the store directory, readable by the server's user only, named by its handle,
 and a row of the table `result` (owner, chat, kind, model, prompt, size, file, type, creation, expiry,
 cost). Memory holds an index of the rows whose files exist, rebuilt from the database at startup. A
-result expires after a TTL, and the oldest results are evicted when the files would grow past the byte
-limit: their files are deleted and their rows marked expired, never deleted, so that the history stays.
+result expires after a TTL, and the oldest results are evicted when a configured byte limit or the
+free-space reserve would be crossed: their files are deleted and their rows marked expired, never
+deleted, so that the history stays.
 A handle only resolves inside the scope that created it.
 
 A result is written in this order: its content goes to a temporary file, which is renamed into place,
@@ -23,6 +24,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import stat
 import time
 from collections import OrderedDict
@@ -112,6 +114,9 @@ class ResultRow:
     cost: Decimal | None
 
 
+WRITE_MARGIN_BYTES = 4096
+
+
 class StoreFullError(Exception):
     """The result is larger than the whole store."""
 
@@ -128,12 +133,14 @@ class MediaStore:
         db: Database,
         ttl_seconds: float,
         max_bytes: int,
+        min_free_bytes: int = 0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._dir = _open_directory(Path(directory))
         self._db = db
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
+        self._min_free_bytes = min_free_bytes
         self._clock = clock
         # In creation order, which is the eviction order.
         self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
@@ -192,23 +199,18 @@ class MediaStore:
     ) -> StoredMedia:
         """Store the complete file `temp` (from `temp_file`) as a new result: the file moves into place.
 
-        The oldest results are deleted to make room. StoreFullError when it is larger than the store. The
-        result is usable at once; its row is written now, or later when the database is away.
+        The oldest results are deleted to make room. StoreFullError only when it is larger than the whole
+        store (an explicit size cap); the free-space reserve never refuses a result. The result is usable at
+        once; its row is written now, or later when the database is away.
         """
         provenance = provenance or Provenance()
         size = os.stat(temp).st_size
-        if size > self._max_bytes:
+        if self._max_bytes and size > self._max_bytes:
             raise StoreFullError(f"{kind} is larger than the result store")
         self._expire_now()
-        while self._entries and self._bytes + size > self._max_bytes:
-            oldest = self._entries[next(iter(self._entries))]
-            logger.warning(
-                "result store is full: deleting %s with %d seconds of retention left; "
-                "raise MEDIA_MCP_STORE_MAX_MB or lower MEDIA_MCP_STORE_TTL_SECONDS",
-                oldest.handle,
-                max(0, round(oldest.expires_at - self._clock())),
-            )
-            self._drop(oldest.handle, "evicted")
+        while self._entries and self._max_bytes and self._bytes + size > self._max_bytes:
+            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
+        self._keep_reserve()
         handle = await self._new_handle(kind)
         now = self._clock()
         entry = StoredMedia(
@@ -234,6 +236,51 @@ class MediaStore:
         self._unrecorded[handle] = (entry, provenance)
         await self.flush()
         return entry
+
+    def make_room(self, size: int) -> int:
+        """Delete the oldest results until the volume has room for a file of `size` bytes, to write it.
+
+        Returns how many results were deleted.
+        """
+        before = len(self._entries)
+        self._expire_now()
+        shortfall = size + WRITE_MARGIN_BYTES - shutil.disk_usage(self._dir).free
+        while shortfall > 0 and self._entries:
+            shortfall -= self._entries[next(iter(self._entries))].size
+            self._evict_oldest("the volume has no room for a new result")
+        return before - len(self._entries)
+
+    def _keep_reserve(self) -> None:
+        """Delete the oldest results to bring free space (it already counts the new file) up to the reserve.
+
+        When the reserve is out of reach even with every kept result deleted, nothing more is deleted.
+        The new result is kept either way.
+        """
+        if not self._min_free_bytes:
+            return
+        free = shutil.disk_usage(self._dir).free
+        shortfall = self._min_free_bytes - free
+        if shortfall > self._bytes:
+            logger.warning(
+                "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
+                "cannot restore it",
+                free,
+                self._min_free_bytes,
+            )
+            return
+        while shortfall > 0:
+            shortfall -= self._entries[next(iter(self._entries))].size
+            self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
+
+    def _evict_oldest(self, hint: str) -> None:
+        oldest = self._entries[next(iter(self._entries))]
+        logger.warning(
+            "result store is full: deleting %s with %d seconds of retention left; %s",
+            oldest.handle,
+            max(0, round(oldest.expires_at - self._clock())),
+            hint,
+        )
+        self._drop(oldest.handle, "evicted")
 
     # --- reading ---------------------------------------------------------------------------------------
 
@@ -527,8 +574,8 @@ class MediaStore:
             if _HANDLE.fullmatch(name) and name not in live and name not in self._unrecorded:
                 self._remove(name)
         # A byte limit lowered since the results were made applies to them too.
-        while self._bytes > self._max_bytes:
-            self._drop(next(iter(self._entries)), "evicted")
+        while self._entries and self._max_bytes and self._bytes > self._max_bytes:
+            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
         await self.flush()
         if self._entries:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)

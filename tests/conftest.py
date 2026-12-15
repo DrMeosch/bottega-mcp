@@ -51,6 +51,7 @@ class Stack:
             "openwebui_url": self.openwebui_url,
             "database_url": self.database_url,
             "store_dir": str(self.store_dir),
+            "store_min_free_bytes": 0,
             # Results are shown in full unless a test lowers these.
             "preview_max_side": 4096,
             "preview_max_bytes": 64 * 1024 * 1024,

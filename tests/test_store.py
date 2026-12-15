@@ -43,10 +43,23 @@ async def db(database_url: str) -> AsyncIterator[Database]:
 
 
 async def new_store(
-    directory: Path, db: Database, *, max_bytes: int = 1000, ttl: float = 60, clock: Clock | None = None
+    directory: Path,
+    db: Database,
+    *,
+    max_bytes: int = 1000,
+    min_free_bytes: int = 0,
+    ttl: float = 60,
+    clock: Clock | None = None,
 ) -> MediaStore:
     """The store as a process sees it after its start."""
-    store = MediaStore(directory, db=db, ttl_seconds=ttl, max_bytes=max_bytes, clock=clock or Clock())
+    store = MediaStore(
+        directory,
+        db=db,
+        ttl_seconds=ttl,
+        max_bytes=max_bytes,
+        min_free_bytes=min_free_bytes,
+        clock=clock or Clock(),
+    )
     await store.load()
     return store
 
@@ -220,6 +233,92 @@ async def test_oldest_entries_are_evicted_to_stay_within_the_byte_limit(director
     assert await expired(db) == {first.handle: "evicted"}
     # one warning per result deleted before its time
     assert [r.levelname for r in caplog.records if first.handle in r.getMessage()] == ["WARNING"]
+
+
+async def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, db, caplog):
+    clock = Clock()
+    store = await new_store(directory, db, max_bytes=100, clock=clock)
+    first = await put(store, ALICE, 60)
+    clock.now += 10
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        await put(store, ALICE, 60)
+    [record] = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert first.handle in record.getMessage()
+    assert "50 seconds" in record.getMessage()
+
+
+def stub_free(monkeypatch, store, free):
+    monkeypatch.setattr(
+        "media_mcp.store.shutil.disk_usage", lambda _: type("Usage", (), {"free": free(store)})()
+    )
+
+
+async def test_free_space_reserve_evicts_oldest_results_just_enough(directory, db, monkeypatch, caplog):
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=50)
+    first = await put(store, ALICE, 60)
+    second = await put(store, ALICE, 60)
+    # Free space is 40 until the first result is gone, then 100: one deletion covers the shortfall of 10.
+    stub_free(monkeypatch, store, lambda s: 40 if s.get(ALICE, first.handle) else 100)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        third = await put(store, BOB, 60)
+    assert store.get(ALICE, first.handle) is None
+    assert store.get(ALICE, second.handle) == second
+    assert store.get(BOB, third.handle) == third
+    assert first.handle in caplog.text
+    assert "MEDIA_MCP_STORE_MAX_MB" not in caplog.text
+    # The evicted result keeps its row, marked as evicted.
+    kept = await rows(db)
+    assert kept[first.handle]["expired_reason"] == "evicted"
+    assert kept[second.handle]["expired_at"] is None
+
+
+async def test_unreachable_reserve_with_room_for_the_new_result_deletes_nothing(
+    directory, db, monkeypatch, caplog
+):
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=10_000_000)
+    kept = [await put(store, ALICE, 60), await put(store, BOB, 60)]
+    stub_free(monkeypatch, store, lambda s: 1_000_000)
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        new = await put(store, ALICE, 60)
+    assert all(store.get(entry.scope, entry.handle) == entry for entry in [*kept, new])
+    assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+
+
+async def test_make_room_deletes_the_oldest_results_only_as_far_as_needed(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=0)
+    first, second = await put(store, ALICE, 5000), await put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 10_000)
+    assert store.make_room(10_000) == 1
+    assert store.get(ALICE, first.handle) is None
+    assert store.get(ALICE, second.handle) == second
+    await store.flush()
+    assert (await rows(db))[first.handle]["expired_reason"] == "evicted"
+
+
+async def test_make_room_deletes_nothing_when_the_file_fits(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=0)
+    kept = await put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 1_000_000)
+    assert store.make_room(10_000) == 0
+    assert store.get(ALICE, kept.handle) == kept
+
+
+async def test_make_room_deletes_everything_and_then_reports_nothing_left(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=0)
+    await put(store, ALICE, 5000)
+    stub_free(monkeypatch, store, lambda s: 0)
+    assert store.make_room(1_000_000) == 1
+    assert len(store) == 0
+    assert store.make_room(1_000_000) == 0
+
+
+async def test_free_space_reserve_of_zero_is_off(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=0)
+    first = await put(store, ALICE, 60)
+    stub_free(monkeypatch, store, lambda s: 0)
+    second = await put(store, ALICE, 60)
+    assert store.get(ALICE, first.handle) == first
+    assert store.get(ALICE, second.handle) == second
 
 
 async def test_a_result_larger_than_the_store_is_refused(directory, db):

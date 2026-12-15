@@ -27,6 +27,9 @@ def test_minimal_configuration():
     assert settings.video_model is None
     assert settings.video_fallback_model is None
     assert settings.gateway_api_key is None
+    assert settings.store_ttl_seconds == 7 * 24 * 3600
+    without_ttl = {k: v for k, v in vars(settings).items() if k != "store_ttl_seconds"}
+    assert Settings(**without_ttl).store_ttl_seconds == 7 * 24 * 3600
     assert settings.public_url is None
 
 
@@ -93,6 +96,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_STORE_DIR": "/srv/media-store",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
+        "MEDIA_MCP_STORE_MIN_FREE_MB": "512",
         "MEDIA_MCP_MAX_IMAGE_MB": "8",
         "MEDIA_MCP_MAX_INPUT_IMAGES": "4",
         "MEDIA_MCP_MAX_VIDEO_MB": "32",
@@ -114,6 +118,7 @@ def test_every_setting_is_read_and_documented():
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
     assert settings.store_dir == "/srv/media-store"
     assert settings.store_max_bytes == 64 * 1024 * 1024
+    assert settings.store_min_free_bytes == 512 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024
     assert (settings.video_model, settings.video_fallback_model) == ("v", "vf")
     assert (settings.video_timeout, settings.video_poll_interval, settings.video_max_seconds) == (300, 5, 12)
@@ -174,3 +179,8 @@ def test_example_configuration_is_valid():
     assert settings.quality_model
     assert settings.mask_model
     assert settings.video_model
+
+
+def test_free_space_reserve_can_be_turned_off():
+    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_STORE_MIN_FREE_MB": "0"})
+    assert settings.store_min_free_bytes == 0

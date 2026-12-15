@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -143,11 +144,20 @@ class Gateway:
             raise GatewayError(_failure_text(job))
         return StartedVideo(video_id, _cost(response, job))
 
-    async def finish_video(self, video_id: str, *, poll_interval: float, destination: Path) -> Video:
+    async def finish_video(
+        self,
+        video_id: str,
+        *,
+        poll_interval: float,
+        destination: Path,
+        make_room: Callable[[int], int],
+    ) -> Video:
         """Wait for the video job `video_id` to complete, and download the video.
 
         Also after a restart: the job is only looked at, never started again. The video is streamed into
-        the file `destination`, which the caller creates and deletes.
+        the file `destination`, which the caller creates and deletes. When the disk is full,
+        `make_room(bytes)` deletes old results (returning how many) and the write goes on from the byte
+        where it stopped.
         """
         # The id is opaque (LiteLLM's are base64), so it is escaped as one path segment.
         path = "videos/" + quote(video_id, safe="")
@@ -162,7 +172,9 @@ class Gateway:
             if status in VIDEO_FAILED:
                 raise GatewayError(_failure_text(job))
             await anyio.sleep(poll_interval)
-        video = await self._retrying(lambda: self._download(path + "/content", destination), poll_interval)
+        video = await self._retrying(
+            lambda: self._download(path + "/content", destination, make_room), poll_interval
+        )
         return Video(video.path, video.size, video.mime_type, cost)
 
     async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float) -> T:
@@ -178,28 +190,30 @@ class Gateway:
             tries += 1
             await anyio.sleep(pause)
 
-    async def _download(self, path: str, destination: Path) -> Video:
-        """Stream the video into `destination` (replacing what an earlier try wrote), within the limit."""
+    async def _download(self, path: str, destination: Path, make_room: Callable[[int], int]) -> Video:
+        """Stream the video into `destination`, within the size limit."""
         head = b""
         size = 0
         try:
             async with (
-                await anyio.open_file(destination, "wb") as file,
+                await anyio.open_file(destination, "wb", buffering=0) as file,
                 self._client.stream("GET", path) as response,
             ):
                 if not response.is_success:
                     await response.aread()
                     raise _status_error(response)
                 declared = response.headers.get("content-length")
-                if declared and declared.isdigit() and int(declared) > self._max_video_bytes:
-                    raise GatewayError("the model returned a video that is too large")
+                if declared and declared.isdigit():
+                    if int(declared) > self._max_video_bytes:
+                        raise GatewayError("the model returned a video that is too large")
+                    make_room(int(declared))
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > self._max_video_bytes:
                         raise GatewayError("the model returned a video that is too large")
                     if len(head) < VIDEO_HEAD_BYTES:
                         head += chunk[: VIDEO_HEAD_BYTES - len(head)]
-                    await file.write(chunk)
+                    await _write(file, chunk, make_room)
         except httpx2.HTTPError as exc:
             raise _transport_error(exc) from None
         if not size:
@@ -239,6 +253,19 @@ class Gateway:
         if len(data) > self._max_image_bytes:
             raise GatewayError("the model returned an image that is too large")
         return Image(data, _cost(response, body))
+
+
+async def _write(file: object, chunk: bytes, make_room: Callable[[int], int]) -> None:
+    """Write all of `chunk`; on a full disk delete old results and go on from the byte where it stopped."""
+    rest = memoryview(chunk)
+    while rest:
+        try:
+            written = await file.write(rest)  # type: ignore[attr-defined]
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC or not make_room(len(rest)):
+                raise
+            continue
+        rest = rest[written:]
 
 
 def _json_object(response: httpx2.Response) -> dict[str, object]:
