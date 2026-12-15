@@ -8,6 +8,7 @@ import functools
 import hashlib
 import hmac
 import logging
+import math
 import os
 import re
 import time
@@ -56,6 +57,14 @@ VIDEO_SIZES: dict[str, str] = {"16:9": "1280x720", "9:16": "720x1280"}
 HANDLE = re.compile(r"^img_[0-9a-f]{10}$")
 VIDEO_HANDLE = re.compile(r"^vid_[0-9a-f]{10}$")
 MAX_PROMPT_CHARS = 32_000
+
+# Where the gallery pages are served: under the route of the download links, so that a reverse proxy that
+# forwards /images/ serves them too.
+GALLERY_PATH = "/images/gallery"
+GALLERY_LINK_SECONDS = 30 * 86400
+# An expiry has at most this many digits (Unix seconds), so that parsing one stays cheap.
+MAX_EXPIRY_DIGITS = 12
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]{1,400}")
 
 
 @dataclass(frozen=True)
@@ -133,25 +142,97 @@ def _job_work(tool: str, work: Callable[[Progress], Awaitable[Done]]) -> Work:
 
 
 class LinkSigner:
-    """Signed, expiring download links to stored results (only when a public URL is configured)."""
+    """Signed, expiring links (only when a public URL is configured): download links to stored results,
+    and each user's gallery link. One key signs both, each with its own message, so that neither can stand
+    for the other.
 
-    def __init__(self, public_url: str, secret: bytes) -> None:
+    A gallery token is `<user id, base64url>.<expiry, Unix seconds>.<HMAC-SHA256, base64url>`. It names one
+    user and needs no state on the server: it works until its expiry, also after a restart, as long as the
+    key is kept.
+    """
+
+    def __init__(
+        self,
+        public_url: str,
+        secret: bytes,
+        *,
+        gallery_seconds: float = GALLERY_LINK_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._public_url = public_url.rstrip("/")
         self._secret = secret
+        self._gallery_seconds = max(2, int(gallery_seconds))
+        self._clock = clock
 
     def url(self, entry: StoredMedia) -> str:
         expires = int(entry.expires_at)
+        if entry.pinned:
+            # A pinned result outlives its expiry: its link lasts as long as a gallery link.
+            expires = max(expires, self._current_expiry())
         return (
             f"{self._public_url}/images/{entry.handle}?exp={expires}&sig={self._sign(entry.handle, expires)}"
         )
 
     def verify(self, handle: str, expires: str, signature: str) -> bool:
-        if not expires.isdigit() or int(expires) < time.time():
+        if not expires.isdigit() or int(expires) < self._clock():
             return False
         return hmac.compare_digest(self._sign(handle, int(expires)), signature)
 
     def _sign(self, handle: str, expires: int) -> str:
         return hmac.new(self._secret, f"{handle}:{expires}".encode(), hashlib.sha256).hexdigest()
+
+    # --- gallery links ---------------------------------------------------------------------------------
+
+    def gallery_url(self, user_id: str, *, fresh: bool = False) -> tuple[str, float]:
+        """The gallery link of `user_id` and its expiry.
+
+        The current link is the same for every answer of a period of half the link's lifetime, so that
+        answers do not change it each time, and always has more than half of its lifetime left. A `fresh`
+        link has the whole lifetime from now. Links made before keep working until their own expiry.
+        """
+        now = self._clock()
+        expires = math.ceil(now + self._gallery_seconds) if fresh else self._current_expiry()
+        return f"{self._public_url}{GALLERY_PATH}/{self.gallery_token(user_id, expires)}/", expires
+
+    def gallery_token(self, user_id: str, expires: int) -> str:
+        user = base64.urlsafe_b64encode(user_id.encode()).rstrip(b"=").decode()
+        return f"{user}.{expires}.{self._gallery_mac(user_id, expires)}"
+
+    def gallery_user(self, token: str) -> str | None:
+        """The user a gallery token names, when it is genuine and not expired; else None."""
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        user, expires, mac = parts
+        if not (_BASE64URL.fullmatch(user) and expires.isdigit() and len(expires) <= MAX_EXPIRY_DIGITS):
+            return None
+        try:
+            user_id = base64.urlsafe_b64decode(user + "=" * (-len(user) % 4)).decode()
+        except ValueError:
+            return None
+        if not hmac.compare_digest(self._gallery_mac(user_id, int(expires)), mac):
+            return None
+        return user_id if int(expires) >= self._clock() else None
+
+    def form_token(self, gallery_token: str, handle: str) -> str:
+        """The token a form of a gallery page carries, bound to the gallery link and to one result."""
+        message = f"gallery-form\0{gallery_token}\0{handle}".encode()
+        return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
+
+    def check_form_token(self, gallery_token: str, handle: str, value: str) -> bool:
+        return hmac.compare_digest(self.form_token(gallery_token, handle), value)
+
+    def _current_expiry(self) -> int:
+        half = self._gallery_seconds // 2
+        return (int(self._clock()) // half + 2) * half
+
+    def _gallery_mac(self, user_id: str, expires: int) -> str:
+        message = f"gallery\0{user_id}\0{expires}".encode()
+        return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
+
+
+def _base64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
 def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route:
@@ -192,6 +273,16 @@ class MediaService:
     @property
     def store(self) -> MediaStore:
         return self._store
+
+    @property
+    def links(self) -> LinkSigner | None:
+        return self._links
+
+    def gallery_field(self, user_id: str) -> str:
+        """The short field with the user's current gallery link that answers naming a result end with."""
+        if self._links is None:
+            return ""
+        return f" Gallery of all your results: {self._links.gallery_url(user_id)[0]}"
 
     async def generate(
         self,
@@ -530,6 +621,7 @@ class MediaService:
             line += "."
             if self._links is not None:
                 line += f" Video link for the user: {self._links.url(stored)}"
+            line += self.gallery_field(user_id)
             return [TextContent(type="text", text=line)]
         try:
             data = await anyio.to_thread.run_sync(self._store.read, stored)
@@ -669,10 +761,10 @@ class MediaService:
                 line += f" Full image: {self._links.url(stored)}"
         if len(shown.data) > self._settings.preview_max_bytes:
             line += " The image is too large to show."
-            return [TextContent(type="text", text=line)]
+            return [TextContent(type="text", text=line + self.gallery_field(stored.scope.user_id))]
         return [
             ImageContent(type="image", data=base64.b64encode(shown.data).decode(), mime_type=shown.mime_type),
-            TextContent(type="text", text=line),
+            TextContent(type="text", text=line + self.gallery_field(stored.scope.user_id)),
         ]
 
     @staticmethod

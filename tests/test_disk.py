@@ -324,6 +324,28 @@ def test_a_video_is_refused_when_deleting_everything_does_not_make_room(stack, m
     assert files(stack) == {}
 
 
+def test_a_full_disk_never_deletes_a_pinned_video_and_new_work_fails_clearly(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=3 * MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    pinned = video_handle(alice.call("generate_video", prompt="keep"))
+    other = video_handle(alice.call("generate_video", prompt="other"))
+    assert not alice.call("pin_result", handle=pinned).is_error
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    FullDisk(stack, monkeypatch, used + 2 * MIB)
+    # the result that is not pinned makes room
+    made = alice.call("generate_video", prompt="new")
+    assert not made.is_error, made.text
+    assert set(files(stack)) == {pinned, video_handle(made)}
+    assert not alice.call("pin_result", handle=video_handle(made)).is_error
+    # only pins are left: the new video fails with the disk error, and both pins stay
+    refused = alice.call("generate_video", prompt="one more")
+    assert refused.is_error
+    assert "could not store the result (the disk may be full)" in refused.text
+    assert set(files(stack)) == {pinned, video_handle(made)}
+    assert other not in files(stack)
+
+
 def test_an_image_that_does_not_fit_deletes_only_the_oldest_results_it_needs(stack, monkeypatch):
     stack.start()
     alice = stack.client(ALICE_TOKEN)

@@ -5,7 +5,8 @@ and a row of the table `result` (owner, chat, kind, model, prompt, size, file, t
 cost). Memory holds an index of the rows whose files exist, rebuilt from the database at startup. A
 result expires after a TTL, and the oldest results are evicted when a configured byte limit or the
 free-space reserve would be crossed: their files are deleted and their rows marked expired, never
-deleted, so that the history stays.
+deleted, so that the history stays. A pinned result is kept past its TTL and never evicted; its owner can
+unpin it again, or delete it (its file is deleted and its row marked deleted, also kept).
 A handle only resolves inside the scope that created it.
 
 A result is written in this order: its content goes to a temporary file, which is renamed into place,
@@ -19,6 +20,7 @@ only from the event loop thread; writing and reading file contents may happen in
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -44,7 +46,7 @@ logger = logging.getLogger(__name__)
 MISSING_LOGGED = 10
 
 Kind = Literal["image", "video"]
-ExpiredReason = Literal["retention", "evicted", "missing"]
+ExpiredReason = Literal["retention", "evicted", "missing", "deleted"]
 
 # Handle prefix per kind: img_<10 hex> and vid_<10 hex>.
 PREFIXES: dict[Kind, str] = {"image": "img_", "video": "vid_"}
@@ -88,6 +90,8 @@ class StoredMedia:
     # Pixel size of an image; None for a video.
     width: int | None = None
     height: int | None = None
+    # Kept past expires_at and never evicted, until unpinned.
+    pinned: bool = False
 
 
 @dataclass(frozen=True)
@@ -102,19 +106,47 @@ class Provenance:
 
 @dataclass(frozen=True)
 class ResultRow:
-    """A result as list_results shows it, also after its file is gone."""
+    """A result as list_results and the gallery show it, also after its file is gone."""
 
     handle: str
     kind: Kind
+    user_id: str
     chat_id: str | None
     model: str
     prompt: str | None
     created_at: float
     expires_at: float
+    # When the file was deleted and why (ExpiredReason); None while it is kept.
     expired_at: float | None
     expired_reason: str | None
     size: int
     cost: Decimal | None
+    mime_type: str
+    width: int | None
+    height: int | None
+    pinned_at: float | None
+    deleted_by: str | None
+
+    @property
+    def pinned(self) -> bool:
+        return self.pinned_at is not None and self.expired_at is None
+
+    @property
+    def deleted(self) -> bool:
+        return self.expired_reason == "deleted"
+
+    def lapsed(self, now: float) -> bool:
+        """Whether the file is gone, or its time is up and the next sweep deletes it."""
+        return self.expired_at is not None or (not self.pinned and self.expires_at <= now)
+
+
+# The place of one result in the order of the results, for paging.
+_POSITION = "(SELECT created_at, seq FROM result WHERE handle = {handle}{mine})"
+
+_ROW_COLUMNS = (
+    "handle, kind, user_id, chat_id, model, prompt, created_at, expires_at, expired_at, expired_reason, "
+    "size_bytes, cost, mime_type, width, height, pinned_at, deleted_by"
+)
 
 
 WRITE_MARGIN_BYTES = 4096
@@ -126,6 +158,10 @@ class StoreFullError(Exception):
 
 class StoreDirectoryError(Exception):
     """The store directory cannot be used."""
+
+
+# The message of the disk error a new result gets when pinned results hold all the room it needs.
+PINNED_FULL = "pinned results hold the room a new result needs; unpin or delete some of them"
 
 
 class MediaStore:
@@ -202,8 +238,9 @@ class MediaStore:
     ) -> StoredMedia:
         """Store the complete file `temp` (from `temp_file`) as a new result: the file moves into place.
 
-        The oldest results are deleted to make room. StoreFullError only when it is larger than the whole
-        store (an explicit size cap); the free-space reserve never refuses a result. The result is usable at
+        The oldest results that are not pinned are deleted to make room. StoreFullError only when it is
+        larger than the whole store (an explicit size cap); OSError (no space) when pinned results hold the
+        room it needs under that cap. The free-space reserve never refuses a result. The result is usable at
         once; its row is written now, or later when the database is away.
         """
         provenance = provenance or Provenance()
@@ -212,8 +249,9 @@ class MediaStore:
             raise StoreFullError(f"{kind} is larger than the result store")
         handle = await self._new_handle(kind)
         self._expire_now()
-        while self._entries and self._max_bytes and self._bytes + size > self._max_bytes:
-            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
+        while self._max_bytes and self._bytes + size > self._max_bytes:
+            if not self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB"):
+                raise OSError(errno.ENOSPC, f"MEDIA_MCP_STORE_MAX_MB: {PINNED_FULL}")
         self._keep_reserve()
         now = self._clock()
         entry = StoredMedia(
@@ -241,42 +279,57 @@ class MediaStore:
         return entry
 
     def make_room(self, size: int) -> int:
-        """Delete the oldest results until the volume has room for a file of `size` bytes, to write it.
+        """Delete the oldest results that are not pinned until the volume has room for a file of `size`
+        bytes, to write it.
 
         Returns how many results were deleted.
         """
         before = len(self._entries)
         self._expire_now()
         shortfall = size + WRITE_MARGIN_BYTES - shutil.disk_usage(self._dir).free
-        while shortfall > 0 and self._entries:
-            shortfall -= self._entries[next(iter(self._entries))].size
+        while shortfall > 0:
+            oldest = self._oldest_unpinned()
+            if oldest is None:
+                logger.warning("the volume has no room for a new result: %s", PINNED_FULL)
+                break
+            shortfall -= oldest.size
             self._evict_oldest("the volume has no room for a new result")
         return before - len(self._entries)
 
     def _keep_reserve(self) -> None:
-        """Delete the oldest results to bring free space (it already counts the new file) up to the reserve.
+        """Delete the oldest results that are not pinned to bring free space (it already counts the new
+        file) up to the reserve.
 
-        When the reserve is out of reach even with every kept result deleted, nothing more is deleted.
-        The new result is kept either way.
+        When the reserve is out of reach even with every result that is not pinned deleted, nothing more is
+        deleted. The new result is kept either way.
         """
         if not self._min_free_bytes:
             return
         free = shutil.disk_usage(self._dir).free
         shortfall = self._min_free_bytes - free
-        if shortfall > self._bytes:
+        if shortfall > sum(entry.size for entry in self._entries.values() if not entry.pinned):
             logger.warning(
                 "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
-                "cannot restore it",
+                "that are not pinned cannot restore it",
                 free,
                 self._min_free_bytes,
             )
             return
         while shortfall > 0:
-            shortfall -= self._entries[next(iter(self._entries))].size
+            oldest = self._oldest_unpinned()
+            if oldest is None:
+                break
+            shortfall -= oldest.size
             self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
 
-    def _evict_oldest(self, hint: str) -> None:
-        oldest = self._entries[next(iter(self._entries))]
+    def _oldest_unpinned(self) -> StoredMedia | None:
+        return next((entry for entry in self._entries.values() if not entry.pinned), None)
+
+    def _evict_oldest(self, hint: str) -> bool:
+        """Delete the oldest result that is not pinned; False when every result is pinned."""
+        oldest = self._oldest_unpinned()
+        if oldest is None:
+            return False
         logger.warning(
             "result store is full: deleting %s with %d seconds of retention left; %s",
             oldest.handle,
@@ -284,6 +337,7 @@ class MediaStore:
             hint,
         )
         self._drop(oldest.handle, "evicted")
+        return True
 
     # --- reading ---------------------------------------------------------------------------------------
 
@@ -317,58 +371,136 @@ class MediaStore:
         with cls.open(entry) as file:
             return file.read()
 
+    def owned(self, owner: str | None, handle: str) -> StoredMedia | None:
+        """The result behind `handle`, only when it belongs to `owner` (in any chat; None: any user)."""
+        entry = self._live(handle)
+        if entry is None or (owner is not None and entry.scope.user_id != owner):
+            return None
+        return entry
+
     async def find(
         self,
-        user_id: str,
+        owner: str | None,
         *,
         kind: Kind | None = None,
         limit: int = DEFAULT_LIST_LIMIT,
         before: str | None = None,
+        after: str | None = None,
     ) -> list[ResultRow]:
-        """The results of `user_id` (all chats), newest first, after the result `before` when given.
+        """The results of `owner` (all chats; None: every user's, for an admin), newest first.
 
-        Results whose rows are not written yet are not listed. DatabaseUnavailable when it is away.
+        `before` lists those older than that result, `after` those newer (the page before). Results whose
+        rows are not written yet are not listed. DatabaseUnavailable when it is away.
         """
         limit = max(1, min(limit, MAX_LIST_LIMIT))
+        values = {"owner": owner, "kind": kind, "before": before, "after": after, "limit": limit}
+        mine = "" if owner is None else " AND user_id = %(owner)s"
+        where = "TRUE" + mine
+        if kind is not None:
+            where += " AND kind = %(kind)s"
+        # A handle of another owner (or none) matches no row, so the page is empty.
+        if before is not None:
+            where += " AND (created_at, seq) < " + _POSITION.format(handle="%(before)s", mine=mine)
+        if after is not None:
+            where += " AND (created_at, seq) > " + _POSITION.format(handle="%(after)s", mine=mine)
+        order = "ASC" if after is not None and before is None else "DESC"
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                "SELECT handle, kind, chat_id, model, prompt, created_at, expires_at, expired_at, "
-                "expired_reason, size_bytes, cost FROM result "
-                "WHERE user_id = %(user)s AND (%(kind)s::text IS NULL OR kind = %(kind)s) "
-                "AND (%(before)s::text IS NULL OR (created_at, seq) < "
-                "(SELECT created_at, seq FROM result WHERE handle = %(before)s AND user_id = %(user)s)) "
-                "ORDER BY created_at DESC, seq DESC LIMIT %(limit)s",
-                {"user": user_id, "kind": kind, "before": before, "limit": limit},
+                f"SELECT {_ROW_COLUMNS} FROM result WHERE {where} "  # noqa: S608 - constant fragments
+                f"ORDER BY created_at {order}, seq {order} LIMIT %(limit)s",
+                values,
             )
-            rows = await cursor.fetchall()
-        return [
-            ResultRow(
-                handle=handle,
-                kind=row_kind,
-                chat_id=chat_id,
-                model=model,
-                prompt=prompt,
-                created_at=created_at.timestamp(),
-                expires_at=expires_at.timestamp(),
-                expired_at=epoch(expired_at),
-                expired_reason=reason,
-                size=size,
-                cost=cost,
+            rows = [_row_of(row) for row in await cursor.fetchall()]
+        return rows[::-1] if order == "ASC" else rows
+
+    async def row(self, owner: str | None, handle: str) -> ResultRow | None:
+        """The row of the result `handle` when it belongs to `owner` (None: any user). DatabaseUnavailable
+        when the database is away."""
+        mine = "" if owner is None else " AND user_id = %(owner)s"
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                f"SELECT {_ROW_COLUMNS} FROM result WHERE handle = %(handle)s{mine}",  # noqa: S608
+                {"handle": handle, "owner": owner},
             )
-            for (
-                handle,
-                row_kind,
-                chat_id,
-                model,
-                prompt,
-                created_at,
-                expires_at,
-                expired_at,
-                reason,
-                size,
-                cost,
-            ) in rows
-        ]
+            row = await cursor.fetchone()
+        return None if row is None else _row_of(row)
+
+    # --- pins and deletes ------------------------------------------------------------------------------
+
+    async def pin(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
+        """Keep the result `handle` of `owner` (None: any user) past its expiry and out of eviction, until
+        it is unpinned. `by` is who pins it.
+
+        None when it is not kept (expired, deleted, another user's). DatabaseUnavailable when the pin cannot
+        be written, and then nothing changed.
+        """
+        return await self._set_pin(owner, handle, by=by, pinned=True)
+
+    async def unpin(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
+        """Return the result `handle` of `owner` to its original expiry: when that is past, the next sweep
+        deletes it. None when it is not kept. DatabaseUnavailable when it cannot be written."""
+        return await self._set_pin(owner, handle, by=by, pinned=False)
+
+    async def _set_pin(self, owner: str | None, handle: str, *, by: str, pinned: bool) -> StoredMedia | None:
+        entry = self.owned(owner, handle)
+        if entry is None:
+            return None
+        if entry.pinned == pinned:
+            return entry
+        await self._recorded(handle)
+        # Changed in memory first, so that nothing evicts it while the row is written.
+        self._entries[handle] = changed = replace(entry, pinned=pinned)
+        try:
+            async with self._db.connection() as connection:
+                cursor = await connection.execute(
+                    "UPDATE result SET pinned_at = %s, pinned_by = %s "
+                    "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING handle",
+                    (
+                        utc(self._clock()) if pinned else None,
+                        by if pinned else None,
+                        handle,
+                        entry.scope.user_id,
+                    ),
+                )
+                written = await cursor.fetchone() is not None
+        except BaseException:
+            if self._entries.get(handle) == changed:
+                self._entries[handle] = entry
+            raise
+        if not written:  # marked expired meanwhile
+            if self._entries.get(handle) == changed:
+                self._forget(handle)
+            return None
+        logger.info("%s %s", "pinned" if pinned else "unpinned", handle)
+        return changed
+
+    async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
+        """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark
+        its row deleted by `by`; the row stays for the history. None when it is not kept.
+        DatabaseUnavailable when the row cannot be written, and then nothing is deleted."""
+        entry = self.owned(owner, handle)
+        if entry is None:
+            return None
+        await self._recorded(handle)
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "UPDATE result SET expired_at = %s, expired_reason = 'deleted', deleted_by = %s, "
+                "pinned_at = NULL, pinned_by = NULL "
+                "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING handle",
+                (utc(self._clock()), by, handle, entry.scope.user_id),
+            )
+            written = await cursor.fetchone() is not None
+        if handle in self._entries:
+            self._forget(handle)
+        if not written:  # evicted or expired meanwhile
+            return None
+        logger.info("deleted %s", handle)
+        return entry
+
+    async def _recorded(self, handle: str) -> None:
+        """Write the result's row if it still waits for the database; DatabaseUnavailable when it cannot."""
+        if handle in self._unrecorded and not await self.flush():
+            raise DatabaseUnavailable()
 
     def link_key(self) -> bytes:
         """The key that signs download links, made on first use and kept in the store directory.
@@ -410,7 +542,7 @@ class MediaStore:
     def _expire_now(self) -> None:
         now = self._clock()
         for handle, entry in list(self._entries.items()):
-            if entry.expires_at <= now:
+            if entry.expires_at <= now and not entry.pinned:
                 self._drop(handle, "retention")
 
     async def flush(self) -> bool:
@@ -467,7 +599,7 @@ class MediaStore:
         entry = self._entries.get(handle)
         if entry is None:
             return None
-        if entry.expires_at <= self._clock():
+        if entry.expires_at <= self._clock() and not entry.pinned:
             self._drop(handle, "retention")
             return None
         return entry
@@ -479,12 +611,16 @@ class MediaStore:
 
     def _drop(self, handle: str, reason: ExpiredReason) -> None:
         """Forget a result, delete its file and note that its row is to be marked expired."""
+        self._forget(handle)
+        self._marks[handle] = (reason, self._clock())
+
+    def _forget(self, handle: str) -> None:
+        """Forget a result and delete its file."""
         entry = self._entries.pop(handle)
         self._bytes -= entry.size
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
         self._remove(handle)
-        self._marks[handle] = (reason, self._clock())
 
     async def _new_handle(self, kind: Kind) -> str:
         while True:
@@ -554,7 +690,7 @@ class MediaStore:
         async with self._db.connection() as connection:
             cursor = await connection.execute(
                 "SELECT handle, kind, user_id, chat_id, model, size_bytes, file_name, mime_type, width, "
-                "height, created_at, expires_at FROM result WHERE expired_at IS NULL ORDER BY seq"
+                "height, created_at, expires_at, pinned_at FROM result WHERE expired_at IS NULL ORDER BY seq"
             )
             rows = await cursor.fetchall()
         live: set[str] = set()
@@ -563,7 +699,7 @@ class MediaStore:
             entry = _entry_of(self._dir, row)
             # A TTL lowered since the result was made applies to it too.
             entry = replace(entry, expires_at=min(entry.expires_at, entry.created_at + self._ttl))
-            if entry.expires_at <= now:
+            if entry.expires_at <= now and not entry.pinned:
                 self._remove(entry.handle)
                 self._marks[entry.handle] = ("retention", now)
             elif not _complete(entry):
@@ -585,9 +721,11 @@ class MediaStore:
         for name in names:
             if _HANDLE.fullmatch(name) and name not in live and name not in self._unrecorded:
                 self._remove(name)
-        # A byte limit lowered since the results were made applies to them too.
-        while self._entries and self._max_bytes and self._bytes > self._max_bytes:
-            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
+        # A byte limit lowered since the results were made applies to them too (pins stay).
+        while self._max_bytes and self._bytes > self._max_bytes:
+            if not self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB"):
+                logger.warning("MEDIA_MCP_STORE_MAX_MB: %s", PINNED_FULL)
+                break
         await self.flush()
         if self._entries:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)
@@ -670,6 +808,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         height,
         created,
         expires,
+        pinned_at,
     ) = row
     return StoredMedia(
         handle=handle,
@@ -683,6 +822,48 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         expires_at=expires.timestamp(),
         width=width,
         height=height,
+        pinned=pinned_at is not None,
+    )
+
+
+def _row_of(row: Any) -> ResultRow:
+    (
+        handle,
+        kind,
+        user_id,
+        chat_id,
+        model,
+        prompt,
+        created_at,
+        expires_at,
+        expired_at,
+        reason,
+        size,
+        cost,
+        mime_type,
+        width,
+        height,
+        pinned_at,
+        deleted_by,
+    ) = row
+    return ResultRow(
+        handle=handle,
+        kind=kind,
+        user_id=user_id,
+        chat_id=chat_id,
+        model=model,
+        prompt=prompt,
+        created_at=created_at.timestamp(),
+        expires_at=expires_at.timestamp(),
+        expired_at=epoch(expired_at),
+        expired_reason=reason,
+        size=size,
+        cost=cost,
+        mime_type=mime_type,
+        width=width,
+        height=height,
+        pinned_at=epoch(pinned_at),
+        deleted_by=deleted_by,
     )
 
 

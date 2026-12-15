@@ -90,6 +90,8 @@ class Settings:
     # store_dir when unset)
     public_url: str | None = None
     link_signing_key: str | None = field(default=None, repr=False)
+    # How long a user's gallery link (signed with the same key) works
+    gallery_link_days: float = 30.0
 
     # Server
     port: int = 8000
@@ -152,6 +154,7 @@ class Settings:
             ),
             public_url=reader.url("PUBLIC_URL"),
             link_signing_key=reader.text("LINK_SIGNING_KEY"),
+            gallery_link_days=reader.number("GALLERY_LINK_DAYS", 30.0),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )

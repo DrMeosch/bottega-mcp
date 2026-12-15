@@ -53,6 +53,8 @@ def test_required_settings(name):
         ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
         ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
         ("MEDIA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
+        ("MEDIA_MCP_GALLERY_LINK_DAYS", "0.5"),
+        ("MEDIA_MCP_GALLERY_LINK_DAYS", "never"),
     ],
 )
 def test_invalid_values(name, value):
@@ -104,6 +106,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_PREVIEW_MAX_KB": "256",
         "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
         "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
+        "MEDIA_MCP_GALLERY_LINK_DAYS": "7",
         "MEDIA_MCP_PORT": "9000",
         "MEDIA_MCP_LOG_LEVEL": "debug",
         "MEDIA_MCP_JOB_WAIT_SECONDS": "45",
@@ -126,6 +129,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.preview_max_bytes == 256 * 1024
     assert settings.public_url == "https://media.example.org"
     assert settings.link_signing_key == "dummy-link-signing-key-of-32-chars"
+    assert settings.gallery_link_days == 7
     assert settings.port == 9000
     assert settings.log_level == "DEBUG"
     readme = (ROOT / "README.md").read_text()

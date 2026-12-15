@@ -32,7 +32,8 @@ A result is one line of text and no image:
 Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
 ```
 
-- The video is not shown in the chat by itself: give the link to the user as a markdown link, copied exactly. It is signed, so any change breaks it. It plays the video in the browser and expires with the result (after 7 days by default), so the user should download a video they want to keep.
+- The video is not shown in the chat by itself: give the link to the user as a markdown link, copied exactly. It is signed, so any change breaks it. It plays the video in the browser and expires with the result (after 7 days by default), so the user should download or pin a video they want to keep.
+- When the line ends with "Gallery of all your results:" and a link, that is the user's personal gallery, where the user can also watch and download the video. A video the user wants to keep past its expiry can be pinned with `pin_result` (the `media-jobs` skill).
 - The handle (`vid_...`) names the video. It cannot be passed to the image tools or as `image`, and `last` keeps meaning the last image, even after a video.
 - A note in parentheses ("fallback after ... failed: ...") means the first model failed and the fallback model made the video; the result is still good to use.
 

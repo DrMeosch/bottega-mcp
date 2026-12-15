@@ -40,8 +40,11 @@ def main() -> int:
         "list_jobs",
         "delete_jobs",
         "list_results",
+        "pin_result",
+        "unpin_result",
     }
-    check("tools/list", expected <= set(names) <= expected | {"generate_video"}, ", ".join(names))
+    optional = {"generate_video", "gallery_link"}
+    check("tools/list", expected <= set(names) <= expected | optional, ", ".join(names))
 
     generated = client.call("generate_image", prompt="a lighthouse at dusk", aspect="16:9")
     check("generate_image", not generated.is_error and len(generated.images) == 1, generated.text)

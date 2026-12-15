@@ -1,6 +1,6 @@
 ---
 name: media-jobs
-description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs or list_results tools of the media MCP server are available.
+description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), asks for the gallery of all their results, asks to keep (pin) or unpin a result, or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs, list_results, gallery_link, pin_result or unpin_result tools of the media MCP server are available.
 ---
 
 # Jobs and earlier results of the media tools
@@ -27,7 +27,13 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 
 ## Earlier results
 
-`list_results` lists the user's images and videos, newest first, from every chat: the handle, kind, model, the start of the prompt, when it was made and when it expires, and a link while the file is kept. Use it when the user refers to an earlier result ("the video from yesterday"). `kind` limits it to images or videos; `limit` sets how many (20 by default); for the next page pass the last handle of the page as `before`. A result that expired stays listed, marked expired and without a link: it cannot be shown or edited any more, so offer to make it again.
+`list_results` lists the user's images and videos, newest first, from every chat: the handle, kind, model, the start of the prompt, when it was made and when it expires, and a link while the file is kept. Use it when the user refers to an earlier result ("the video from yesterday"). `kind` limits it to images or videos; `limit` sets how many (20 by default); for the next page pass the last handle of the page as `before`. A result that expired or was deleted stays listed, marked expired (and deleted) and without a link: it cannot be shown or edited any more, so offer to make it again.
+
+## Gallery and pins
+
+When the server has a public URL, every answer that names a result ends with "Gallery of all your results:" and a link. The gallery is a personal web page with all of the user's images and videos, where they can watch, download, pin and delete them, also when the chat is not available. Give that link, copied exactly, when the user asks for their results or the gallery. `gallery_link` gives a fresh link, for example when the user says theirs expired. The link is personal: tell the user not to share it.
+
+`pin_result` with a `handle` keeps that result past its expiry, until it is unpinned or deleted; use it only when the user asks to keep a result. `unpin_result` gives it its original expiry back: when that time has passed, the result is deleted within a minute. `list_results` shows which results are pinned.
 
 A handle from another chat can be shown with its link, but `edit_image` and `generate_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it.
 
