@@ -44,8 +44,6 @@ VIDEO_FAILED = frozenset({"failed", "cancelled", "canceled", "expired"})
 # is tried again (MAX_VIDEO_TRIES times in a row in total) instead of giving up on the job.
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_VIDEO_TRIES = 3
-# How often a download that hits a full disk is started again after room was made.
-MAX_ROOM_TRIES = 12
 ROOM_STEP_BYTES = 1024 * 1024
 # Bytes at the start of a video that are enough to recognise its type.
 VIDEO_HEAD_BYTES = 12
@@ -188,14 +186,14 @@ class Gateway:
     async def _download(self, path: str, destination: Path, make_room: Callable[[int], bool]) -> Video:
         """Stream the video into `destination`; after a full disk, make room and start again."""
         received = [0]
-        attempt = 0
+        furthest = -1
         while True:
             try:
                 return await self._stream(path, destination, received, make_room)
             except OSError as exc:
-                attempt += 1
-                if exc.errno != errno.ENOSPC or attempt >= MAX_ROOM_TRIES:
+                if exc.errno != errno.ENOSPC or received[0] <= furthest:
                     raise
+                furthest = received[0]
                 with contextlib.suppress(OSError):
                     os.truncate(destination, 0)
                 if not make_room(2 * received[0] + ROOM_STEP_BYTES):
