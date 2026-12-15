@@ -27,10 +27,12 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 
 ## Earlier results
 
-`list_results` lists the user's images and videos, newest first, from every chat: the handle, kind, model, the start of the prompt, when it was made and when it expires, and a link while the file is kept. Use it when the user refers to an earlier result ("the video from yesterday"). `kind` limits it to images or videos; `limit` sets how many (20 by default); for the next page pass the last handle of the page as `before`. A result that expired stays listed, marked expired and without a link: it cannot be shown or edited any more, so offer to make it again.
+`list_results` lists the user's images and videos, newest first, from every chat: the handle, kind, model, the start of the prompt, when it was made and when it expires, what the gateway reported it cost (`null` when it did not say), and a link while the file is kept. Use it when the user refers to an earlier result ("the video from yesterday"). `kind` limits it to images or videos; `limit` sets how many (20 by default); for the next page pass the last handle of the page as `before`. A result that expired stays listed, marked expired and without a link: it cannot be shown or edited any more, so offer to make it again.
 
 A handle from another chat can be shown with its link, but `edit_image` and `generate_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it.
 
 ## The job list
 
 `list_jobs` lists the user's jobs, newest first, with their state (`running`, `succeeded`, `failed`, `cancelled`), result handle or error. `state` limits it to one state, and `before` (the last job id of a page) gives the next page. `delete_jobs` removes finished jobs from the list, named by `job_ids` or all those that ended longer ago than `finished_older_than_hours`; it never deletes a running job or a result.
+
+Leave the `user` argument of `list_results`, `list_jobs` and `delete_jobs` out: it is for the server's admin clients, and naming another user is refused.

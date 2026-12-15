@@ -16,6 +16,10 @@ mask-capable model, and fall back to a second model when the first one fails.
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
   Open WebUI API keys (`sk-...`) are not.
+- REST: every tool is also `POST /api/v1/tools/<tool>`, described by `/openapi.json` and browsable at
+  `/docs`, for scripts, other services, or Open WebUI's OpenAPI tool servers, and to reach the results when
+  Open WebUI is down. It takes client tokens of this server (off until one is configured; see "REST API").
+- Operations: `/healthz`, `/readyz` (database and gateway, each reported) and Prometheus `/metrics`.
 - State: a PostgreSQL database (`MEDIA_MCP_DATABASE_URL`) plus a directory of files. Each result (image or
   video) is a file in `MEDIA_MCP_STORE_DIR` for a limited time and a row in the database for good: owner,
   chat, model, prompt, size, times and cost. Every tool call is a job, also a row. Results, their handles,
@@ -81,11 +85,13 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 |---|---|
 | `check_job(job_id, wait_seconds?)` | The state of the job. A finished job answers with the result exactly as the tool would have (the image shown, the video link), after a status line; a failed job with the tool's error. Waits up to `wait_seconds` (default 20, at most 60) for a running job. |
 | `cancel_job(job_id)` | Stops a running job and marks it cancelled. Says so when the gateway had already started a video, which it may bill. |
-| `list_jobs(state?, limit?, before?)` | The caller's jobs, newest first, as JSON; `before` takes the last job id of a page (`next_before`). |
-| `delete_jobs(job_ids?, finished_older_than_hours?)` | Deletes finished jobs (never running ones, never results). |
-| `list_results(kind?, limit?, before?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
+| `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
+| `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
+| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 
-Every user sees only their own jobs and results; another user's id is answered like an unknown one.
+Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
+admin client token of the REST routes reaches every user's, or one user's with `user` (see "Client tokens
+and roles"); for anyone else, `user` naming another user is refused.
 
 A video job records the gateway's video id as soon as the gateway returns it. When the server restarts
 while a video is being made, it picks the job up again at startup: it checks the gateway job and downloads
@@ -212,6 +218,127 @@ started twice for one model.
    `/images/...` as it is; with a path (`https://chat.example.org/media`) it forwards
    `/media/images/...` as `/images/...`. The address does not need to be reachable from the internet.
 
+## REST API
+
+Every tool of the MCP endpoint is also a REST route, from the same definition: the same arguments, the same
+checks, the same answers and the same error texts. A tool added to the server gets its route and its entry in
+the OpenAPI document with it.
+
+```sh
+curl -sS http://media-mcp:8000/api/v1/tools/list_results \
+  -H "Authorization: Bearer $MEDIA_MCP_PERSONAL_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"kind": "video", "limit": 5}'
+```
+
+- `POST /api/v1/tools/<tool>` takes the tool's arguments as a JSON object (an empty body is `{}`) and
+  answers `200` with:
+  - `content`: what the MCP tool answers, as blocks: `{"type": "text", "text": ...}`, and
+    `{"type": "image", "mime_type": ..., "data": "data:<type>;base64,..."}` for the image (or its preview)
+    shown in a chat;
+  - `result`: the image or video the answer carries, or `null`: `handle`, `kind`, `model`, `mime_type`,
+    `width`, `height`, `size_bytes`, `cost` (what the gateway reported the call cost; `null` when it did
+    not say), `link` (a signed download link; `null` without `MEDIA_MCP_PUBLIC_URL`), `created_at`,
+    `expires_at`, `job_id`. A video, however large, comes back as its link, never as its bytes;
+  - `job`: the job the call ran as (`job_id`, `tool`, `state`), or `null`;
+  - `data`: the page of `list_results` and `list_jobs`, or what `delete_jobs` deleted, or `null`.
+- Errors answer `{"error": <the text MCP answers>}` with a status: `400` invalid arguments or a request
+  the tool refuses, `401` no valid client token or an invalid `X-OpenWebUI-User-Jwt`, `403` a call that
+  acts for no user, or names another user's items without an admin token, `404` an unknown tool, job or
+  handle, `413` an input too large, `429` the gateway's rate limit, `500` an unexpected error, `502` the
+  gateway (or Open WebUI) failed, `503` the database is not available, `504` the gateway timed out, `507`
+  the result could not be stored.
+- A long call is answered when it ends, like over MCP: pass `"background": true` to get a job id at once,
+  then `check_job`. After `MEDIA_MCP_JOB_WAIT_SECONDS` a call answers with its job id anyway.
+- Images are referenced by handle (`img_...`) or `last`. Open WebUI file URLs can only be read through the
+  MCP endpoint, which has the user's Open WebUI session. Handles and `last` are scoped to the user and the
+  `X-OpenWebUI-Chat-Id` header, as over MCP: a REST call without that header works with the results made
+  without one.
+
+### OpenAPI and `/docs`
+
+`GET /openapi.json` is an OpenAPI 3.1 document of the tool routes, generated from the tools: one `POST`
+operation per tool, its `operationId` the tool's name, its request body the tool's argument schema, and
+bearer authentication. `GET /docs` shows it with Swagger UI, served from this server (no CDN; strict
+content security policy). Both answer without a token.
+
+### Client tokens and roles
+
+REST calls take a client token of this server, `Authorization: Bearer <token>`, from one of three lists.
+Each is a comma list of named entries; a name is 1 to 64 letters, digits, `.`, `_` or `-`, and a token at
+least 16 characters without spaces, commas or colons (for example `openssl rand -hex 32`). All three are
+empty by default, and then REST is off: the tool routes answer 401, and only `/healthz`, `/readyz`,
+`/metrics`, `/openapi.json` and `/docs` answer.
+
+| Variable | Entries | Role |
+|---|---|---|
+| `MEDIA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
+| `MEDIA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
+| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job` and `cancel_job` reach every user's results and jobs, and their items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, it needs the forwarded user header, like a service token. |
+
+The server refuses to start, naming the variables and entry names (never a token), when an entry is
+malformed, a name is used twice in one list, or a token is given twice, also in two lists: every client
+gets a token of its own, in one role. Tokens are compared in constant time and never logged; a call is
+logged with its tool, the client's role and entry name (`service:openwebui`), and its status. Every result
+and job row records that client (`caller`: `openwebui` for the MCP endpoint, else `service:<name>`,
+`user:<name>` or `admin:<name>`), besides the user it was made for. The `user` argument is refused (403)
+for anyone but an admin token naming another user. The Open WebUI role in the forwarded JWT does not make a
+caller an admin; only an admin token does.
+
+### The forwarded user: `X-OpenWebUI-User-Jwt`
+
+Open WebUI forwards the signed-in user to tool servers as a signed JWT when it runs with
+`ENABLE_FORWARD_USER_INFO_HEADERS=true` and `FORWARD_USER_INFO_HEADER_JWT_SECRET` set. Set
+`MEDIA_MCP_OPENWEBUI_JWT_SECRET` to the same secret. A service or admin token call with that header acts for
+the user in its `sub` claim (Open WebUI's user id). The JWT must be HS256, signed with that secret, and
+not expired (`exp` is required; Open WebUI gives it 5 minutes); otherwise the call is refused (401), as it is
+when the header comes but `MEDIA_MCP_OPENWEBUI_JWT_SECRET` is not set. A personal token ignores the header.
+The MCP endpoint does not use the header: it keeps checking the user's own Open WebUI session.
+
+### Open WebUI as an OpenAPI tool server
+
+The MCP connection (see "Open WebUI setup") is the usual way. To use the REST routes instead, or as a second
+way in while the MCP connection has trouble:
+
+1. Add a service token: `MEDIA_MCP_TOKENS=openwebui:<token>`, and `MEDIA_MCP_OPENWEBUI_JWT_SECRET=<secret>`.
+2. In Open WebUI set `ENABLE_FORWARD_USER_INFO_HEADERS=true` and
+   `FORWARD_USER_INFO_HEADER_JWT_SECRET=<the same secret>`.
+3. Add a tool server: type **OpenAPI**, URL `http://media-mcp:8000`, path `openapi.json`, auth **Bearer**
+   with the service token.
+
+Each call then carries the user, and the results are theirs, the same as over MCP.
+
+### Metrics
+
+`GET /metrics` serves Prometheus metrics:
+
+- `media_mcp_tool_calls_total{tool, surface, outcome}`: calls since the start, by tool, `mcp` or `rest`,
+  and outcome (`ok` or the error kind: `invalid`, `forbidden`, `not_found`, `gateway`, ...);
+- `media_mcp_tool_call_duration_seconds{tool}`: a histogram of how long calls took;
+- `media_mcp_jobs{state}`: the jobs in the database by state;
+- `media_mcp_spend_total{tool, model}`: what the gateway reported the results cost, summed over every
+  result in the database (in the gateway's currency; LiteLLM reports US dollars);
+- `media_mcp_database_up`: whether the database answered this scrape.
+
+The jobs and the spend come from the database, so they survive a restart; the call counters start again
+at zero, which Prometheus handles. No label holds a user, a token name, a prompt or a handle. A scrape needs
+a client token (any role), except from a local address (loopback or a private network) that reaches the
+server directly: a request with `Forwarded`, `X-Real-IP` or `X-Forwarded-*` headers came through a proxy
+and needs a token. Do not route `/metrics` through a public reverse proxy without a token.
+
+### Readiness
+
+`GET /readyz` answers 200 when the server is ready, else 503, and reports each check:
+
+```json
+{"status": "ready", "server": {"ok": true}, "database": {"ok": true}, "gateway": {"ok": true}}
+```
+
+`server` is false until the database is migrated and the results are loaded; `database` is whether the
+database answers now; `gateway` whether the gateway answers its model list (`GET <gateway>/models`, which
+costs nothing; asked at most every 20 seconds) and takes the key, with a `detail` when not. The image's
+health check (`python -m media_mcp.healthcheck`) reads the server and database checks only: a gateway that
+is down makes the calls fail with a clear error, and restarting this server would not help.
+
 ## Database
 
 The server keeps its results index and its jobs in PostgreSQL (version 13 or later). Create a role and a
@@ -264,8 +391,8 @@ docker run -d --name media-mcp --network <open-webui-network> \
 [`examples/media-mcp.env`](examples/media-mcp.env) is an example configuration. The image runs as a
 non-root user and listens on port 8000. `GET /healthz` answers 200 while the process serves HTTP
 (liveness); `GET /readyz` answers 200 once the database is migrated and the results are loaded, while the
-database answers, and 503 otherwise (readiness). The image's health check asks `/readyz`, with a start
-period of 90 seconds so that a database that starts after the server, or a slow first migration, does not
+database and the gateway answer, and 503 otherwise (readiness; see "Readiness"). The image's health check
+asks `/readyz` for the server and the database, with a start period of 90 seconds so that a database that starts after the server, or a slow first migration, does not
 mark it unhealthy. Give the container a stop grace period (Docker: `stop_grace_period`, 10 seconds by
 default) longer than `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS`.
 
@@ -334,6 +461,10 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |
 | `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
+| `MEDIA_MCP_TOKENS` | none | Service client tokens for the REST routes, `name:token,...` (see "Client tokens and roles"). |
+| `MEDIA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |
+| `MEDIA_MCP_ADMIN_TOKENS` | none | Admin client tokens, which reach every user's results and jobs, `name:token,...`. |
+| `MEDIA_MCP_OPENWEBUI_JWT_SECRET` | none | Secret (at least 16 characters) of the `X-OpenWebUI-User-Jwt` header: Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -349,17 +480,24 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). The token is used
   only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
   anywhere else, never logs it and keeps no copy of it.
+- **REST client tokens are bearer secrets.** Keep `MEDIA_MCP_TOKENS`, `MEDIA_MCP_USER_TOKENS`,
+  `MEDIA_MCP_ADMIN_TOKENS` and `MEDIA_MCP_OPENWEBUI_JWT_SECRET` in your secret store. A service token
+  together with the JWT secret can act for any user, and an admin token reaches every user's results and
+  jobs (and can delete jobs), so give them only to the services and people that need them. Remove an entry
+  and restart to revoke a token.
 - **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
   If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
   proxy (it serves the download links of both images and videos, with byte ranges so that browsers can
-  seek in a video). That address does not need to be reachable from the internet.
+  seek in a video). That address does not need to be reachable from the internet. To reach the REST
+  routes from elsewhere, for example while Open WebUI is down, route `/api/v1/tools/` (and, if wanted,
+  `/openapi.json` and `/docs`) through the proxy too, over HTTPS: every call needs a client token.
 - **Download links are bearer links.** Anyone with a link can download that image or video until it
   expires (at most `MEDIA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
   be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them. Jobs and the
   result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs` and `list_results`
-  reach only the caller's own.
+  reach only the caller's own, except for an admin client token (see "Client tokens and roles").
 - **What is kept, and for how long.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with the link
   signing key, all readable by the server's user only. They are bounded by the free-space reserve (and an
   optional size cap), kept on disk for the retention period (7 days by default), also across a restart,
@@ -371,7 +509,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   and delete old rows with SQL if your retention rules require it. No image or video data and no token is
   stored in the database. Anyone who can read the store directory can read the results and make download
   links, so keep its volume private to the server.
-  Logs record the tool, model, outcome and duration, never prompts, images, videos or tokens.
+  Logs record the tool, model, outcome and duration, never prompts, images, videos, tokens or forwarded
+  JWTs.
 - **Gateway errors** are passed to the chat shortened, except authentication errors, which are not
   echoed because some gateways quote part of the key.
 

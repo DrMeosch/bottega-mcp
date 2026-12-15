@@ -154,3 +154,32 @@ def closed_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+@pytest.mark.anyio
+async def test_the_caller_migration_keeps_earlier_rows_and_names_their_tool(database_url, monkeypatch):
+    first, *later = migration_files()
+    monkeypatch.setattr(database, "migration_files", lambda: [first])
+    await prepare(database_url)
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            "INSERT INTO job (id, user_id, tool, arguments, state, created_at, heartbeat_at) "
+            "VALUES ('job_1', 'u', 'edit_image', '{}', 'succeeded', now(), now())"
+        )
+        connection.execute(
+            "INSERT INTO result (handle, kind, user_id, model, size_bytes, file_name, mime_type, created_at, "
+            "expires_at, cost, job_id) VALUES "
+            "('img_0000000001', 'image', 'u', 'm', 1, 'f', 'image/png', now(), now(), 0.5, 'job_1'), "
+            "('img_0000000002', 'image', 'u', 'm', 1, 'f', 'image/png', now(), now(), NULL, NULL)"
+        )
+    monkeypatch.setattr(database, "migration_files", lambda: [first, *later])
+    await prepare(database_url)
+    with psycopg.connect(database_url) as connection:
+        rows = connection.execute("SELECT handle, tool, caller, cost FROM result ORDER BY handle").fetchall()
+        [job] = connection.execute("SELECT caller, error_kind FROM job").fetchall()
+    assert [(handle, tool, caller) for handle, tool, caller, _ in rows] == [
+        ("img_0000000001", "edit_image", None),
+        ("img_0000000002", None, None),
+    ]
+    assert float(rows[0][3]) == 0.5
+    assert job == (None, None)

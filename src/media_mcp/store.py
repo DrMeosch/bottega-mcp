@@ -2,10 +2,10 @@
 
 Each result is a file in the store directory, readable by the server's user only, named by its handle,
 and a row of the table `result` (owner, chat, kind, model, prompt, size, file, type, creation, expiry,
-cost). Memory holds an index of the rows whose files exist, rebuilt from the database at startup. A
-result expires after a TTL, and the oldest results are evicted when a configured byte limit or the
-free-space reserve would be crossed: their files are deleted and their rows marked expired, never
-deleted, so that the history stays.
+cost, tool, calling client). Memory holds an index of the rows whose files exist, rebuilt from the
+database at startup. A result expires after a TTL, and the oldest results are evicted when a configured
+byte limit or the free-space reserve would be crossed: their files are deleted and their rows marked
+expired, never deleted, so that the history stays.
 A handle only resolves inside the scope that created it.
 
 A result is written in this order: its content goes to a temporary file, which is renamed into place,
@@ -88,16 +88,21 @@ class StoredMedia:
     # Pixel size of an image; None for a video.
     width: int | None = None
     height: int | None = None
+    # What the gateway reported the call cost (None when it did not say).
+    cost: Decimal | None = None
 
 
 @dataclass(frozen=True)
 class Provenance:
-    """What made a result, kept in its row only: the prompt, the job, the cost and the gateway's video id."""
+    """What made a result, kept in its row: the prompt, the job, the cost, the gateway's video id, the tool,
+    and the client the call came through (`caller`)."""
 
     prompt: str | None = None
     job_id: str | None = None
     cost: Decimal | None = None
     gateway_video_id: str | None = None
+    tool: str | None = None
+    caller: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,7 @@ class ResultRow:
 
     handle: str
     kind: Kind
+    user_id: str
     chat_id: str | None
     model: str
     prompt: str | None
@@ -115,6 +121,8 @@ class ResultRow:
     expired_reason: str | None
     size: int
     cost: Decimal | None
+    tool: str | None = None
+    caller: str | None = None
 
 
 WRITE_MARGIN_BYTES = 4096
@@ -228,6 +236,7 @@ class MediaStore:
             expires_at=now + self._ttl,
             width=width,
             height=height,
+            cost=provenance.cost,
         )
         os.rename(temp, entry.path)
         try:
@@ -319,24 +328,27 @@ class MediaStore:
 
     async def find(
         self,
-        user_id: str,
+        user_id: str | None,
         *,
         kind: Kind | None = None,
         limit: int = DEFAULT_LIST_LIMIT,
         before: str | None = None,
     ) -> list[ResultRow]:
-        """The results of `user_id` (all chats), newest first, after the result `before` when given.
+        """The results of `user_id` (all chats; None: of every user), newest first, after the result
+        `before` when given.
 
         Results whose rows are not written yet are not listed. DatabaseUnavailable when it is away.
         """
         limit = max(1, min(limit, MAX_LIST_LIMIT))
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                "SELECT handle, kind, chat_id, model, prompt, created_at, expires_at, expired_at, "
-                "expired_reason, size_bytes, cost FROM result "
-                "WHERE user_id = %(user)s AND (%(kind)s::text IS NULL OR kind = %(kind)s) "
+                "SELECT handle, kind, user_id, chat_id, model, prompt, created_at, expires_at, expired_at, "
+                "expired_reason, size_bytes, cost, tool, caller FROM result "
+                "WHERE (%(user)s::text IS NULL OR user_id = %(user)s) "
+                "AND (%(kind)s::text IS NULL OR kind = %(kind)s) "
                 "AND (%(before)s::text IS NULL OR (created_at, seq) < "
-                "(SELECT created_at, seq FROM result WHERE handle = %(before)s AND user_id = %(user)s)) "
+                "(SELECT created_at, seq FROM result WHERE handle = %(before)s "
+                "AND (%(user)s::text IS NULL OR user_id = %(user)s))) "
                 "ORDER BY created_at DESC, seq DESC LIMIT %(limit)s",
                 {"user": user_id, "kind": kind, "before": before, "limit": limit},
             )
@@ -345,6 +357,7 @@ class MediaStore:
             ResultRow(
                 handle=handle,
                 kind=row_kind,
+                user_id=owner,
                 chat_id=chat_id,
                 model=model,
                 prompt=prompt,
@@ -354,10 +367,13 @@ class MediaStore:
                 expired_reason=reason,
                 size=size,
                 cost=cost,
+                tool=tool,
+                caller=caller,
             )
             for (
                 handle,
                 row_kind,
+                owner,
                 chat_id,
                 model,
                 prompt,
@@ -367,8 +383,31 @@ class MediaStore:
                 reason,
                 size,
                 cost,
+                tool,
+                caller,
             ) in rows
         ]
+
+    async def costs(self, handles: list[str]) -> dict[str, Decimal | None]:
+        """What the gateway reported each of these results cost (None: it did not say). A handle without a
+        row is left out. DatabaseUnavailable when the database is away."""
+        if not handles:
+            return {}
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT handle, cost FROM result WHERE handle = ANY(%s)", (handles,)
+            )
+            return {handle: cost for handle, cost in await cursor.fetchall()}
+
+    async def spend(self) -> list[tuple[str, str, Decimal]]:
+        """What the gateway reported all results cost together, per tool and model: (tool, model, total).
+        A result whose tool is not known counts under `unknown`. DatabaseUnavailable when it is away."""
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT coalesce(tool, 'unknown'), model, sum(cost) FROM result WHERE cost IS NOT NULL "
+                "GROUP BY 1, 2 ORDER BY 1, 2"
+            )
+            return [(tool, model, total) for tool, model, total in await cursor.fetchall()]
 
     def link_key(self) -> bytes:
         """The key that signs download links, made on first use and kept in the store directory.
@@ -440,8 +479,9 @@ class MediaStore:
         async with self._db.connection() as connection:
             await connection.execute(
                 "INSERT INTO result (handle, kind, user_id, chat_id, model, prompt, size_bytes, file_name, "
-                "mime_type, width, height, created_at, expires_at, cost, gateway_video_id, job_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "mime_type, width, height, created_at, expires_at, cost, gateway_video_id, job_id, tool, "
+                "caller) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (handle) DO NOTHING",
                 (
                     entry.handle,
@@ -460,6 +500,8 @@ class MediaStore:
                     provenance.cost,
                     provenance.gateway_video_id,
                     provenance.job_id,
+                    provenance.tool,
+                    provenance.caller,
                 ),
             )
 
@@ -518,6 +560,8 @@ class MediaStore:
             "job_id": provenance.job_id,
             "cost": None if provenance.cost is None else str(provenance.cost),
             "gateway_video_id": provenance.gateway_video_id,
+            "tool": provenance.tool,
+            "caller": provenance.caller,
         }
         self._write_atomically(self._dir / (entry.handle + META_SUFFIX), json.dumps(record).encode())
 
@@ -554,7 +598,7 @@ class MediaStore:
         async with self._db.connection() as connection:
             cursor = await connection.execute(
                 "SELECT handle, kind, user_id, chat_id, model, size_bytes, file_name, mime_type, width, "
-                "height, created_at, expires_at FROM result WHERE expired_at IS NULL ORDER BY seq"
+                "height, created_at, expires_at, cost FROM result WHERE expired_at IS NULL ORDER BY seq"
             )
             rows = await cursor.fetchall()
         live: set[str] = set()
@@ -644,7 +688,10 @@ class MediaStore:
                 job_id=_optional_text(meta.get("job_id")),
                 cost=None if cost is None else Decimal(_text(cost)),
                 gateway_video_id=_optional_text(meta.get("gateway_video_id")),
+                tool=_optional_text(meta.get("tool")),
+                caller=_optional_text(meta.get("caller")),
             )
+            entry = replace(entry, cost=provenance.cost)
             sequence = _whole(meta.get("sequence", 0))
             matches = meta.get("handle") == handle
         except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as exc:
@@ -670,6 +717,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         height,
         created,
         expires,
+        cost,
     ) = row
     return StoredMedia(
         handle=handle,
@@ -683,6 +731,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         expires_at=expires.timestamp(),
         width=width,
         height=height,
+        cost=cost,
     )
 
 

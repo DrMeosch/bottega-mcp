@@ -22,6 +22,7 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 
 from . import images
 from .config import Settings
+from .errors import Kind, ToolFailure, kind_named, kind_of
 from .gateway import Gateway, GatewayError, Image, InputImage, Video
 from .jobs import Done, GatewayStart, Job, JobFailed, Progress, Work
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
@@ -58,17 +59,60 @@ VIDEO_HANDLE = re.compile(r"^vid_[0-9a-f]{10}$")
 MAX_PROMPT_CHARS = 32_000
 
 
+# How rows name the client of a call through the MCP endpoint (the user's Open WebUI session).
+MCP_CLIENT = "openwebui"
+
+NO_USER = (
+    "This call acts for no user. A REST call with a service token acts for the user in the "
+    "X-OpenWebUI-User-Jwt header that Open WebUI signs (it needs MEDIA_MCP_OPENWEBUI_JWT_SECRET); an "
+    "admin token needs that header to make a result. A personal token (MEDIA_MCP_USER_TOKENS) acts for "
+    "its own user."
+)
+OTHER_USER = "Only an admin token may name another user's results or jobs. Leave `user` out for your own."
+
+
 @dataclass(frozen=True)
 class Caller:
-    """The authenticated user of one MCP request."""
+    """Who one tool call is for, and through which client.
 
-    user: User
-    token: str = field(repr=False)
+    `user` is the Open WebUI user the call acts for (None: none, as for a service token without a forwarded
+    user). `token` is that user's own Open WebUI token (MCP only), which reads the user's files. `client`
+    names the client in the rows (never a token), and `admin` reaches every user's results and jobs.
+    """
+
+    user: User | None
+    token: str | None = field(default=None, repr=False)
     chat_id: str | None = None
+    client: str = MCP_CLIENT
+    admin: bool = False
+
+    @property
+    def user_id(self) -> str:
+        """The id of the user the call acts for; refused when it acts for none."""
+        if self.user is None:
+            raise ToolFailure(NO_USER, "forbidden")
+        return self.user.id
 
     @property
     def scope(self) -> Scope:
-        return Scope(user_id=self.user.id, chat_id=self.chat_id)
+        return Scope(user_id=self.user_id, chat_id=self.chat_id)
+
+    def owner(self, user: str | None) -> str | None:
+        """Whose results and jobs a call reaches: an admin's every user's (None), or `user`'s when it names
+        one; anyone else's only their own, and naming another user is refused."""
+        if self.admin:
+            return user
+        if user is not None and user != self.user_id:
+            raise ToolFailure(OTHER_USER, "forbidden")
+        return self.user_id
+
+
+@dataclass(frozen=True)
+class Rendered:
+    """A tool's answer for a result: the content blocks, and the result while it is kept."""
+
+    content: list[ContentBlock]
+    media: StoredMedia | None = None
 
 
 @dataclass(frozen=True)
@@ -117,17 +161,19 @@ MIN_RESUME_SECONDS = 60.0
 
 
 def _job_work(tool: str, work: Callable[[Progress], Awaitable[Done]]) -> Work:
-    """The work of a job: a tool error becomes the job's error."""
+    """The work of a job: a tool error becomes the job's error, of the same kind."""
 
     @functools.wraps(work)
     async def run(progress: Progress) -> Done:
         try:
             return await work(progress)
         except ToolError as exc:
-            raise JobFailed(str(exc)) from None
+            raise JobFailed(str(exc), kind_of(exc)) from None
         except (OSError, StoreDirectoryError) as exc:
             logger.error("tool=%s outcome=failed store_error=%s", tool, exc)
-            raise JobFailed("The server could not store the result (the disk may be full).") from None
+            raise JobFailed(
+                "The server could not store the result (the disk may be full).", "storage"
+            ) from None
 
     return run
 
@@ -157,7 +203,7 @@ class LinkSigner:
 def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route:
     if masked:
         if not settings.mask_model:
-            raise ToolError("Masked edits are not enabled on this server. Edit without a mask instead.")
+            raise ToolFailure("Masked edits are not enabled on this server. Edit without a mask instead.")
         return Route(settings.mask_model, _other(settings.mask_fallback_model, settings.mask_model))
     primary = settings.high_quality_model if quality == "high" else settings.default_model
     return Route(primary, _other(settings.fallback_model, primary))
@@ -165,7 +211,7 @@ def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route
 
 def video_route(settings: Settings) -> Route:
     if not settings.video_model:
-        raise ToolError("Video generation is not enabled on this server.")
+        raise ToolFailure("Video generation is not enabled on this server.")
     return Route(settings.video_model, _other(settings.video_fallback_model, settings.video_model))
 
 
@@ -205,7 +251,7 @@ class MediaService:
         prompt = _check_prompt(prompt)
         size = ASPECT_SIZES.get(aspect) if aspect else None
         if aspect and size is None:
-            raise ToolError(f"aspect must be one of {', '.join(ASPECT_SIZES)}")
+            raise ToolFailure(f"aspect must be one of {', '.join(ASPECT_SIZES)}")
         refs = reference_images or []
         self._check_count(len(refs))
         references = await self._load_all(caller, [(ref, "reference_images") for ref in refs])
@@ -213,6 +259,7 @@ class MediaService:
         arguments = self._arguments(
             caller, prompt=prompt, aspect=aspect, quality=quality, reference_images=refs
         )
+        user_id = caller.user_id
 
         async def work(progress: Progress) -> Done:
             if references:
@@ -220,15 +267,17 @@ class MediaService:
 
                 def call(model: str) -> Awaitable[Image]:
                     return self._gateway.edit(
-                        model=model, prompt=prompt, images=inputs, mask=None, size=size, user=caller.user.id
+                        model=model, prompt=prompt, images=inputs, mask=None, size=size, user=user_id
                     )
             else:
 
                 def call(model: str) -> Awaitable[Image]:
-                    return self._gateway.generate(model=model, prompt=prompt, size=size, user=caller.user.id)
+                    return self._gateway.generate(model=model, prompt=prompt, size=size, user=user_id)
 
             result = await self._run_image("generate_image", route, call)
-            return await self._keep_image(caller, result, prompt=prompt, job_id=progress.job_id)
+            return await self._keep_image(
+                caller, result, prompt=prompt, job_id=progress.job_id, tool="generate_image"
+            )
 
         return Plan("generate_image", arguments, _job_work("generate_image", work))
 
@@ -243,7 +292,7 @@ class MediaService:
     ) -> Plan:
         prompt = _check_prompt(prompt)
         if not image or not image.strip():
-            raise ToolError("image is required: a handle (img_...), `last`, or an Open WebUI file URL")
+            raise ToolFailure("image is required: a handle (img_...), `last`, or an Open WebUI file URL")
         refs = reference_images or []
         self._check_count(1 + len(refs))
         route = route_for(self._settings, quality=None, masked=bool(mask))
@@ -266,17 +315,20 @@ class MediaService:
                     lambda: images.mask_for(loaded[-1], width=info.width, height=info.height)
                 )
             except images.InvalidImageError as exc:
-                raise ToolError(f"mask: {exc}") from None
+                raise ToolFailure(f"mask: {exc}") from None
         arguments = self._arguments(caller, prompt=prompt, image=image, reference_images=refs, mask=mask)
+        user_id = caller.user_id
 
         async def work(progress: Progress) -> Done:
             def call(model: str) -> Awaitable[Image]:
                 return self._gateway.edit(
-                    model=model, prompt=prompt, images=inputs, mask=mask_png, size=None, user=caller.user.id
+                    model=model, prompt=prompt, images=inputs, mask=mask_png, size=None, user=user_id
                 )
 
             result = await self._run_image("edit_image", route, call)
-            return await self._keep_image(caller, result, prompt=prompt, job_id=progress.job_id)
+            return await self._keep_image(
+                caller, result, prompt=prompt, job_id=progress.job_id, tool="edit_image"
+            )
 
         return Plan("edit_image", arguments, _job_work("edit_image", work))
 
@@ -290,15 +342,17 @@ class MediaService:
         seconds: int | None = None,
     ) -> Plan:
         if self._links is None:
-            raise ToolError("Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
+            raise ToolFailure(
+                "Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL)."
+            )
         route = video_route(self._settings)
         prompt = _check_prompt(prompt)
         size = VIDEO_SIZES.get(aspect) if aspect else None
         if aspect and size is None:
-            raise ToolError(f"aspect must be one of {', '.join(VIDEO_SIZES)}")
+            raise ToolFailure(f"aspect must be one of {', '.join(VIDEO_SIZES)}")
         max_seconds = self._settings.video_max_seconds
         if seconds is not None and not 1 <= seconds <= max_seconds:
-            raise ToolError(f"seconds must be between 1 and {max_seconds}")
+            raise ToolFailure(f"seconds must be between 1 and {max_seconds}")
         start: InputImage | None = None
         if image and image.strip():
             data = await self._load(caller, image, "image")
@@ -308,13 +362,15 @@ class MediaService:
             start = InputImage(frame.data, frame.mime_type)
         arguments = self._arguments(caller, prompt=prompt, image=image, aspect=aspect, seconds=seconds)
         scope = caller.scope
-        user_id = caller.user.id
+        user_id = caller.user_id
+        client = caller.client
 
         async def work(progress: Progress) -> Done:
             return await self._video_job(
                 progress,
                 route=route,
                 scope=scope,
+                client=client,
                 user_id=user_id,
                 prompt=prompt,
                 size=size,
@@ -360,6 +416,7 @@ class MediaService:
                 progress,
                 route=Route(route.primary, fallback),
                 scope=scope,
+                client=job.caller,
                 user_id=job.user_id,
                 prompt=prompt if isinstance(prompt, str) else "",
                 size=size,
@@ -388,6 +445,7 @@ class MediaService:
         *,
         route: Route,
         scope: Scope,
+        client: str | None,
         user_id: str,
         prompt: str,
         size: str | None,
@@ -455,7 +513,7 @@ class MediaService:
                 held_note = f"fallback after {resumed.primary_model} failed: {resumed.primary_error}"
             (video, video_id), model, note = await self._run("generate_video", "Video", route, attempt)
             return await self._keep_video(
-                scope, video, model, note or held_note, prompt, progress.job_id, video_id
+                scope, video, model, note or held_note, prompt, progress.job_id, video_id, client
             )
 
     @staticmethod
@@ -466,7 +524,7 @@ class MediaService:
             with anyio.fail_after(seconds):
                 yield
         except TimeoutError:
-            raise GatewayError(f"no video after {seconds:g} seconds") from None
+            raise GatewayError(f"no video after {seconds:g} seconds", timed_out=True) from None
 
     async def _keep_video(
         self,
@@ -477,6 +535,7 @@ class MediaService:
         prompt: str | None,
         job_id: str,
         video_id: str,
+        client: str | None,
     ) -> Done:
         try:
             stored = await self._store.add(
@@ -486,14 +545,21 @@ class MediaService:
                 mime_type=video.mime_type,
                 model=model,
                 provenance=Provenance(
-                    prompt=prompt, job_id=job_id, cost=video.cost, gateway_video_id=video_id
+                    prompt=prompt,
+                    job_id=job_id,
+                    cost=video.cost,
+                    gateway_video_id=video_id,
+                    tool=VIDEO_TOOL,
+                    caller=client,
                 ),
             )
         except StoreFullError:
-            raise ToolError("The result video is too large to keep.") from None
+            raise ToolFailure("The result video is too large to keep.", "storage") from None
         return Done(stored.handle, note)
 
-    async def _keep_image(self, caller: Caller, result: ModelResult, *, prompt: str, job_id: str) -> Done:
+    async def _keep_image(
+        self, caller: Caller, result: ModelResult, *, prompt: str, job_id: str, tool: str
+    ) -> Done:
         with self._store.temp_file() as temp:
             self._store.make_room(len(result.data))
             await anyio.to_thread.run_sync(temp.write_bytes, result.data)
@@ -505,46 +571,42 @@ class MediaService:
                     width=result.info.width,
                     height=result.info.height,
                     model=result.model,
-                    provenance=Provenance(prompt=prompt, job_id=job_id, cost=result.cost),
+                    provenance=Provenance(
+                        prompt=prompt, job_id=job_id, cost=result.cost, tool=tool, caller=caller.client
+                    ),
                 )
             except StoreFullError:
-                raise ToolError("The result image is too large to keep.") from None
+                raise ToolFailure("The result image is too large to keep.", "storage") from None
         return Done(stored.handle, result.note)
 
-    async def render(self, user_id: str, tool: str, done: Done) -> list[ContentBlock]:
-        """The answer of the tool `tool` for its result `done`: what the call answers, and check_job too."""
+    def link(self, stored: StoredMedia) -> str | None:
+        """A signed download link to a kept result, when the server has a public URL."""
+        return None if self._links is None else self._links.url(stored)
+
+    async def render(self, user_id: str, tool: str, done: Done) -> Rendered:
+        """The answer of the tool `tool` for its result `done` of the user `user_id`: what the call
+        answers, and check_job too."""
         stored = self._store.get_unscoped(done.handle)
         if stored is None or stored.scope.user_id != user_id:
-            what = "video" if done.handle.startswith("vid_") else "image"
-            return [
-                TextContent(
-                    type="text",
-                    text=f"The result {what} {done.handle} has expired since and is no longer available.",
-                )
-            ]
+            return Rendered(_expired(done.handle))
         verb = VERBS.get(tool, "Created")
         if stored.kind == "video":
             line = f"{verb} video {stored.handle} with {stored.model}"
             if done.note:
                 line += f" ({done.note})"
-            line += "."
+            line += "." + _cost_line(stored)
             if self._links is not None:
                 line += f" Video link for the user: {self._links.url(stored)}"
-            return [TextContent(type="text", text=line)]
+            return Rendered([TextContent(type="text", text=line)], stored)
         try:
             data = await anyio.to_thread.run_sync(self._store.read, stored)
         except FileNotFoundError:
-            return [
-                TextContent(
-                    type="text",
-                    text=f"The result image {done.handle} has expired since and is no longer available.",
-                )
-            ]
-        return await self._respond(stored, data, done.note, verb=verb)
+            return Rendered(_expired(done.handle))
+        return Rendered(await self._respond(stored, data, done.note, verb=verb), stored)
 
     def _check_count(self, count: int) -> None:
         if count > self._settings.max_input_images:
-            raise ToolError(f"Too many input images: at most {self._settings.max_input_images} per call.")
+            raise ToolFailure(f"Too many input images: at most {self._settings.max_input_images} per call.")
 
     def _arguments(self, caller: Caller, **values: Any) -> dict[str, Any]:
         last = self._store.last(caller.scope)
@@ -559,35 +621,42 @@ class MediaService:
         if ref == "last":
             stored = self._store.last(caller.scope)
             if stored is None:
-                raise ToolError(
+                raise ToolFailure(
                     "There is no earlier image from this server in this chat (or it has expired). "
-                    "Use an image handle or the file URL of an image in the chat."
+                    "Use an image handle or the file URL of an image in the chat.",
+                    "not_found",
                 )
             return await self._read(stored)
         if VIDEO_HANDLE.match(ref):
-            raise ToolError(f"{what}: {ref} is a video. Only images can be used here.")
+            raise ToolFailure(f"{what}: {ref} is a video. Only images can be used here.")
         if HANDLE.match(ref):
             stored = self._store.get(caller.scope, ref)
             if stored is None:
-                raise ToolError(
+                raise ToolFailure(
                     f"Image {ref} is not available: it has expired or belongs to another chat. "
-                    "Ask the user to attach the image again, or use its file URL."
+                    "Ask the user to attach the image again, or use its file URL.",
+                    "not_found",
                 )
             return await self._read(stored)
         file_id = file_id_from_url(ref)
         if file_id is None:
-            raise ToolError(
+            raise ToolFailure(
                 f"{what}: {ref[:80]!r} is not an image reference. Use a handle (img_...), `last`, "
                 "or an Open WebUI file URL (/api/v1/files/<id>/content)."
+            )
+        if caller.token is None:
+            raise ToolFailure(
+                f"{what}: Open WebUI file URLs can only be read through the MCP endpoint, with the user's "
+                "Open WebUI session. Use an image handle (img_...) or `last` instead."
             )
         try:
             data = await self._openwebui.fetch_file(caller.token, file_id)
         except FileFetchError as exc:
-            raise ToolError(f"{what}: {exc}") from None
+            raise ToolFailure(f"{what}: {exc}", kind_named(exc.kind, "gateway")) from None
         try:
             await anyio.to_thread.run_sync(images.inspect, data)
         except images.InvalidImageError as exc:
-            raise ToolError(f"{what}: file {file_id} is {exc}") from None
+            raise ToolFailure(f"{what}: file {file_id} is {exc}") from None
         return data
 
     async def _read(self, stored: StoredMedia) -> bytes:
@@ -595,9 +664,10 @@ class MediaService:
             return await anyio.to_thread.run_sync(self._store.read, stored)
         except FileNotFoundError:
             # Expired or evicted between finding it and reading it.
-            raise ToolError(
+            raise ToolFailure(
                 f"Image {stored.handle} is not available: it has expired. "
-                "Ask the user to attach the image again, or use its file URL."
+                "Ask the user to attach the image again, or use its file URL.",
+                "not_found",
             ) from None
 
     async def _run_image(
@@ -618,14 +688,17 @@ class MediaService:
         except GatewayError as first:
             if route.fallback is None:
                 self._log(tool, route.primary, "failed", started, first)
-                raise ToolError(f"{kind} request failed: {route.primary}: {first.reason}") from None
+                raise ToolFailure(
+                    f"{kind} request failed: {route.primary}: {first.reason}", _gateway_kind(first)
+                ) from None
             try:
                 result = await call(route.fallback)
             except GatewayError as second:
                 self._log(tool, route.fallback, "failed", started, second, first_failure=first)
-                raise ToolError(
+                raise ToolFailure(
                     f"{kind} request failed: {route.primary}: {first.reason}; "
-                    f"fallback {route.fallback}: {second.reason}"
+                    f"fallback {route.fallback}: {second.reason}",
+                    _gateway_kind(second),
                 ) from None
             self._log(tool, route.fallback, "ok", started, first_failure=first)
             return result, route.fallback, f"fallback after {route.primary} failed: {first.reason}"
@@ -655,7 +728,7 @@ class MediaService:
         line = f"{verb} image {stored.handle} with {stored.model}"
         if note:
             line += f" ({note})"
-        line += "."
+        line += "." + _cost_line(stored)
         width, height = stored.width or 0, stored.height or 0
         if small is None:
             shown = images.EncodedImage(data, stored.mime_type, width, height)
@@ -699,10 +772,38 @@ class MediaService:
 def _check_prompt(prompt: str) -> str:
     prompt = (prompt or "").strip()
     if not prompt:
-        raise ToolError("prompt is required")
+        raise ToolFailure("prompt is required")
     if len(prompt) > MAX_PROMPT_CHARS:
-        raise ToolError(f"prompt is too long (at most {MAX_PROMPT_CHARS} characters)")
+        raise ToolFailure(f"prompt is too long (at most {MAX_PROMPT_CHARS} characters)")
     return prompt
+
+
+def _gateway_kind(error: GatewayError) -> Kind:
+    """The kind of a failed model call: the gateway timed out, refused for its rate limit, or failed."""
+    if error.timed_out:
+        return "gateway_timeout"
+    if error.status == 429:
+        return "rate_limited"
+    return "gateway"
+
+
+def cost_text(cost: Decimal) -> str:
+    """A cost as plain decimal text, without trailing zeros."""
+    return f"{cost.normalize():f}"
+
+
+def _cost_line(stored: StoredMedia) -> str:
+    """The sentence that tells what the gateway said a result cost, when it said it."""
+    return "" if stored.cost is None else f" Cost reported by the gateway: {cost_text(stored.cost)}."
+
+
+def _expired(handle: str) -> list[ContentBlock]:
+    what = "video" if handle.startswith("vid_") else "image"
+    return [
+        TextContent(
+            type="text", text=f"The result {what} {handle} has expired since and is no longer available."
+        )
+    ]
 
 
 def _reference(ref: str | None, last: str | None) -> str | None:

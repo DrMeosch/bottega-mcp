@@ -22,7 +22,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 
 import uvicorn
@@ -242,7 +242,7 @@ class Behaviour:
 def mp4(size: int, model: str = "") -> bytes:
     """Bytes that start like an MP4 file (an ftyp box), filled up to `size`."""
     head = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
-    fill = bytes(_color_for(model)) * size
+    fill = bytes(_color_for(model)) * (size // 3 + 1)
     return (head + fill)[:size]
 
 
@@ -263,11 +263,14 @@ class GatewayStub:
     behaviours: dict[str, Behaviour] = field(default_factory=dict)
     requests: list[dict[str, object]] = field(default_factory=list)
     jobs: dict[str, VideoJob] = field(default_factory=dict)
+    # What GET /v1/models answers (the readiness check): 200 with the model list, or this status.
+    models_status: int = 200
 
     def reset(self) -> None:
         self.behaviours = {}
         self.requests = []
         self.jobs = {}
+        self.models_status = 200
 
     def video_calls(self, kind: str | None = None) -> list[dict[str, object]]:
         """Requests to the videos API: kind create, status or content."""
@@ -411,8 +414,16 @@ class GatewayStub:
 
             return StreamingResponse(chunks(), media_type="video/mp4")
 
+        async def models(request: Request) -> Response:
+            if refused := self._refused(request):
+                return refused
+            if self.models_status != 200:
+                return JSONResponse({"error": {"message": "stub"}}, status_code=self.models_status)
+            return JSONResponse({"object": "list", "data": [{"id": "model-default", "object": "model"}]})
+
         return Starlette(
             routes=[
+                Route("/v1/models", models, methods=["GET"]),
                 Route("/v1/images/generations", generations, methods=["POST"]),
                 Route("/v1/images/edits", edits, methods=["POST"]),
                 Route("/v1/videos", create_video, methods=["POST"]),
@@ -534,12 +545,32 @@ def main() -> None:
         metavar="MODEL=SECONDS",
         help="Video jobs of MODEL complete only after SECONDS (repeatable)",
     )
+    parser.add_argument(
+        "--cost",
+        action="append",
+        default=[],
+        metavar="MODEL=AMOUNT",
+        help="Calls of MODEL report AMOUNT in the gateway's cost header (repeatable)",
+    )
+    parser.add_argument(
+        "--video-bytes",
+        action="append",
+        default=[],
+        metavar="MODEL=BYTES",
+        help="Video jobs of MODEL return a video of BYTES bytes (repeatable)",
+    )
     args = parser.parse_args()
     openwebui, gateway = OpenWebUIStub(), GatewayStub()
     openwebui_app, gateway_app = openwebui.app(), gateway.app()
-    for item in args.slow_video:
-        model, _, seconds = item.partition("=")
-        gateway.behaviours[model] = Behaviour(seconds=float(seconds))
+    settings: list[tuple[str, str, Callable[[str], object]]] = [
+        *(("seconds", item, float) for item in args.slow_video),
+        *(("cost", item, str) for item in args.cost),
+        *(("video_bytes", item, int) for item in args.video_bytes),
+    ]
+    for name, item, parse in settings:
+        model, _, value = item.partition("=")
+        behaviour = gateway.behaviours.setdefault(model, Behaviour())
+        setattr(behaviour, name, parse(value))
 
     async def serve() -> None:
         servers = [

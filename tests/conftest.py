@@ -10,9 +10,12 @@ from urllib.parse import quote
 
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from starlette.applications import Starlette
 
 from media_mcp.app import create_app
 from media_mcp.config import Settings
+from tests.db_proxy import Proxy
 from tests.mcp_client import McpClient
 from tests.stubs import TEST_GATEWAY_KEY, GatewayStub, OpenWebUIStub, ServerThread
 
@@ -30,6 +33,7 @@ class Stack:
     database_url: str
     url: str = ""
     settings: Settings | None = None
+    app: Starlette | None = None
     _server: object = None
     _clients: list[McpClient] = dataclasses.field(default_factory=list)
 
@@ -58,7 +62,8 @@ class Stack:
         }
         values.update(overrides)
         self.settings = Settings(**values)  # type: ignore[arg-type]
-        self.url, self._server = self.servers.serve(create_app(self.settings))
+        self.app = create_app(self.settings)
+        self.url, self._server = self.servers.serve(self.app)
         return self
 
     def stop(self) -> None:
@@ -159,3 +164,12 @@ def started(stack: Stack) -> Stack:
 
 
 StartFn = Callable[..., Stack]
+
+
+@pytest.fixture
+def proxy(stack) -> Iterator[Proxy]:
+    parts = conninfo_to_dict(stack.database_url)
+    proxy = Proxy(str(parts.get("host") or "localhost"), int(parts.get("port") or 5432))
+    stack.database_url = make_conninfo(stack.database_url, host="127.0.0.1", port=str(proxy.port))
+    yield proxy
+    proxy.close()
