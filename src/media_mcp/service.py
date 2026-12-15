@@ -1103,10 +1103,7 @@ class MediaService:
             )
             if self._links is not None:
                 line += f" Full image: {self._links.url(stored)}"
-        if gallery:
-            tail = self.gallery_field(stored.scope.user_id)
-        else:
-            tail = ""
+        tail = self.gallery_field(stored.scope.user_id) if gallery else ""
         if len(shown.data) > self._settings.preview_max_bytes:
             line += " The image is too large to show."
             return [TextContent(type="text", text=line + tail)]

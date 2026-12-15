@@ -404,7 +404,7 @@ empty by default, and then REST is off: the tool routes answer 401, and only `/h
 |---|---|---|
 | `MEDIA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
 | `MEDIA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
-| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result` and `unpin_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. |
+| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result` and `unpin_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
 
 The server refuses to start, naming the variables and entry names (never a token), when an entry is
 malformed, a name is used twice in one list, or a token is given twice, also in two lists: every client
@@ -523,8 +523,8 @@ docker run -d --name media-mcp --network <open-webui-network> \
 non-root user and listens on port 8000. `GET /healthz` answers 200 while the process serves HTTP
 (liveness); `GET /readyz` answers 200 once the database is migrated and the results are loaded, while the
 database and the gateway answer, and 503 otherwise (readiness; see "Readiness"). The image's health check
-asks `/readyz` for the server and the database, with a start period of 90 seconds so that a database that starts after the server, or a slow first migration, does not
-mark it unhealthy. Give the container a stop grace period (Docker: `stop_grace_period`, 10 seconds by
+asks `/readyz` for the server and the database, with a start period of 90 seconds so that a database that
+starts after the server, or a slow first migration, does not mark it unhealthy. Give the container a stop grace period (Docker: `stop_grace_period`, 10 seconds by
 default) longer than `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS`.
 
 Results are files in `MEDIA_MCP_STORE_DIR`, which the image sets to `/var/cache/media-mcp`, a directory
