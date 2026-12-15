@@ -475,8 +475,8 @@ def test_after_a_crash_the_next_start_resumes_what_it_can(started):
             started,
             "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
             "heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, gateway_started_at, "
-            "primary_error) "
-            "VALUES (%s, %s, NULL, %s, %s, 'running', now(), now(), now(), %s, %s, %s, now(), %s)",
+            "primary_error, primary_model) "
+            "VALUES (%s, %s, NULL, %s, %s, 'running', now(), now(), now(), %s, %s, %s, now(), %s, %s)",
             ids[name],
             users,
             tool,
@@ -485,6 +485,7 @@ def test_after_a_crash_the_next_start_resumes_what_it_can(started):
             model,
             attempt,
             "video-default answered HTTP 500" if attempt == 2 else None,
+            "video-recorded" if attempt == 2 else None,
         )
 
     started.start(public_url=PUBLIC_URL)
@@ -494,7 +495,7 @@ def test_after_a_crash_the_next_start_resumes_what_it_can(started):
         assert error_of(checked).endswith(jobs.INTERRUPTED)
     video = alice.call("check_job", job_id=ids["video"], wait_seconds=30)
     assert not video.is_error, video.text
-    assert "fallback after video-default failed: video-default answered HTTP 500" in video.text
+    assert "fallback after video-recorded failed: video-default answered HTTP 500" in video.text
     assert [call["model"] for call in started.gateway.video_calls("create")] == ["video-fallback"]
 
 
@@ -506,7 +507,7 @@ def test_a_resumed_video_that_fails_falls_back_like_one_never_interrupted(starte
         json={"model": "video-default", "prompt": "waves"},
         headers={"Authorization": f"Bearer {TEST_GATEWAY_KEY}"},
     )
-    job_id = "job_primary_resumed_____"
+    job_id = f"job_{'primary_resumed':_<22}"
     query(
         started,
         "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
@@ -527,6 +528,47 @@ def test_a_resumed_video_that_fails_falls_back_like_one_never_interrupted(starte
     row = job_row(started, job_id)
     assert row["state"] == "succeeded"
     assert (row["gateway_model"], row["gateway_attempt"]) == ("video-fallback", 2)
+
+
+def frame_files(stack):
+    return [path for path in stack.store_dir.iterdir() if path.name.startswith("frame_")]
+
+
+def test_a_chat_file_frame_survives_a_restart_and_is_removed_when_the_job_ends(started, alice):
+    started.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
+    job_id = job_of(
+        alice.call(
+            "generate_video",
+            prompt="waves",
+            image=f"/api/v1/files/{ALICE_FILE}/content",
+            background=True,
+        )
+    )
+    video_id = video_started(started, job_id)
+    [frame] = frame_files(started)
+    assert job_row(started, job_id)["frame_file"] == frame.name
+    assert query(started, "SELECT count(*) FROM result") == [(0,)]
+    started.stop()
+    started.gateway.jobs[video_id].behaviour = Behaviour(mode="failed")
+
+    started.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not checked.is_error, checked.text
+    assert "fallback after video-default failed" in checked.text
+    [fallback] = started.gateway.video_calls("create")[1:]
+    assert fallback["model"] == "video-fallback"
+    assert fallback["input_reference"][:8] == b"\x89PNG\r\n\x1a\n"
+    assert job_row(started, job_id)["state"] == "succeeded"
+    assert frame_files(started) == []
+
+
+def test_a_frame_file_no_running_job_names_is_removed_at_the_start(started):
+    started.stop()
+    orphan = started.store_dir / "frame_job_orphan"
+    orphan.write_bytes(b"x")
+    started.start(public_url=PUBLIC_URL)
+    assert not orphan.exists()
 
 
 # --- the database: a stale job, an outage, readiness --------------------------------------------------------

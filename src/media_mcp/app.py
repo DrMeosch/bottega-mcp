@@ -163,7 +163,7 @@ def create_app(settings: Settings) -> Starlette:
         max_bytes=settings.store_max_bytes,
         min_free_bytes=settings.store_min_free_bytes,
     )
-    runner = JobRunner(db)
+    runner = JobRunner(db, frames_dir=settings.store_dir)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
@@ -306,7 +306,11 @@ def create_app(settings: Settings) -> Starlette:
         plan = await planning
         try:
             job_id = await runner.create(
-                user_id=caller.user.id, chat_id=caller.chat_id, tool=plan.tool, arguments=plan.arguments
+                user_id=caller.user.id,
+                chat_id=caller.chat_id,
+                tool=plan.tool,
+                arguments=plan.arguments,
+                frame=plan.frame,
             )
         except DatabaseUnavailable as exc:
             raise ToolError(str(exc)) from None

@@ -95,6 +95,11 @@ restart"). At shutdown, calls that cannot be resumed get `MEDIA_MCP_SHUTDOWN_GRA
 running job's heartbeat is renewed every few seconds; a running job whose heartbeat is a minute old (its
 server is gone) is marked failed.
 
+A video job that starts from an image keeps a copy of that frame in the store directory (a `frame_<job id>`
+file, never a result: no handle, no row in the results, not in `list_results`) while the job runs, so that
+a job resumed after a restart whose model then fails still tries the fallback model from the same frame.
+The file is removed when the job ends, and at startup when no running job names it.
+
 ### Image references
 
 `image`, `reference_images` and `mask` accept:

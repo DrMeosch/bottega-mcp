@@ -59,7 +59,12 @@ CREATE TABLE job (
     gateway_attempt integer,
     gateway_started_at timestamptz,
     -- Why the primary model failed when the fallback took over, for the result's note.
-    primary_error text
+    primary_error text,
+    -- The model that failed, when the fallback took over.
+    primary_model text,
+    -- The file in the store directory (not a result, no handle) that holds the image a video job starts
+    -- from, until the job ends, so that a restarted server can start the fallback model from it.
+    frame_file text
 );
 
 CREATE INDEX job_user_created_idx ON job (user_id, created_at DESC, id DESC);
