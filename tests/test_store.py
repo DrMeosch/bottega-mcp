@@ -819,10 +819,10 @@ async def test_make_room_and_the_reserve_never_delete_a_pin(directory, db, monke
     stub_free(monkeypatch, store, lambda s: 4096 + 1_000 - 50)
     with caplog.at_level("WARNING", logger="media_mcp.store"):
         assert store.make_room(1_000) == 1
-        assert "no room for a new result" not in caplog.text  # no pin is in the way of the first
+        assert "pinned results hold the room" not in caplog.text  # no pin is in the way of the first
         stub_free(monkeypatch, store, lambda s: 0)
         assert store.make_room(1_000) == 0
-    assert "no room for a new result" in caplog.text
+    assert "pinned results hold the room" in caplog.text
     assert store.get(ALICE, pinned.handle) is not None
     assert store.get(ALICE, other.handle) is None
     # the reserve cannot be restored by deleting what is not pinned: the new result is kept, the pin too
