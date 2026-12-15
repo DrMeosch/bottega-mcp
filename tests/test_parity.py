@@ -16,6 +16,14 @@ from tests.rest_support import ALICE_PERSONAL_TOKEN, REST_SETTINGS, RestClient
 from tests.stubs import ALICE_TOKEN
 
 CHAT = "chat-parity"
+# Every optional capability on, so that the parity tests cover every tool and argument the server can offer.
+EVERY_CAPABILITY: dict[str, Any] = {
+    "video_last_frame_models": ("video-frames",),
+    "video_reference_models": ("video-references",),
+    "video_max_reference_images": 3,
+    "video_extend_models": ("video-default",),
+    "video_remix_models": ("video-default",),
+}
 # Ids, handles and links differ from one call to the next; what is around them must not.
 _VARYING = [
     (re.compile(r"\b(img|vid)_[0-9a-f]{10}\b"), r"\1_<id>"),
@@ -27,7 +35,7 @@ _VARYING = [
 
 @pytest.fixture
 def both(stack):
-    started = stack.start(**REST_SETTINGS)
+    started = stack.start(**REST_SETTINGS, **EVERY_CAPABILITY)
     mcp = started.client(ALICE_TOKEN, chat_id=CHAT)
     mcp.initialize()
     rest = RestClient(started.url, ALICE_PERSONAL_TOKEN, chat_id=CHAT)
@@ -169,7 +177,10 @@ def test_every_tool_answers_the_same_over_mcp_and_rest(both):
     assert checked >= 2 * len(list(registry))
 
 
-def test_the_video_tool_is_covered_when_the_server_offers_it(both):
-    """The parity tests above run with video on, so that they cover every tool the server can offer."""
-    started, _, _ = both
-    assert "generate_video" in {tool.name for tool in registry_of(started)}
+def test_the_parity_tests_cover_every_tool_the_server_can_offer(both):
+    """The parity tests above run with every capability on, so that they cover every tool and argument."""
+    started, mcp, _ = both
+    names = {tool.name for tool in registry_of(started)}
+    assert {"generate_video", "extend_video", "remix_video"} <= names
+    video = next(tool for tool in mcp.list_tools() if tool["name"] == "generate_video")
+    assert {"last_frame", "reference_images"} <= set(video["inputSchema"]["properties"])

@@ -23,14 +23,20 @@ SNAKE_CASE = re.compile(r"`([a-z]+(?:_[a-z]+)+)`")
 
 @pytest.fixture(scope="module")
 def tools(servers, stub_urls, tmp_path_factory, database_server) -> dict[str, dict]:
-    """Every tool of a server with all of them enabled (video included)."""
+    """Every tool of a server with all of them enabled (video and every video capability included)."""
     openwebui, openwebui_url, gateway, gateway_url = stub_urls
     openwebui.reset()
     gateway.reset()
     with new_schema(database_server) as database_url:
         store = tmp_path_factory.mktemp("store")
         stack = Stack(openwebui, openwebui_url, gateway, gateway_url, servers, store, database_url)
-        stack.start(public_url="https://media.example.org")
+        stack.start(
+            public_url="https://media.example.org",
+            video_last_frame_models=("video-frames",),
+            video_reference_models=("video-references",),
+            video_extend_models=("video-default",),
+            video_remix_models=("video-default",),
+        )
         try:
             client = stack.client(ALICE_TOKEN)
             client.initialize()

@@ -22,6 +22,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata, func_metadata
 from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 
 from .config import Settings
 from .db import DatabaseUnavailable
@@ -30,7 +31,7 @@ from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
 from .metrics import Metrics
 from .openwebui import USER_ID
 from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
-from .store import MediaStore, ResultRow, StoredMedia
+from .store import MediaStore, ResultRow, StoredMedia, StoreWriteError
 
 CALLER_KEY = "media_mcp_caller"
 
@@ -68,11 +69,41 @@ Generating a video takes several minutes and costs much more than an image, so m
 Describe the whole clip in the prompt: subject, action, setting, camera movement, style, and any sound \
 or speech. To animate an image that is already in the chat, pass it as `image`: `last` for the most \
 recent image this tool server made in this chat, its handle (img_...), or the Open WebUI file URL of an \
-image the user attached (/api/v1/files/<id>/content). The clip then starts from that image.
+image the user attached (/api/v1/files/<id>/content). The clip then starts from that image."""
+
+VIDEO_LAST_FRAME_HELP = """ To make the clip end on a given image, pass it as `last_frame` (the same \
+kinds of reference); with `image` too, the clip goes from the first frame to the last."""
+
+VIDEO_REFERENCES_HELP = """ To show a character, object or product as it looks in images in the chat, \
+pass them as `reference_images` (at most {limit}; not together with `image`)."""
+
+VIDEO_DESCRIPTION_END = """
 
 The video is not shown in the chat by itself. The text result names the video's handle (vid_...) and \
 a link to the video: give that link to the user as a markdown link. \
 Videos cannot be passed to the image tools."""
+
+EXTEND_DESCRIPTION = """Continue an existing video clip: the new clip is the old one plus a continuation.
+
+Use this when the user asks to make a video longer or to continue it ("and then he walks away"). Pass the \
+video as `video`: `last_video` for the most recent video this tool server made in this chat, or its \
+handle (vid_...). Describe what happens next in the prompt; the model decides how long the added part \
+is (Veo: about 7 seconds). Only a video this server made and still keeps can be extended. It takes \
+minutes and is billed like a new video; make one call per request.
+
+The text result names the new video's handle (vid_...) and a link to it: give that link to the user as \
+a markdown link. The original video stays as it was."""
+
+REMIX_DESCRIPTION = """Change an existing video clip from a prompt: the result is a new, changed clip.
+
+Use this when the user asks to change a video that is already in the chat ("make it night", "in \
+watercolour"). Pass the video as `video`: `last_video` for the most recent video this tool server made \
+in this chat, or its handle (vid_...). Describe the change in the prompt. Only a video this server made \
+and still keeps can be remixed. It takes minutes and is billed like a new video; make one call per \
+request.
+
+The text result names the new video's handle (vid_...) and a link to it: give that link to the user as \
+a markdown link. The original video stays as it was."""
 
 BACKGROUND_HELP = (
     "true: answer at once with a job id and make the result in the background; get it with check_job. "
@@ -81,11 +112,11 @@ BACKGROUND_HELP = (
 
 CHECK_JOB_DESCRIPTION = """Get the state of a job, and its result once it has one.
 
-Use this with the job id that generate_image, edit_image or generate_video answered with instead of a \
-result (called with background=true, or when the call took very long). A finished job answers with the \
-result exactly as the tool would have: the image is shown, a video comes with its link. A running job \
-answers `running`: wait and check again. Results stay available until they expire, also after the \
-server restarts."""
+Use this with the job id that generate_image, edit_image, generate_video, extend_video or remix_video \
+answered with instead of a result (called with background=true, or when the call took very long). A \
+finished job answers with the result exactly as the tool would have: the image is shown, a video comes \
+with its link. A running job answers `running`: wait and check again. Results stay available until they \
+expire, also after the server restarts."""
 
 CANCEL_JOB_DESCRIPTION = """Cancel a job that is still running.
 
@@ -125,6 +156,10 @@ ImageRef = Annotated[
             "`last`, an image handle (img_...), or an Open WebUI file URL (/api/v1/files/<id>/content)"
         )
     ),
+]
+VideoRef = Annotated[
+    str,
+    Field(description="`last_video`, or a video handle (vid_...) of a video this server made"),
 ]
 UserFilter = Annotated[
     str | None,
@@ -290,10 +325,10 @@ def build_registry(
     runner: JobRunner,
     store: MediaStore,
     metrics: Metrics,
-    video_enabled: bool,
 ) -> Registry:
     """The tools of a server with these settings and parts."""
     tools = Registry(metrics)
+    video_tools = offered_video_tools(settings)
 
     @tools.tool(title="Generate image", description=GENERATE_DESCRIPTION, open_world=True)
     async def generate_image(
@@ -339,9 +374,36 @@ def build_registry(
             background,
         )
 
-    if video_enabled:
+    if "generate_video" in video_tools:
+        offers_last_frame = bool(settings.video_last_frame_models)
+        offers_references = bool(settings.video_reference_models)
+        # An argument the configuration does not offer is not listed, but still read, so that a call that
+        # passes it anyway fails with an error that names the capability instead of making a plain video.
+        LastFrameArg = Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional frame the clip ends on: `last`, an image handle (img_...), "
+                    "or an Open WebUI file URL (/api/v1/files/<id>/content)"
+                )
+            ),
+        ]
+        ReferencesArg = Annotated[
+            # The limit is listed, and checked by the tool, which explains it better than a validation error.
+            Annotated[
+                list[ImageRef], Field(json_schema_extra={"maxItems": settings.video_max_reference_images})
+            ]
+            | None,
+            Field(
+                description=(
+                    "Optional images of a character, object or product the clip shows, at most "
+                    f"{settings.video_max_reference_images}"
+                )
+            ),
+        ]
+        HiddenReferencesArg = list[ImageRef] | None
 
-        @tools.tool(title="Generate video", description=VIDEO_DESCRIPTION, open_world=True)
+        @tools.tool(title="Generate video", description=video_description(settings), open_world=True)
         async def generate_video(
             caller: Caller,
             prompt: Annotated[str, Field(description="What happens in the clip, in detail")],
@@ -354,6 +416,10 @@ def build_registry(
                     )
                 ),
             ] = None,
+            last_frame: LastFrameArg if offers_last_frame else SkipJsonSchema[LastFrameArg] = None,
+            reference_images: ReferencesArg
+            if offers_references
+            else SkipJsonSchema[HiddenReferencesArg] = None,
             aspect: Annotated[
                 VideoAspect | None,
                 Field(description="Aspect ratio, width:height. Default: the model's default (usually 16:9)"),
@@ -372,9 +438,41 @@ def build_registry(
             return await run(
                 caller,
                 lambda: service.generate_video(
-                    caller, prompt=prompt, image=image, aspect=aspect, seconds=seconds
+                    caller,
+                    prompt=prompt,
+                    image=image,
+                    last_frame=last_frame,
+                    reference_images=reference_images,
+                    aspect=aspect,
+                    seconds=seconds,
                 ),
                 background,
+            )
+
+    if "extend_video" in video_tools:
+
+        @tools.tool(title="Extend video", description=EXTEND_DESCRIPTION, open_world=True)
+        async def extend_video(
+            caller: Caller,
+            video: VideoRef,
+            prompt: Annotated[str, Field(description="What happens next, in detail")],
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
+        ) -> Answer:
+            return await run(
+                caller, lambda: service.extend_video(caller, video=video, prompt=prompt), background
+            )
+
+    if "remix_video" in video_tools:
+
+        @tools.tool(title="Remix video", description=REMIX_DESCRIPTION, open_world=True)
+        async def remix_video(
+            caller: Caller,
+            video: VideoRef,
+            prompt: Annotated[str, Field(description="The change to make, in detail")],
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
+        ) -> Answer:
+            return await run(
+                caller, lambda: service.remix_video(caller, video=video, prompt=prompt), background
             )
 
     async def run(caller: Caller, planning: Callable[[], Awaitable[Plan]], background: bool) -> Answer:
@@ -387,7 +485,7 @@ def build_registry(
                 chat_id=caller.chat_id,
                 tool=plan.tool,
                 arguments=plan.arguments,
-                frame=plan.frame,
+                inputs=plan.inputs,
                 caller=caller.client,
             )
         )
@@ -588,6 +686,34 @@ async def _database[T](call: Awaitable[T]) -> T:
         return await call
     except DatabaseUnavailable as exc:
         raise ToolFailure(str(exc), "unavailable") from None
+    except StoreWriteError as exc:
+        raise ToolFailure(str(exc), "storage") from None
+
+
+def offered_video_tools(settings: Settings) -> list[str]:
+    """The video tools a server with these settings offers. Each needs a public URL (its result reaches the
+    user as a link) and its models."""
+    if not settings.public_url:
+        return []
+    return [
+        name
+        for name, offered in (
+            ("generate_video", settings.video_model),
+            ("extend_video", settings.video_extend_models),
+            ("remix_video", settings.video_remix_models),
+        )
+        if offered
+    ]
+
+
+def video_description(settings: Settings) -> str:
+    """The description of generate_video, with the arguments the configuration offers."""
+    text = VIDEO_DESCRIPTION
+    if settings.video_last_frame_models:
+        text += VIDEO_LAST_FRAME_HELP
+    if settings.video_reference_models:
+        text += VIDEO_REFERENCES_HELP.format(limit=settings.video_max_reference_images)
+    return text + VIDEO_DESCRIPTION_END
 
 
 def _no_job(job_id: str) -> str:

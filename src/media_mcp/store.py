@@ -19,6 +19,7 @@ only from the event loop thread; writing and reading file contents may happen in
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -136,6 +137,13 @@ class StoreDirectoryError(Exception):
     """The store directory cannot be used."""
 
 
+class StoreWriteError(Exception):
+    """A job's input file could not be written. The message is safe to show: it names no path."""
+
+    def __init__(self) -> None:
+        super().__init__("The server could not store the input images (the disk may be full).")
+
+
 class MediaStore:
     def __init__(
         self,
@@ -248,6 +256,28 @@ class MediaStore:
         self._unrecorded[handle] = (entry, provenance)
         await self.flush()
         return entry
+
+    async def write_input(self, name: str, data: bytes) -> None:
+        """Write `data` as the file `name` in the store directory: an input a job keeps until it ends (such as
+        the image a video starts from), not a result.
+
+        It makes room exactly as a result does: the oldest results are deleted when the volume is full, and
+        to keep the free-space reserve. StoreWriteError when it cannot be written.
+        """
+        try:
+            _open_directory(self._dir)
+            self.make_room(len(data))
+            temp = _create_exclusive(self._dir)
+            try:
+                async with await anyio.open_file(temp, "wb", buffering=0) as file:
+                    await write_making_room(file, data, self.make_room)
+                os.replace(temp, self._dir / name)
+            finally:
+                temp.unlink(missing_ok=True)
+        except (OSError, StoreDirectoryError) as exc:
+            logger.error("could not write the job input %s: %s", name, exc)
+            raise StoreWriteError from None
+        self._keep_reserve()
 
     def make_room(self, size: int) -> int:
         """Delete the oldest results until the volume has room for a file of `size` bytes, to write it.
@@ -408,6 +438,19 @@ class MediaStore:
                 "GROUP BY 1, 2 ORDER BY 1, 2"
             )
             return [(tool, model, total) for tool, model, total in await cursor.fetchall()]
+
+    async def gateway_video_id(self, handle: str) -> str | None:
+        """The gateway's id of the video result `handle` (None when it is not known, for example for a result
+        imported from before the database). DatabaseUnavailable when the database is away."""
+        waiting = self._unrecorded.get(handle)
+        if waiting is not None:
+            return waiting[1].gateway_video_id
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT gateway_video_id FROM result WHERE handle = %s AND kind = 'video'", (handle,)
+            )
+            row = await cursor.fetchone()
+        return None if row is None else row[0]
 
     def link_key(self) -> bytes:
         """The key that signs download links, made on first use and kept in the store directory.
@@ -701,6 +744,20 @@ class MediaStore:
             logger.warning("deleting result %s: its record names another result", handle)
             return None
         return sequence, entry, provenance
+
+
+async def write_making_room(file: Any, chunk: bytes, make_room: Callable[[int], int]) -> None:
+    """Write all of `chunk` to the async `file`; on a full disk delete old results with `make_room(bytes)` and
+    go on from the byte where it stopped."""
+    rest = memoryview(chunk)
+    while rest:
+        try:
+            written = await file.write(rest)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC or not make_room(len(rest)):
+                raise
+            continue
+        rest = rest[written:]
 
 
 def _entry_of(directory: Path, row: Any) -> StoredMedia:

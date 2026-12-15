@@ -237,6 +237,9 @@ class Behaviour:
     seconds: float = 0.0
     # What the call cost, sent in LiteLLM's cost header (None: no header).
     cost: str | None = None
+    # Video models: the endpoints that make a new video from one of this model (others answer HTTP 500, as
+    # LiteLLM does for a provider without them).
+    endpoints: tuple[str, ...] = ("edits", "remix")
 
 
 def mp4(size: int, model: str = "") -> bytes:
@@ -334,15 +337,20 @@ class GatewayStub:
                     upload = form.get("input_reference")
                     if upload is not None and not isinstance(upload, str):
                         reference, reference_type = await upload.read(), upload.content_type
+                extra_body = None
             else:
                 body = await request.json()
                 values = {key: body.get(key) for key in ("model", "prompt", "user", "size", "seconds")}
+                extra_body = body.get("extra_body")
             record = {
                 "kind": "create",
                 "path": request.url.path,
                 **values,
                 "input_reference": reference,
                 "input_reference_type": reference_type,
+                # Veo's request instance, as LiteLLM takes it from extra_body.instances, with images decoded.
+                "instances": _instances(extra_body),
+                "extra_body": extra_body,
                 "content_type": request.headers.get("content-type"),
                 "headers": dict(request.headers),
                 "raw": raw,
@@ -350,14 +358,41 @@ class GatewayStub:
             self.requests.append(record)
             if (refused := self._refused(request)) is not None:
                 return refused
-            model = str(values["model"])
-            behaviour = self.behaviours.get(model, Behaviour())
-            if behaviour.mode == "http":
-                return _failure(model, behaviour.status)
-            # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
-            video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
-            self.jobs[video_id] = VideoJob(model, behaviour)
-            return JSONResponse(self._video_object(video_id), headers=_cost_header(behaviour))
+            return self._start(str(values["model"]))
+
+        async def edit_video(request: Request) -> Response:
+            # LiteLLM extends a Veo video through this endpoint: JSON with the source video's id.
+            body = await request.json()
+            video = body.get("video")
+            source_id = video.get("id") if isinstance(video, dict) else video
+            record = {
+                "kind": "edit",
+                "path": request.url.path,
+                "source_id": source_id,
+                **{key: body.get(key) for key in ("model", "prompt", "user")},
+                "body": body,
+                "content_type": request.headers.get("content-type"),
+            }
+            self.requests.append(record)
+            if (refused := self._refused(request)) is not None:
+                return refused
+            return self._from_video(source_id, "edits")
+
+        async def remix_video(request: Request) -> Response:
+            body = await request.json()
+            source_id = request.path_params["video_id"]
+            record = {
+                "kind": "remix",
+                "path": request.url.path,
+                "source_id": source_id,
+                **{key: body.get(key) for key in ("model", "prompt", "user")},
+                "body": body,
+                "content_type": request.headers.get("content-type"),
+            }
+            self.requests.append(record)
+            if (refused := self._refused(request)) is not None:
+                return refused
+            return self._from_video(source_id, "remix")
 
         async def video_status(request: Request) -> Response:
             video_id = request.path_params["video_id"]
@@ -427,6 +462,8 @@ class GatewayStub:
                 Route("/v1/images/generations", generations, methods=["POST"]),
                 Route("/v1/images/edits", edits, methods=["POST"]),
                 Route("/v1/videos", create_video, methods=["POST"]),
+                Route("/v1/videos/edits", edit_video, methods=["POST"]),
+                Route("/v1/videos/{video_id}/remix", remix_video, methods=["POST"]),
                 Route("/v1/videos/{video_id}", video_status, methods=["GET"]),
                 Route("/v1/videos/{video_id}/content", video_content, methods=["GET"]),
             ]
@@ -436,6 +473,27 @@ class GatewayStub:
         if request.headers.get("authorization") != f"Bearer {TEST_GATEWAY_KEY}":
             return JSONResponse({"error": {"message": "Invalid key"}}, status_code=401)
         return None
+
+    def _start(self, model: str) -> Response:
+        behaviour = self.behaviours.get(model, Behaviour())
+        if behaviour.mode == "http":
+            return _failure(model, behaviour.status)
+        # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
+        video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
+        self.jobs[video_id] = VideoJob(model, behaviour)
+        return JSONResponse(self._video_object(video_id), headers=_cost_header(behaviour))
+
+    def _from_video(self, source_id: object, endpoint: str) -> Response:
+        """A job made from an earlier one, by the model that made that one (LiteLLM reads it from the id)."""
+        source = self.jobs.get(source_id) if isinstance(source_id, str) else None
+        if source is None:
+            return JSONResponse({"error": {"message": "video not found"}}, status_code=404)
+        if source.status != "completed":
+            return JSONResponse({"error": {"message": "the source video is not complete"}}, status_code=400)
+        if endpoint not in source.behaviour.endpoints:
+            message = f"video {endpoint} is not supported for {source.model}"
+            return JSONResponse({"error": {"message": message}}, status_code=500)
+        return self._start(source.model)
 
     def _video_object(self, video_id: str) -> dict[str, object]:
         job = self.jobs[video_id]
@@ -471,6 +529,23 @@ class GatewayStub:
             {"created": 0, "data": [{"b64_json": base64.b64encode(data).decode()}]},
             headers=_cost_header(behaviour),
         )
+
+
+def _instances(extra_body: object) -> dict[str, object] | None:
+    """`extra_body.instances` of a create, with every image's base64 decoded into bytes."""
+    if not isinstance(extra_body, dict) or not isinstance(extra_body.get("instances"), dict):
+        return None
+
+    def decoded(value: object) -> object:
+        if isinstance(value, dict) and "bytesBase64Encoded" in value:
+            return {**value, "bytesBase64Encoded": base64.b64decode(value["bytesBase64Encoded"])}
+        if isinstance(value, dict):
+            return {key: decoded(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [decoded(item) for item in value]
+        return value
+
+    return decoded(extra_body["instances"])  # type: ignore[return-value]
 
 
 def _cost_header(behaviour: Behaviour) -> dict[str, str]:

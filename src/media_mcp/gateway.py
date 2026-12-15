@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
-import errno
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -16,6 +15,7 @@ import anyio
 import httpx2
 
 from . import images, videos
+from .store import write_making_room
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,8 @@ VIDEO_HEAD_BYTES = 12
 # The header in which LiteLLM reports what a call cost, in US dollars.
 COST_HEADER = "x-litellm-response-cost"
 MAX_VIDEO_ID_CHARS = 4096
+# Veo's reference image type for a character or object to keep ("style" takes one image, on few models).
+VEO_REFERENCE_TYPE = "asset"
 
 
 class GatewayError(Exception):
@@ -142,27 +144,59 @@ class Gateway:
         size: str | None,
         seconds: int | None,
         image: InputImage | None,
+        last_frame: InputImage | None = None,
+        references: Sequence[InputImage] = (),
         user: str,
     ) -> StartedVideo:
-        """Start a video job (never tried again: each start may be billed) and return its id."""
-        fields: dict[str, str] = {"model": model, "prompt": prompt, "user": user}
+        """Start a video job (never tried again: each start may be billed) and return its id.
+
+        A starting frame alone goes as the file `input_reference`, as the OpenAI SDK sends it. A last frame
+        and reference images have no field in the OpenAI videos API: they go, with the starting frame, in
+        Veo's form in `extra_body.instances`, which LiteLLM merges into the request to Vertex AI.
+        """
+        fields: dict[str, object] = {"model": model, "prompt": prompt, "user": user}
         if size:
             fields["size"] = size
         if seconds is not None:
             fields["seconds"] = str(seconds)
-        if image is None:
+        if last_frame is not None or references:
+            instance: dict[str, object] = {}
+            if image is not None:
+                instance["image"] = _veo_image(image)
+            if last_frame is not None:
+                instance["lastFrame"] = _veo_image(last_frame)
+            if references:
+                instance["referenceImages"] = [
+                    {"image": _veo_image(reference), "referenceType": VEO_REFERENCE_TYPE}
+                    for reference in references
+                ]
+            fields["extra_body"] = {"instances": instance}
+            response = await self._post("videos", json=fields)
+        elif image is None:
             response = await self._post("videos", json=fields)
         else:
-            # The starting frame goes as a file, like the OpenAI SDK sends input_reference.
             upload = (f"start.{_ext(image.mime_type)}", image.data, image.mime_type)
-            response = await self._post("videos", data=fields, files=[("input_reference", upload)])
-        job = _json_object(response)
-        video_id = job.get("id")
-        if not isinstance(video_id, str) or not video_id.strip(".") or len(video_id) > MAX_VIDEO_ID_CHARS:
-            raise GatewayError("the gateway answered without a video id")
-        if job.get("status") in VIDEO_FAILED:
-            raise GatewayError(_failure_text(job))
-        return StartedVideo(video_id, _cost(response, job))
+            response = await self._post(
+                "videos",
+                data={key: str(value) for key, value in fields.items()},
+                files=[("input_reference", upload)],
+            )
+        return _started(response)
+
+    async def extend_video(self, *, model: str, video_id: str, prompt: str, user: str) -> StartedVideo:
+        """Start a job that continues the gateway's video `video_id` (never tried again) and return its id.
+
+        LiteLLM extends a Veo video through the videos edits endpoint: it reads the video from the gateway's
+        job and asks Veo for its continuation. The model is the one that made the video.
+        """
+        body = {"model": model, "prompt": prompt, "video": {"id": video_id}, "user": user}
+        return _started(await self._post("videos/edits", json=body))
+
+    async def remix_video(self, *, model: str, video_id: str, prompt: str, user: str) -> StartedVideo:
+        """Start a job that remakes the gateway's video `video_id` from a prompt (never tried again) and
+        return its id, through the OpenAI videos API's remix endpoint."""
+        body = {"model": model, "prompt": prompt, "user": user}
+        return _started(await self._post("videos/" + quote(video_id, safe="") + "/remix", json=body))
 
     async def finish_video(
         self,
@@ -233,7 +267,7 @@ class Gateway:
                         raise GatewayError("the model returned a video that is too large")
                     if len(head) < VIDEO_HEAD_BYTES:
                         head += chunk[: VIDEO_HEAD_BYTES - len(head)]
-                    await _write(file, chunk, make_room)
+                    await write_making_room(file, chunk, make_room)
         except httpx2.HTTPError as exc:
             raise _transport_error(exc) from None
         if not size:
@@ -275,17 +309,20 @@ class Gateway:
         return Image(data, _cost(response, body))
 
 
-async def _write(file: object, chunk: bytes, make_room: Callable[[int], int]) -> None:
-    """Write all of `chunk`; on a full disk delete old results and go on from the byte where it stopped."""
-    rest = memoryview(chunk)
-    while rest:
-        try:
-            written = await file.write(rest)  # type: ignore[attr-defined]
-        except OSError as exc:
-            if exc.errno != errno.ENOSPC or not make_room(len(rest)):
-                raise
-            continue
-        rest = rest[written:]
+def _started(response: httpx2.Response) -> StartedVideo:
+    """The id of a video job the gateway answered a start with, and its cost."""
+    job = _json_object(response)
+    video_id = job.get("id")
+    if not isinstance(video_id, str) or not video_id.strip(".") or len(video_id) > MAX_VIDEO_ID_CHARS:
+        raise GatewayError("the gateway answered without a video id")
+    if job.get("status") in VIDEO_FAILED:
+        raise GatewayError(_failure_text(job))
+    return StartedVideo(video_id, _cost(response, job))
+
+
+def _veo_image(image: InputImage) -> dict[str, str]:
+    """An image as Veo takes it in a request instance."""
+    return {"bytesBase64Encoded": base64.b64encode(image.data).decode("ascii"), "mimeType": image.mime_type}
 
 
 def _json_object(response: httpx2.Response) -> dict[str, object]:

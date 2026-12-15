@@ -11,6 +11,7 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
+import anyio
 import httpx2
 import psycopg
 import pytest
@@ -18,6 +19,7 @@ import pytest
 from media_mcp import jobs
 from media_mcp.db import UNAVAILABLE, Database
 from media_mcp.jobs import JobRunner
+from media_mcp.store import StoreWriteError
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, TEST_GATEWAY_KEY, Behaviour
 
@@ -569,6 +571,82 @@ def test_a_frame_file_no_running_job_names_is_removed_at_the_start(started):
     orphan.write_bytes(b"x")
     started.start(public_url=PUBLIC_URL)
     assert not orphan.exists()
+
+
+class Inputs:
+    """Input files of jobs in `directory`, whose writing can fail or hang."""
+
+    def __init__(self, directory, *, fail: bool = False, hang: anyio.Event | None = None) -> None:
+        self.directory = directory
+        self._fail = fail
+        self._hang = hang
+
+    async def write_input(self, name: str, data: bytes) -> None:
+        (self.directory / name).write_bytes(data)
+        if self._fail:
+            raise StoreWriteError
+        if self._hang is not None:
+            self._hang.set()
+            await anyio.sleep_forever()
+
+
+async def stored_job(db: Database, job_id: str) -> tuple[str, str | None]:
+    async with db.connection() as connection:
+        cursor = await connection.execute("SELECT state, error FROM job WHERE id = %s", (job_id,))
+        row = await cursor.fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+@pytest.mark.anyio
+async def test_a_job_whose_inputs_cannot_be_written_ends_failed_at_once(database_url, tmp_path):
+    db = Database(database_url)
+    await db.open()
+    try:
+        runner = JobRunner(db, files=Inputs(tmp_path, fail=True))
+        async with runner.running(grace_seconds=0):
+            with pytest.raises(StoreWriteError):
+                await runner.create(
+                    user_id="u", chat_id=None, tool="generate_video", arguments={}, inputs={"image": b"x"}
+                )
+            async with db.connection() as connection:
+                cursor = await connection.execute("SELECT id FROM job")
+                [(job_id,)] = await cursor.fetchall()
+            assert await stored_job(db, job_id) == ("failed", str(StoreWriteError()))
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
+async def test_a_call_cancelled_while_its_inputs_are_written_leaves_no_running_job(database_url, tmp_path):
+    db = Database(database_url)
+    await db.open()
+    try:
+        writing = anyio.Event()
+        runner = JobRunner(db, files=Inputs(tmp_path, hang=writing))
+        async with runner.running(grace_seconds=0):
+            async with anyio.create_task_group() as group:
+
+                async def call() -> None:
+                    await runner.create(
+                        user_id="u",
+                        chat_id=None,
+                        tool="generate_video",
+                        arguments={},
+                        inputs={"image": b"x", "last_frame": b"y"},
+                    )
+
+                group.start_soon(call)
+                await writing.wait()
+                group.cancel_scope.cancel()
+            async with db.connection() as connection:
+                cursor = await connection.execute("SELECT id FROM job")
+                [(job_id,)] = await cursor.fetchall()
+            assert await stored_job(db, job_id) == ("failed", jobs.NOT_STARTED)
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        await db.close()
 
 
 # --- the database: a stale job, an outage, readiness --------------------------------------------------------

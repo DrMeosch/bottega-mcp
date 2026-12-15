@@ -35,7 +35,7 @@ from .openwebui import AuthError, OpenWebUI
 from .rest import CHAT_ID_HEADER, RestApi
 from .service import Caller, LinkSigner, MediaService
 from .store import MediaStore
-from .tools import CALLER_KEY, build_registry
+from .tools import CALLER_KEY, build_registry, offered_video_tools
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,8 @@ VIDEO_INSTRUCTIONS = (
     " Use generate_video only when the user asks for a video; it takes minutes, and its result is a "
     "link to the video (handle vid_...), not an image."
 )
+EXTEND_INSTRUCTIONS = " Use extend_video to continue a video this server made into a longer one."
+REMIX_INSTRUCTIONS = " Use remix_video to change a video this server made from a prompt."
 
 # How often the heartbeats of the jobs are renewed (and what waits for the database is written).
 MAINTENANCE_SECONDS = 5.0
@@ -74,7 +76,7 @@ def create_app(settings: Settings) -> Starlette:
         max_bytes=settings.store_max_bytes,
         min_free_bytes=settings.store_min_free_bytes,
     )
-    runner = JobRunner(db, frames_dir=store.directory)
+    runner = JobRunner(db, files=store)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
@@ -104,16 +106,15 @@ def create_app(settings: Settings) -> Starlette:
         links=links,
     )
 
-    video_enabled = bool(settings.video_model and settings.public_url)
-    if settings.video_model and not settings.public_url:
+    if not settings.public_url and (
+        settings.video_model or settings.video_extend_models or settings.video_remix_models
+    ):
         logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
-    instructions = INSTRUCTIONS + (VIDEO_INSTRUCTIONS if video_enabled else "")
+    instructions = INSTRUCTIONS + video_instructions(offered_video_tools(settings))
     mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     metrics = Metrics()
-    registry = build_registry(
-        settings, service=service, runner=runner, store=store, metrics=metrics, video_enabled=video_enabled
-    )
+    registry = build_registry(settings, service=service, runner=runner, store=store, metrics=metrics)
     registry.register_mcp(mcp)
     tokens = TokenTable(settings.client_tokens)
     rest = RestApi(registry, tokens, jwt_secret=settings.openwebui_jwt_secret)
@@ -276,6 +277,14 @@ _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 CHUNK_BYTES = 256 * 1024
 # How often expired results are deleted, in seconds.
 SWEEP_SECONDS = 60.0
+
+
+def video_instructions(tools: list[str]) -> str:
+    """The part of the server instructions about the video tools that are offered."""
+    text = VIDEO_INSTRUCTIONS if "generate_video" in tools else ""
+    text += EXTEND_INSTRUCTIONS if "extend_video" in tools else ""
+    text += REMIX_INSTRUCTIONS if "remix_video" in tools else ""
+    return text
 
 
 def _ranged(request: Request, file: BinaryIO, *, media_type: str, headers: dict[str, str]) -> Response:

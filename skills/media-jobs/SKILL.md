@@ -5,7 +5,7 @@ description: Use when a media tool answered with a job id instead of its result 
 
 # Jobs and earlier results of the media tools
 
-Every call of `generate_image`, `edit_image` and `generate_video` runs as a job on the media server. The server keeps each job, and each result with its prompt, in its database, so they can be found again later, also after the server restarted. Users only ever see their own jobs and results.
+Every call of `generate_image`, `edit_image`, `generate_video`, `extend_video` and `remix_video` runs as a job on the media server. The server keeps each job, and each result with its prompt, in its database, so they can be found again later, also after the server restarted. Users only ever see their own jobs and results.
 
 ## A job id instead of a result
 
@@ -29,7 +29,7 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 
 `list_results` lists the user's images and videos, newest first, from every chat: the handle, kind, model, the start of the prompt, when it was made and when it expires, what the gateway reported it cost (`null` when it did not say), and a link while the file is kept. Use it when the user refers to an earlier result ("the video from yesterday"). `kind` limits it to images or videos; `limit` sets how many (20 by default); for the next page pass the last handle of the page as `before`. A result that expired stays listed, marked expired and without a link: it cannot be shown or edited any more, so offer to make it again.
 
-A handle from another chat can be shown with its link, but `edit_image` and `generate_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it.
+A handle from another chat can be shown with its link, but `edit_image`, `generate_video`, `extend_video` and `remix_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it. A video from another chat cannot be extended or remixed; offer to make a new one.
 
 ## The job list
 
