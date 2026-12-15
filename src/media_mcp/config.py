@@ -7,12 +7,15 @@ Model names have no defaults in code: the deployment chooses them.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import psycopg
+from argon2 import extract_parameters
+from argon2.exceptions import InvalidHashError
 from psycopg.conninfo import conninfo_to_dict
 
 from .access import ClientToken, TokenConfigError, parse_tokens
@@ -32,6 +35,8 @@ MIN_LINK_KEY_CHARS = 32
 MIN_JWT_SECRET_CHARS = 16
 # A route is a model and at most one fallback.
 MAX_ROUTE_MODELS = 2
+# The admin account's username: printable, without spaces, at most this long.
+ADMIN_USERNAME = re.compile(r"[^\s\x00-\x1f\x7f]{1,64}")
 
 
 class ConfigError(ValueError):
@@ -113,6 +118,12 @@ class Settings:
     client_tokens: tuple[ClientToken, ...] = field(default=(), repr=False)
     openwebui_jwt_secret: str | None = field(default=None, repr=False)
 
+    # The admin account of the admin pages (/images/admin/): a username and the Argon2 hash of its password
+    # (PHC string), both or neither (neither: there are no admin pages), and how long a sign-in lasts
+    admin_username: str | None = None
+    admin_password_hash: str | None = field(default=None, repr=False)
+    admin_session_hours: float = 12.0
+
     # Server
     port: int = 8000
     log_level: str = "INFO"
@@ -186,6 +197,9 @@ class Settings:
             client_tokens=client_tokens,
             openwebui_jwt_secret=reader.text("OPENWEBUI_JWT_SECRET"),
             gallery_link_days=reader.number("GALLERY_LINK_DAYS", 30.0),
+            admin_username=reader.text("ADMIN_USERNAME"),
+            admin_password_hash=reader.text("ADMIN_PASSWORD_HASH"),
+            admin_session_hours=reader.number("ADMIN_SESSION_HOURS", 12.0, minimum=0.1, maximum=8760),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
@@ -199,6 +213,7 @@ class Settings:
                 f"{PREFIX}OPENWEBUI_JWT_SECRET must have at least {MIN_JWT_SECRET_CHARS} characters "
                 "(the same value as Open WebUI's FORWARD_USER_INFO_HEADER_JWT_SECRET)"
             )
+        _check_admin(settings)
         if not os.path.isabs(settings.store_dir):
             raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
         if settings.store_max_bytes and settings.max_image_bytes > settings.store_max_bytes:
@@ -206,6 +221,29 @@ class Settings:
         if settings.store_max_bytes and settings.max_video_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_VIDEO_MB must not exceed {PREFIX}STORE_MAX_MB")
         return settings
+
+
+def _check_admin(settings: Settings) -> None:
+    """ConfigError when the admin account is half configured or its hash is not an Argon2 hash. The message
+    never shows the hash."""
+    username, password_hash = settings.admin_username, settings.admin_password_hash
+    if (username is None) != (password_hash is None):
+        raise ConfigError(
+            f"{PREFIX}ADMIN_USERNAME and {PREFIX}ADMIN_PASSWORD_HASH configure the admin account together: "
+            f"set both, or neither (then there are no admin pages); only {PREFIX}"
+            + ("ADMIN_USERNAME" if username is not None else "ADMIN_PASSWORD_HASH")
+            + " is set"
+        )
+    if username is not None and not ADMIN_USERNAME.fullmatch(username):
+        raise ConfigError(f"{PREFIX}ADMIN_USERNAME must be 1 to 64 printable characters without spaces")
+    if password_hash is not None:
+        try:
+            extract_parameters(password_hash)
+        except InvalidHashError:
+            raise ConfigError(
+                f"{PREFIX}ADMIN_PASSWORD_HASH is not an Argon2 hash (its value is not shown): "
+                "`python -m media_mcp hash-password` prints one ($argon2id$...)"
+            ) from None
 
 
 class _Reader:
@@ -260,7 +298,7 @@ class _Reader:
             return None
         return self.number(name, 0.0, minimum=minimum)
 
-    def number(self, name: str, default: float, *, minimum: float = 1) -> float:
+    def number(self, name: str, default: float, *, minimum: float = 1, maximum: float | None = None) -> float:
         value = self.text(name)
         if value is None:
             return default
@@ -268,8 +306,12 @@ class _Reader:
             number = float(value)
         except ValueError:
             raise ConfigError(f"{PREFIX}{name} must be a number") from None
+        if not math.isfinite(number):
+            raise ConfigError(f"{PREFIX}{name} must be a finite number")
         if number < minimum:
             raise ConfigError(f"{PREFIX}{name} must be at least {minimum:g}")
+        if maximum is not None and number > maximum:
+            raise ConfigError(f"{PREFIX}{name} must be at most {maximum:g}")
         return number
 
     def megabytes(self, name: str, default: float, *, minimum: float = 1) -> int:

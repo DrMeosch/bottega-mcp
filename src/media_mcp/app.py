@@ -1,5 +1,5 @@
 """The ASGI application: MCP over Streamable HTTP behind Open WebUI session auth, the same tools as REST
-routes behind client tokens, the probes, the metrics and the download links."""
+routes behind client tokens, the probes, the metrics, the download links, the gallery and the admin pages."""
 
 from __future__ import annotations
 
@@ -23,9 +23,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__, images, videos
 from .access import TokenTable, bearer, is_local_scrape
+from .admin import AdminPages, not_configured_routes
+from .admin_auth import AdminAccount
 from .config import Settings
 from .db import Database, DatabaseUnavailable
-from .gallery import Gallery
+from .gallery import Gallery, Thumbnails
 from .gateway import Gateway
 from .jobs import JobRunner
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
@@ -34,6 +36,7 @@ from .openwebui import AuthError, OpenWebUI
 from .rest import CHAT_ID_HEADER, RestApi
 from .service import Caller, LinkSigner, MediaService
 from .serving import ranged
+from .stats import Statistics
 from .store import MediaStore
 from .tools import CALLER_KEY, build_registry, offered_video_tools
 
@@ -101,11 +104,14 @@ def create_app(settings: Settings) -> Starlette:
     )
     links = None
     gallery = None
+    # The thumbnails the gallery and the admin pages show, made once for both.
+    thumbs = Thumbnails()
+    # A key that outlives the process, so that links and forms keep working after a restart.
+    key = settings.link_signing_key.encode() if settings.link_signing_key else None
     if settings.public_url:
-        # A key that outlives the process, so that links keep working after a restart.
-        key = settings.link_signing_key.encode() if settings.link_signing_key else store.link_key()
+        key = key or store.link_key()
         links = LinkSigner(settings.public_url, key, gallery_seconds=settings.gallery_link_days * 86400)
-        gallery = Gallery(store, links)
+        gallery = Gallery(store, links, thumbs=thumbs)
     service = MediaService(
         settings,
         store=store,
@@ -126,6 +132,16 @@ def create_app(settings: Settings) -> Starlette:
     mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
 
     metrics = Metrics()
+    admin = None
+    if settings.admin_username and settings.admin_password_hash:
+        account = AdminAccount(
+            settings.admin_username,
+            settings.admin_password_hash,
+            db=db,
+            key=key or store.link_key(),
+            lifetime_seconds=settings.admin_session_hours * 3600,
+        )
+        admin = AdminPages(store, runner, account, Statistics(db), metrics=metrics, thumbs=thumbs)
     registry = build_registry(settings, service=service, runner=runner, store=store, metrics=metrics)
     registry.register_mcp(mcp)
     tokens = TokenTable(settings.client_tokens)
@@ -237,6 +253,8 @@ def create_app(settings: Settings) -> Starlette:
                 if time.monotonic() - swept >= SWEEP_SECONDS:
                     swept = time.monotonic()
                     await store.expire()
+                    if admin is not None:
+                        await admin.account.purge()
                 elif store.unwritten:
                     await store.flush()
             except DatabaseUnavailable:
@@ -251,6 +269,9 @@ def create_app(settings: Settings) -> Starlette:
         await db.open()
         try:
             await store.load()
+            if admin is not None:
+                # The sessions of an earlier username or password hash end at once.
+                await admin.account.purge()
             async with (
                 openwebui_client,
                 gateway_client,
@@ -278,6 +299,9 @@ def create_app(settings: Settings) -> Starlette:
             *rest.routes(),
             # The gallery pages are under /images/gallery/, beside the download links.
             *([] if gallery is None else gallery.routes()),
+            # The admin pages are under /images/admin/; without the admin account, every address there is
+            # unknown (404).
+            *(not_configured_routes() if admin is None else admin.routes()),
             Route("/images/{handle}", download, methods=["GET"]),
             Mount("/", app=SessionAuth(mcp_app, openwebui)),
         ],

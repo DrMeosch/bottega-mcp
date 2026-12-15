@@ -19,6 +19,10 @@ Only the latest image (`ghcr.io/drmeosch/media-mcp:latest`) receives fixes.
   `session`): a session, sub-agent or automation token. It checks the token against Open WebUI, uses
   it only to read that user's files from Open WebUI, never sends it anywhere else and never logs it.
 - It must run on an internal network next to Open WebUI, not exposed to the internet.
+- The optional admin pages (`/images/admin/`) are protected by one admin account whose password is
+  configured only as an Argon2id hash, with sessions in the database, `__Host-` cookies, form tokens,
+  cross-site checks and a limit on failed sign-ins per client address. That account sees and manages
+  every user's results and jobs.
 - Images and videos are kept as owner-only files in the store directory, per user (and per chat), for a
   limited time, also across a restart, and are deleted when they expire.
 

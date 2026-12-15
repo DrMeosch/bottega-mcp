@@ -447,22 +447,39 @@ class JobRunner:
         state: State | None = None,
         limit: int = DEFAULT_LIST_LIMIT,
         before: str | None = None,
+        after: str | None = None,
+        tool: str | None = None,
     ) -> list[Job]:
-        """The jobs of `user_id` (None: of every user), newest first, after the job `before` when given."""
+        """The jobs of `user_id` (None: of every user), newest first: older than the job `before` when given,
+        or newer than the job `after` (the page before), of `state` and of `tool` when given."""
         limit = max(1, min(limit, MAX_LIST_LIMIT))
+        owner = "(%(user)s::text IS NULL OR user_id = %(user)s)"
+        position = f"(SELECT created_at, id FROM job WHERE id = %({{name}})s AND {owner})"  # noqa: S608
+        where = (
+            f"{owner} AND (%(state)s::text IS NULL OR state = %(state)s) "
+            "AND (%(tool)s::text IS NULL OR tool = %(tool)s)"
+        )
+        if before is not None:
+            where += " AND (created_at, id) < " + position.format(name="before")
+        if after is not None:
+            where += " AND (created_at, id) > " + position.format(name="after")
+        order = "ASC" if after is not None and before is None else "DESC"
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                f"SELECT {_COLUMNS} FROM job "  # noqa: S608 - constant columns
-                "WHERE (%(user)s::text IS NULL OR user_id = %(user)s) "
-                "AND (%(state)s::text IS NULL OR state = %(state)s) "
-                "AND (%(before)s::text IS NULL OR (created_at, id) < "
-                "(SELECT created_at, id FROM job WHERE id = %(before)s "
-                "AND (%(user)s::text IS NULL OR user_id = %(user)s))) "
-                "ORDER BY created_at DESC, id DESC LIMIT %(limit)s",
-                {"user": user_id, "state": state, "before": before, "limit": limit},
+                f"SELECT {_COLUMNS} FROM job WHERE {where} "  # noqa: S608 - constant fragments
+                f"ORDER BY created_at {order}, id {order} LIMIT %(limit)s",
+                {
+                    "user": user_id,
+                    "state": state,
+                    "tool": tool,
+                    "before": before,
+                    "after": after,
+                    "limit": limit,
+                },
             )
             rows = await cursor.fetchall()
-        return [self._with_pending(_job_of(row)) for row in rows]
+        jobs = [self._with_pending(_job_of(row)) for row in rows]
+        return jobs[::-1] if order == "ASC" else jobs
 
     def _with_pending(self, job: Job) -> Job:
         outcome = self._outcomes.get(job.id)

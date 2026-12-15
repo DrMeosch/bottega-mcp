@@ -195,7 +195,8 @@ When `MEDIA_MCP_PUBLIC_URL` is set, every answer that names a result (the tools 
 
 With `MEDIA_MCP_PUBLIC_URL` set, every user has a personal gallery: web pages with all of their images and
 videos from every chat, that work in any browser, on a phone too, also when Open WebUI is down or the chat
-is gone. There are no accounts and no cookies: the link is the key.
+is gone. The gallery has no accounts and no cookies: the link is the key (the admin session of the
+"Admin pages" opens no gallery).
 
 - **Index** (`/images/gallery/<token>/`): the user's results, newest first, 50 per page with Newer and
   Older links, filtered to all, images or videos. Each entry has a thumbnail (for a video its poster frame with a play marker), the
@@ -250,6 +251,85 @@ The Delete button (after its confirmation page) deletes the result's file at onc
 `deleted`, with the time and who deleted it. The result stays in the gallery and in `list_results` as
 deleted history, without its content; its file, thumbnail and download routes answer 404 like any result
 that is no longer kept.
+
+## Admin pages
+
+The admin pages show every user's results, jobs and spend in a browser, under `/images/admin/`, for one
+admin account. They work without Open WebUI and on a phone. Without the account configured there are no
+admin pages: every address under `/images/admin/` answers 404.
+
+**The account.** Set both `MEDIA_MCP_ADMIN_USERNAME` and `MEDIA_MCP_ADMIN_PASSWORD_HASH`, the Argon2id hash
+of the password (a PHC string, `$argon2id$v=19$...`). The password itself is configured nowhere. Make the
+hash with the server's own command, which asks for the password twice without showing it, or reads it from
+the first line of its standard input (never from its arguments, which other users of the machine can see):
+
+```sh
+docker run --rm -it ghcr.io/drmeosch/media-mcp:latest python -m media_mcp hash-password
+```
+
+Put the printed hash in your secret store, like the other secrets (in an env file, keep it on one line; in
+a Compose file, write each `$` as `$$`). The server refuses to start when only one of the two variables is
+set or when the hash is not an Argon2 hash, with an error that names the variables and does not show the
+value. A password has at least 12 characters.
+
+**Sessions.** Signing in opens a session in the database, so it survives a closed browser and a restart of
+the server. The browser keeps it in the cookie `__Host-media_mcp_admin` (`Secure`, `HttpOnly`,
+`SameSite=Strict`, `Path=/`), which holds a random token; the database keeps only its SHA-256. A session
+lasts `MEDIA_MCP_ADMIN_SESSION_HOURS` (12 by default) from the sign-in, however much it is used, and then
+the pages ask to sign in again. The Sign out button ends it at once. A new username or password hash ends
+every session at once (a session belongs to the account it was opened for). Ended sessions are deleted at
+the next sign-in or by the minutely retention sweep. Because the cookie is `Secure`, browsers send it only
+over HTTPS (or to `localhost`): reach the pages over HTTPS.
+
+**Pages.** All are plain HTML made by the server, like the gallery's, without scripts or anything loaded
+from elsewhere.
+
+- **Results** (`/images/admin/results/`): every user's results, newest first, 50 per page with Newer and
+  Older links that keep the filters: user, kind, model, tool, and a date range (from and to, UTC days,
+  both included). Each entry has the thumbnail (for a video its poster), the user and the client it came
+  through, the tool, the model, the start of the prompt, when it was made, and when it expires or that it
+  is pinned; deleted and expired results stay listed as history.
+- **Result page** (`/images/admin/results/<handle>`): the gallery's result page with the user, the client,
+  the tool and the chat. Download, Pin, Unpin and Delete (after a confirmation page) work for any user's
+  result; a pin or a delete records the admin (`admin-account:<username>`) as who made it. Videos are
+  streamed with byte ranges.
+- **Jobs** (`/images/admin/jobs/`): every user's jobs, newest first, 50 per page, filtered by user, tool and
+  state. A **job page** shows its timings (created, started, finished, duration), its state, error, gateway
+  model and attempt, a link to its result, and its arguments, without anything secret: values named like a
+  token, key, secret, password, cookie or authorization, and bearer tokens, JWTs and API keys inside
+  other text (never the prompt) are removed, and
+  image bytes (a data URL or base64 text) are replaced by their size. A running job can be cancelled, a
+  finished one deleted (after a confirmation page).
+- **Statistics** (`/images/admin/stats`): the tool calls (jobs), the failed ones, the results and the spend
+  (what the gateway reported the results cost, in its currency) today, this week, this month and all time,
+  and per day for the last 31 days, per week for 12 weeks or per month for 12 months, each also broken down
+  by user, tool or model. Days, ISO weeks (from Monday) and months are in UTC. The figures come from the
+  database's rows, never from the process's counters, so they survive a restart; a job a user deleted is no
+  longer counted as a call. The queries use the time indexes; at 100 000 results and jobs the page takes
+  well under a second.
+
+**Requests.** Every form post (the sign-in too) carries a token: for the pages, an HMAC with the link
+signing key over the session; for the sign-in form, over a random value in a second `__Host-` cookie. A post
+is also refused (403) when the browser says it comes from another site (`Sec-Fetch-Site` other than
+`same-origin` or `none`; from a browser without that header, an `Origin` other than the `Host`). Every
+answer is sent with `Content-Security-Policy: default-src 'none'` plus only the page's own style, images and
+media from the server, forms back to it, `frame-ancestors 'none'` and `base-uri 'none'`, and
+`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+`X-Frame-Options: DENY`.
+
+**Failed sign-ins.** After 5 failed sign-ins from one client address within 15 minutes, its sign-ins are
+refused (HTTP 429, with `Retry-After`) until the oldest failure is 15 minutes old. Every sign-in answer
+comes a second after the request at the earliest, and at most two passwords are checked at once. The
+client address is the one the server sees: behind a reverse proxy, that is the proxy's, unless the proxy
+is trusted with uvicorn's `FORWARDED_ALLOW_IPS` (then the `X-Forwarded-For` address it sends); an IPv6
+client counts by its /64. The count is kept in the server's memory: a restart clears it. Sign-ins are
+counted in `/metrics` (`media_mcp_admin_sign_ins_total{outcome}`, without user names), and every failure
+is logged with the client address, never with the password or a token.
+
+**Route.** The admin pages are under `/images/`, like the download links and the gallery: a reverse proxy
+that forwards `/images/` to the server serves them too, and nothing else needs to be routed. Keep `/mcp`
+unrouted. The admin session opens only the admin pages: it is not accepted by the REST routes, MCP or the
+gallery, and the admin pages accept no gallery link and no client token. REST admin tokens work as before.
 
 ## Skills
 
@@ -448,7 +528,10 @@ Each call then carries the user, and the results are theirs, the same as over MC
 - `media_mcp_jobs{state}`: the jobs in the database by state;
 - `media_mcp_spend_total{tool, model}`: what the gateway reported the results cost, summed over every
   result in the database (in the gateway's currency; LiteLLM reports US dollars);
-- `media_mcp_database_up`: whether the database answered this scrape.
+- `media_mcp_database_up`: whether the database answered this scrape;
+- `media_mcp_admin_sign_ins_total{outcome}`: sign-ins of the admin pages since the start: `ok`, `failed`
+  (wrong username or password), `limited` (too many failures of the client), `busy` (too many password
+  checks waiting) or `refused` (no valid form token, or from another site).
 
 The jobs and the spend come from the database, so they survive a restart; the call counters start again
 at zero, which Prometheus handles. No label holds a user, a token name, a prompt or a handle. A scrape needs
@@ -603,6 +686,9 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |
 | `MEDIA_MCP_ADMIN_TOKENS` | none | Admin client tokens, which reach every user's results and jobs, `name:token,...`. |
 | `MEDIA_MCP_OPENWEBUI_JWT_SECRET` | none | Secret (at least 16 characters) of the `X-OpenWebUI-User-Jwt` header: Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`. |
+| `MEDIA_MCP_ADMIN_USERNAME` | none | Username of the admin account of the admin pages (see "Admin pages"). Set it together with `MEDIA_MCP_ADMIN_PASSWORD_HASH`, or neither. |
+| `MEDIA_MCP_ADMIN_PASSWORD_HASH` | none | Argon2id hash (PHC string) of the admin password, from `python -m media_mcp hash-password`. Keep it in your secret store. |
+| `MEDIA_MCP_ADMIN_SESSION_HOURS` | `12` | How long an admin session lasts after its sign-in, in hours (at most `8760`). |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -626,7 +712,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 - **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
   If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
   proxy (it serves the download links of both images and videos, with byte ranges so that browsers can
-  seek in a video, and the gallery under `/images/gallery/`), never `/mcp`. That address does not need to
+  seek in a video, the gallery under `/images/gallery/` and the admin pages under `/images/admin/`), never
+  `/mcp`. That address does not need to
   be reachable from the internet. To reach the REST routes from elsewhere, for example while Open WebUI is
   down, route `/api/v1/tools/` (and, if wanted, `/openapi.json` and `/docs`) through the proxy too, over
   HTTPS: every call needs a client token.
@@ -638,6 +725,11 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   and delete that user's results, and no one else's, until the link expires (`MEDIA_MCP_GALLERY_LINK_DAYS`).
   Tell users not to share them. A link cannot be revoked on its own before it expires; changing
   `MEDIA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
+- **The admin account sees everything.** Its pages show, download, pin and delete every user's results,
+  cancel and delete every user's jobs, and show every prompt. Use a long, unique password and keep its hash
+  in your secret store; a new hash ends every session at once. Reach the pages over HTTPS only. Failed
+  sign-ins are limited per client address, in memory (a restart clears the count): behind a reverse proxy,
+  trust it with `FORWARDED_ALLOW_IPS`, or all users count as the proxy's address.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them. Jobs and the
   result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`,
   `pin_result`, `unpin_result` and the gallery reach only the caller's own, except for an admin client

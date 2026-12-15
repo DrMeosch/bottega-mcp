@@ -1,4 +1,7 @@
-"""Run the server: python -m media_mcp"""
+"""Run the server: python -m media_mcp
+
+`python -m media_mcp hash-password` prints the Argon2 hash of the admin password instead (see admin_auth).
+"""
 
 from __future__ import annotations
 
@@ -8,13 +11,21 @@ import sys
 import anyio
 import uvicorn
 
+from .admin_auth import hash_password
 from .app import create_app
 from .config import ConfigError, Settings
 from .db import StartupError, prepare
 from .store import StoreDirectoryError
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["hash-password"]:
+        hash_password(argv[1:])
+        return
+    if argv:
+        print("usage: python -m media_mcp [hash-password]", file=sys.stderr)
+        raise SystemExit(2)
     try:
         settings = Settings.from_env()
     except ConfigError as exc:
