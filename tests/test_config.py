@@ -4,9 +4,8 @@ import pathlib
 
 import pytest
 
-from media_mcp import posters
 from media_mcp.config import ConfigError, Settings
-from media_mcp.store import MIB, WRITE_MARGIN_BYTES
+from media_mcp.store import MIB
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MINIMAL = {
@@ -264,11 +263,10 @@ def test_the_pin_limit_is_unset_by_default_so_the_store_derives_it():
 def test_the_largest_new_result_is_the_largest_video_with_its_poster_or_the_largest_image():
     settings = Settings.from_env(CAPPED)
     assert settings.makes_videos
-    video = settings.max_video_bytes + posters.MAX_POSTER_BYTES
-    assert settings.largest_result_bytes == max(settings.max_image_bytes, video) + WRITE_MARGIN_BYTES
+    assert settings.largest_result_bytes == 32 * MIB + 512 * 1024 + 4096
     images_only = Settings.from_env({key: value for key, value in CAPPED.items() if "VIDEO_MODEL" not in key})
     assert not images_only.makes_videos
-    assert images_only.largest_result_bytes == images_only.max_image_bytes + WRITE_MARGIN_BYTES
+    assert images_only.largest_result_bytes == 8 * MIB + 4096
     # an extend or remix model makes videos too
     assert Settings.from_env({**MINIMAL, "MEDIA_MCP_VIDEO_REMIX_MODELS": "r"}).makes_videos
 

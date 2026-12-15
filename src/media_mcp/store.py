@@ -219,6 +219,9 @@ class PinUsage:
     limit: int
     # What the pinned results of the owner asked for take (None: no owner was asked for).
     own: int | None = None
+    # The store's size budget, and the room kept in it for the largest new result (bytes).
+    budget: int = 0
+    reserved: int = 0
 
     @property
     def over(self) -> bool:
@@ -228,6 +231,17 @@ class PinUsage:
 
 def pin_refusal(usage: PinUsage, needed: int) -> str:
     """Why a pin of a result that takes `needed` bytes is refused: the same words on every surface."""
+    if usage.limit <= 0:
+        return (
+            "Not pinned: pinning is off right now because the store has no room to spare beyond what new "
+            f"results need. The store's budget is {megabytes(usage.budget)} and {megabytes(usage.reserved)} "
+            "of it is kept for the largest new result. Free disk space or raise MEDIA_MCP_STORE_MAX_MB."
+        )
+    if needed > usage.limit:
+        return (
+            f"Not pinned: this result ({megabytes(needed)}) is larger than the pin limit "
+            f"({megabytes(usage.limit)}) and cannot be pinned."
+        )
     return (
         f"Not pinned: pins are at their limit. Pinned results take {megabytes(usage.pinned)} of "
         f"{megabytes(usage.limit)}, and this one takes {megabytes(needed)}. Unpin or delete a pinned result "
@@ -681,6 +695,10 @@ class MediaStore:
         changed: StoredMedia | None = None
         try:
             async with self._db.connection() as connection, connection.transaction():
+                current = self._entries.get(handle)
+                if current is None or current.pinned == pinned:  # gone, or changed by another call, meanwhile
+                    return current
+                entry = current
                 if pinned:
                     # The check and the pin are one transaction under a lock that every pin takes, so that
                     # pins made at the same time (by any server on the database) never cross the limit
@@ -725,15 +743,19 @@ class MediaStore:
         at most the budget less the room the largest new result needs, so that pins never take that room.
         Without a cap it follows the free space, so it shrinks as the volume fills.
         """
+        return self._pin_limit_of(self._pin_budget())
+
+    def _pin_budget(self) -> int:
         if self._max_bytes:
-            budget = self._max_bytes
-        else:
-            try:
-                free = shutil.disk_usage(self._dir).free
-            except OSError as exc:
-                logger.warning("cannot read the free space of the store volume: %s", exc)
-                free = 0
-            budget = self._bytes + free - self._min_free_bytes
+            return self._max_bytes
+        try:
+            free = shutil.disk_usage(self._dir).free
+        except OSError as exc:
+            logger.warning("cannot read the free space of the store volume: %s", exc)
+            free = 0
+        return self._bytes + free - self._min_free_bytes
+
+    def _pin_limit_of(self, budget: int) -> int:
         share = self._pin_max_bytes or int(budget * PIN_SHARE)
         return max(0, min(share, budget - self._headroom_bytes))
 
@@ -755,7 +777,14 @@ class MediaStore:
             {"others_than": others_than, "owner": owner},
         )
         pinned, own = await cursor.fetchone()
-        return PinUsage(pinned=pinned, limit=self.pin_limit(), own=None if owner is None else own)
+        budget = self._pin_budget()
+        return PinUsage(
+            pinned=pinned,
+            limit=self._pin_limit_of(budget),
+            own=None if owner is None else own,
+            budget=budget,
+            reserved=self._headroom_bytes,
+        )
 
     async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
         """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark
@@ -1070,6 +1099,13 @@ class MediaStore:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)
         # Pins are never undone for the limit: those over it stay, and new pins wait until they are below it.
         usage = await self.pin_usage()
+        if usage.limit <= 0:
+            logger.warning(
+                "pinning is off: the store's budget of %s leaves no room beyond the %s kept for a new "
+                "result; free disk space or raise MEDIA_MCP_STORE_MAX_MB",
+                megabytes(usage.budget),
+                megabytes(usage.reserved),
+            )
         if usage.over:
             logger.warning(
                 "pinned results take %s, more than the pin limit of %s: they are kept, and new pins are "

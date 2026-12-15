@@ -699,6 +699,19 @@ def test_a_pin_over_the_limit_is_refused_on_the_result_page_and_the_usage_is_sho
     assert row(started, other.handle)["pinned_at"] is not None
 
 
+def test_a_result_larger_than_the_pin_limit_is_refused_with_its_own_message(stack):
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    image = ok(alice.call("generate_image", prompt="too big to pin"))
+    needed = row(started, image.handle)["size_bytes"]
+    started.start(public_url=PUBLIC_URL, pin_max_bytes=needed - 1)
+    answer = connect(started, ALICE_TOKEN, chat_id="chat-1").call("pin_result", handle=image.handle)
+    assert answer.is_error
+    assert "is larger than the pin limit" in answer.text
+    assert "Unpin" not in answer.text
+    assert row(started, image.handle)["pinned_at"] is None
+
+
 def test_pins_over_a_lowered_limit_stay_and_the_pages_say_so(stack):
     started = stack.start(public_url=PUBLIC_URL)
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")

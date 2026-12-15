@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -18,7 +19,6 @@ from media_mcp import posters
 from media_mcp.db import Database
 from media_mcp.store import (
     MIB,
-    PIN_SHARE,
     POSTER_SUFFIX,
     MediaStore,
     PinLimitError,
@@ -1030,7 +1030,7 @@ async def test_the_default_pin_limit_with_a_cap_is_a_share_of_the_cap_less_the_r
     directory, db
 ):
     store = await new_store(directory, db, max_bytes=1000)
-    assert store.pin_limit() == int(1000 * PIN_SHARE)
+    assert store.pin_limit() == 500
     # never the room the largest new result needs
     store = await new_store(directory, db, max_bytes=1000, headroom_bytes=900)
     assert store.pin_limit() == 100
@@ -1049,9 +1049,9 @@ async def test_the_default_pin_limit_without_a_cap_follows_the_free_space(direct
     free = {"bytes": 10_000}
     stub_free(monkeypatch, store, lambda s: free["bytes"])
     # the results plus the free space, less the reserve
-    assert store.pin_limit() == int((50 + 10_000 - 100) * PIN_SHARE)
+    assert store.pin_limit() == (50 + 10_000 - 100) // 2
     free["bytes"] = 1_000
-    assert store.pin_limit() == int((50 + 1_000 - 100) * PIN_SHARE)
+    assert store.pin_limit() == (50 + 1_000 - 100) // 2
     # the room of the largest new result stays out of it
     store = await new_store(directory, db, max_bytes=0, min_free_bytes=100, headroom_bytes=900)
     stub_free(monkeypatch, store, lambda s: free["bytes"])
@@ -1065,7 +1065,7 @@ async def test_the_default_pin_limit_without_a_cap_follows_the_free_space(direct
         raise OSError(errno.EIO, "I/O error")
 
     monkeypatch.setattr("media_mcp.store.shutil.disk_usage", unreadable)
-    assert store.pin_limit() == int(store.size_bytes * PIN_SHARE)
+    assert store.pin_limit() == store.size_bytes // 2
 
 
 async def test_a_pin_over_the_limit_is_refused_and_changes_nothing(directory, db):
@@ -1172,7 +1172,7 @@ async def test_a_full_volume_shrinks_the_limit_keeps_pins_and_still_stores_new_r
     stub_free(monkeypatch, store, free)
     kept = await put(store, ALICE, 300)
     limit = store.pin_limit()
-    assert limit == int((store.size_bytes + free(store) - reserve) * PIN_SHARE)
+    assert limit == (store.size_bytes + free(store) - reserve) // 2
     await store.pin("alice", kept.handle, by="alice")
     unpinned = [await put(store, ALICE, 100) for _ in range(3)]
     # results that are not pinned can be deleted: they leave the limit as it was
@@ -1281,6 +1281,91 @@ def test_the_refusal_names_what_pins_take_and_what_to_do():
     assert megabytes(0) == "0 MB"
     assert megabytes(760) == "under 0.1 MB"
     assert megabytes(MIB // 10) == "0.1 MB"
+
+
+async def test_each_refusal_says_what_would_help(directory, db):
+    # at the limit: unpinning helps
+    store = await new_store(directory, db, max_bytes=100)
+    first, second = await put(store, ALICE, 25), await put(store, ALICE, 25)
+    assert store.pin_limit() == 50
+    await store.pin("alice", first.handle, by="alice")
+    big = await put(store, ALICE, 30)
+    await store.pin("alice", second.handle, by="alice")
+    with pytest.raises(PinLimitError, match=r"pins are at their limit.*Unpin or delete") as at_limit:
+        await store.pin("alice", big.handle, by="alice")
+    assert at_limit.value.usage.pinned == 50
+    # larger than the whole limit: unpinning cannot help
+    store = await new_store(directory, db, max_bytes=100, pin_max_bytes=20)
+    with pytest.raises(PinLimitError) as too_big:
+        await store.pin("alice", big.handle, by="alice")
+    assert str(too_big.value) == (
+        "Not pinned: this result (under 0.1 MB) is larger than the pin limit (under 0.1 MB) and cannot be "
+        "pinned."
+    )
+    # a limit of nothing: the budget and the room kept for a new result are named
+    store = await new_store(directory, db, max_bytes=100 * MIB, headroom_bytes=150 * MIB)
+    assert store.pin_limit() == 0
+    usage = await store.pin_usage()
+    assert (usage.budget, usage.reserved) == (100 * MIB, 150 * MIB)
+    refusal = pin_refusal(usage, 5 * MIB)
+    assert "pinning is off right now" in refusal
+    assert "budget is 100 MB" in refusal
+    assert "150 MB of it is kept for the largest new result" in refusal
+    assert "MEDIA_MCP_STORE_MAX_MB" in refusal
+    assert "Unpin" not in refusal
+    assert "delete" not in refusal
+
+
+async def test_the_start_warns_when_pinning_is_off(directory, db, caplog):
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        await new_store(directory, db, max_bytes=100 * MIB, headroom_bytes=150 * MIB)
+    assert "pinning is off" in caplog.text
+
+
+async def test_an_unpin_that_waits_for_its_transaction_does_not_resurrect_a_deleted_result(directory, db):
+    store = await new_store(directory, db, max_bytes=1000)
+    kept = await put(store, ALICE, 40)
+    other = await put(store, ALICE, 30)
+    await store.pin("alice", kept.handle, by="alice")
+    real = store._db.connection
+    armed = {"on": True}
+
+    @contextlib.asynccontextmanager
+    async def delayed(*args, **kwargs):
+        async with real(*args, **kwargs) as connection:
+            if armed["on"]:
+                armed["on"] = False
+                await store.delete("alice", kept.handle, by="alice")
+            yield connection
+
+    store._db.connection = delayed  # type: ignore[method-assign]
+    assert await store.unpin("alice", kept.handle, by="alice") is None
+    assert store.get(ALICE, kept.handle) is None
+    assert store.size_bytes == store.get(ALICE, other.handle).disk_bytes == 30  # type: ignore[union-attr]
+
+
+async def test_an_unpin_that_waits_for_its_transaction_keeps_a_poster_counted_meanwhile(directory, db):
+    store = await new_store(directory, db, max_bytes=1000)
+    kept = await put(store, ALICE, 40)
+    await store.pin("alice", kept.handle, by="alice")
+    real = store._db.connection
+    armed = {"on": True}
+
+    @contextlib.asynccontextmanager
+    async def delayed(*args, **kwargs):
+        async with real(*args, **kwargs) as connection:
+            if armed["on"]:
+                armed["on"] = False
+                store._count_poster(store.get(ALICE, kept.handle), 7)  # type: ignore[arg-type]
+            yield connection
+
+    store._db.connection = delayed  # type: ignore[method-assign]
+    unpinned = await store.unpin("alice", kept.handle, by="alice")
+    assert unpinned is not None
+    assert not unpinned.pinned
+    assert unpinned.poster_size == 7
+    assert store.get(ALICE, kept.handle).poster_size == 7  # type: ignore[union-attr]
+    assert store.size_bytes == 47
 
 
 async def test_a_fresh_install_pins_up_to_a_share_of_the_room_and_keeps_the_room_of_a_new_result(

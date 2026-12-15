@@ -257,9 +257,14 @@ it always leaves the room of the largest new result free (`MEDIA_MCP_MAX_VIDEO_M
 video model is configured, else `MEDIA_MCP_MAX_IMAGE_MB`): with a cap, a larger `MEDIA_MCP_PIN_MAX_MB` is
 refused at startup; without one, it is lowered to that when a pin is checked.
 
-A pin that would take pins over the limit is refused, on every surface with the same message: pinned
-results take X MB of Y MB, unpin or delete a pinned result first (`pin_result` answers it as a tool error,
-REST with HTTP 409, the gallery and the admin pages on the result page). Unpinning and deleting are always
+A pin that is refused gets the same message on every surface (`pin_result` answers it as a tool error,
+REST with HTTP 409, the gallery and the admin pages on the result page), in one of three forms. Ordinarily
+pins are at their limit: pinned results take X MB of Y MB, unpin or delete a pinned result first. When the
+result alone is larger than the limit, the message says so (this result is X MB, the pin limit Y MB) and
+that it cannot be pinned: unpinning would not help. When the limit is 0, pinning is off right now because
+the store has no room to spare beyond what new results need: the message gives the store's budget and the
+room kept in it for the largest new result, and says to free disk space or raise `MEDIA_MCP_STORE_MAX_MB`;
+the server also logs this at startup. Unpinning and deleting are always
 allowed, and pinning a result that is already pinned changes nothing. The check and the pin are one
 database transaction under a lock, so pins made at the same time, by several users and the admin, never
 cross the limit together. The gallery's index and result pages show what pins take against the limit
@@ -270,6 +275,10 @@ before the free space or the cap shrank) are kept, the pages show that pins are 
 logs it at startup, and new pins are refused until enough pinned results are unpinned or deleted. Only such
 pins can still fill the store: a new result that then finds only pinned results to delete fails with the
 usual error ("The server could not store the result (the disk may be full).").
+
+Poster frames of videos count toward the disk use too: on the first start after an upgrade, a store that is
+near `MEDIA_MCP_STORE_MAX_MB` may delete its oldest results that are not pinned to bring the posters under the
+cap (without a cap nothing changes).
 
 ### Delete
 
