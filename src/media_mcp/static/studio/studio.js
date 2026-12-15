@@ -7,7 +7,11 @@
   // to the image's size.
   const MAX_MASK_PIXELS = 16777216;
   const MASK_FIELD = "mask_file";
-  const PAINT = "#ff2d6f";
+  // The color the painted region shows in (its red, green and blue).
+  const PAINT = [0xff, 0x2d, 0x6f];
+  const WHITE = [0xff, 0xff, 0xff];
+  // The name of the buttons that show other results to pick: they send the form only to show it again.
+  const SHOW = "show";
 
   for (const form of document.querySelectorAll("form[data-studio]")) {
     setUp(form);
@@ -43,6 +47,10 @@
       show(message);
       if (message) {
         event.preventDefault();
+        return;
+      }
+      if (event.submitter && event.submitter.name === SHOW) {
+        // Other results to pick: the form comes back as it is, without a job (and without the painting).
         return;
       }
       sending = true;
@@ -162,10 +170,18 @@
         canvas.width = width;
         canvas.height = height;
       }
-      redraw();
+      // At once: a canvas of a new size is blank until drawn again.
+      showMask();
     };
     new ResizeObserver(resize).observe(canvas);
 
+    // The strokes in black and white, as the mask is sent: white where the brush painted and the eraser did
+    // not take it away again.
+    const render = (target, width, height) => {
+      target.fillStyle = "#000";
+      target.fillRect(0, 0, width, height);
+      for (const stroke of strokes) trace(target, stroke, width, height, "#fff", "#000");
+    };
     const trace = (target, stroke, width, height, paint, erase) => {
       target.lineCap = "round";
       target.lineJoin = "round";
@@ -182,14 +198,49 @@
       for (const [x, y] of rest) target.lineTo(x * width, y * height);
       target.stroke();
     };
-    const drawOnScreen = (stroke) => {
-      context.globalCompositeOperation = stroke.erase ? "destination-out" : "source-over";
-      trace(context, stroke, canvas.width, canvas.height, PAINT, "#000");
-      context.globalCompositeOperation = "source-over";
-    };
+    // The screen shows the mask itself, drawn as it is sent and colored where it is white: what is seen is
+    // what is sent. Its soft edge turns clear below the middle grey, where the server's mask ends too, so the
+    // grey left where the eraser's edge met the brush's (no region in the mask) shows nothing either.
+    const drawn = document.createElement("canvas");
+    const drawnContext = drawn.getContext("2d", { willReadFrequently: true });
+    let frame = 0;
     const redraw = () => {
-      context.clearRect(0, 0, canvas.width, canvas.height);
-      for (const stroke of strokes) drawOnScreen(stroke);
+      if (!frame) frame = requestAnimationFrame(showMask);
+    };
+    const showMask = () => {
+      frame = 0;
+      const { width, height } = canvas;
+      if (drawn.width !== width || drawn.height !== height) {
+        drawn.width = width;
+        drawn.height = height;
+      }
+      render(drawnContext, width, height);
+      const shown = drawnContext.getImageData(0, 0, width, height);
+      const pixels = shown.data;
+      const light = new Uint8Array(width * height);
+      for (let at = 0; at < light.length; at += 1) light[at] = pixels[at * 4];
+      // The region's border is drawn white, about a CSS pixel wide, so that the region shows on an image of
+      // any color (the paint's own color may be the image's).
+      const step = Math.max(1, Math.round(window.devicePixelRatio || 1));
+      const outside = (at) => light[at] < 128;
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const at = y * width + x;
+          const index = at * 4;
+          const border =
+            !outside(at) &&
+            ((x >= step && outside(at - step)) ||
+              (x + step < width && outside(at + step)) ||
+              (y >= step && outside(at - step * width)) ||
+              (y + step < height && outside(at + step * width)));
+          const color = border ? WHITE : PAINT;
+          pixels[index] = color[0];
+          pixels[index + 1] = color[1];
+          pixels[index + 2] = color[2];
+          pixels[index + 3] = border ? 255 : Math.min(255, Math.max(0, (light[at] - 96) * 4));
+        }
+      }
+      context.putImageData(shown, 0, 0);
     };
 
     const point = (event) => {
@@ -258,22 +309,20 @@
     // server finds a mask without any region and says so).
     const painted = () => !editor.hidden && strokes.some((stroke) => !stroke.erase);
 
-    // Draw the mask at the image's own size (white: the region to change) and put it in the mask field.
+    // Draw the mask at the image's own size (white: the region to change) and put it in the mask field. The
+    // size is the image's as shown, upright: the server turns a photo stored turned (EXIF) the same way.
     const attach = () => {
       let width = image.naturalWidth;
       let height = image.naturalHeight;
       const scale = Math.min(1, Math.sqrt(MAX_MASK_PIXELS / (width * height)));
       width = Math.max(1, Math.round(width * scale));
       height = Math.max(1, Math.round(height * scale));
-      const drawn = document.createElement("canvas");
-      drawn.width = width;
-      drawn.height = height;
-      const target = drawn.getContext("2d");
-      target.fillStyle = "#000";
-      target.fillRect(0, 0, width, height);
-      for (const stroke of strokes) trace(target, stroke, width, height, "#fff", "#000");
+      const mask = document.createElement("canvas");
+      mask.width = width;
+      mask.height = height;
+      render(mask.getContext("2d"), width, height);
       return new Promise((resolve, reject) => {
-        drawn.toBlob((blob) => {
+        mask.toBlob((blob) => {
           if (!blob) {
             reject(new Error("no mask"));
             return;

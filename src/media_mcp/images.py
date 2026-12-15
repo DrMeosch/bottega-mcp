@@ -6,7 +6,7 @@ import io
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
 # Formats sent to the gateway unchanged; anything else is converted to PNG first.
 GATEWAY_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
@@ -59,13 +59,26 @@ def inspect(data: bytes) -> ImageInfo:
 
 
 def for_gateway(data: bytes, *, formats: Mapping[str, str] = GATEWAY_FORMATS) -> EncodedImage:
-    """The image in a format the gateway accepts (by default PNG, JPEG or WebP); others become PNG."""
+    """The image in a format the gateway accepts (by default PNG, JPEG or WebP); others become PNG.
+
+    An image whose EXIF orientation says to turn it (a phone's photo) is turned upright first, as a browser
+    shows it, so that the gateway sees what the user saw and a mask drawn over it lines up: a JPEG stays a
+    JPEG (encoded again), any other becomes PNG.
+    """
     info = inspect(data)
-    if info.format in formats:
-        return EncodedImage(data, info.mime_type, info.width, info.height)
     with Image.open(io.BytesIO(data)) as image:
-        converted = image.convert("RGBA" if _has_alpha(image) else "RGB")
-    return EncodedImage(_encode(converted, "PNG"), "image/png", info.width, info.height)
+        turned = _turned(image)
+        if turned is None:
+            if info.format in formats:
+                return EncodedImage(data, info.mime_type, info.width, info.height)
+            converted = image.convert("RGBA" if _has_alpha(image) else "RGB")
+            return EncodedImage(_encode(converted, "PNG"), "image/png", info.width, info.height)
+    if info.format == "JPEG" and "JPEG" in formats and turned.mode in ("RGB", "L"):
+        profile = turned.info.get("icc_profile")
+        encoded = _encode(turned, "JPEG", quality=95, subsampling=0, icc_profile=profile)
+        return EncodedImage(encoded, "image/jpeg", turned.width, turned.height)
+    converted = turned.convert("RGBA" if _has_alpha(turned) else "RGB")
+    return EncodedImage(_encode(converted, "PNG"), "image/png", turned.width, turned.height)
 
 
 def preview(data: bytes, *, max_side: int, max_bytes: int) -> EncodedImage | None:
@@ -101,8 +114,10 @@ def mask_for(mask_data: bytes, *, width: int, height: int) -> bytes:
     black and white: white (light) pixels mark the region to change.
     """
     inspect(mask_data)
-    with Image.open(io.BytesIO(mask_data)) as source:
-        source.load()
+    with Image.open(io.BytesIO(mask_data)) as opened:
+        opened.load()
+        turned = _turned(opened)
+        source = opened if turned is None else turned
         if _is_transparent(source):
             alpha = source.convert("RGBA").getchannel("A")
         else:
@@ -113,6 +128,18 @@ def mask_for(mask_data: bytes, *, width: int, height: int) -> bytes:
     mask = Image.new("RGBA", (width, height), (0, 0, 0, 255))
     mask.putalpha(alpha)
     return _encode(mask, "PNG")
+
+
+def _turned(image: Image.Image) -> Image.Image | None:
+    """The image turned upright as its EXIF orientation says, or None when it says nothing to turn."""
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+    except OSError, SyntaxError, ValueError:  # unreadable EXIF: shown as it is stored
+        return None
+    if orientation not in range(2, 9):
+        return None
+    image.load()
+    return ImageOps.exif_transpose(image)
 
 
 def _has_alpha(image: Image.Image) -> bool:

@@ -22,7 +22,6 @@ import base64
 import hashlib
 import logging
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,21 +52,23 @@ from .errors import STATUS, kind_of
 from .gallery import (
     CONTENT_SECURITY_POLICY,
     FORM_FIELD,
-    PAGE_SIZE,
     STYLE,
     STYLE_HASH,
     _e,
     _notice,
     _prompt_start,
     _unavailable,
+    page_of,
 )
 from .jobs import ID_PATTERN
 from .openwebui import User
 from .service import (
     EXTEND_VIDEO,
+    HANDLE,
     MAX_PROMPT_CHARS,
     REMIX_VIDEO,
     UPLOAD_PREFIX,
+    VIDEO_HANDLE,
     Caller,
     LinkSigner,
     capability_models,
@@ -81,8 +82,9 @@ logger = logging.getLogger(__name__)
 STUDIO_PATH = ADMIN_PATH + "/studio"
 # How the rows name the client of a studio call.
 STUDIO_CLIENT = "studio"
-# How many kept results a form offers to pick from, newest first (a result page opens a form with its own).
-PICKS = 12
+# How many kept results a list of a form offers to pick from at a time, newest first; its Newer and Older
+# buttons show the others (a result page opens a form with its own).
+PICKS = 18
 # How often a job's page reloads itself while the job runs, in seconds.
 REFRESH_SECONDS = 3
 VIDEO_REFRESH_SECONDS = 5
@@ -130,7 +132,7 @@ input[type=file]{padding:6px;font-size:14px}
 .editor{display:flex;flex-direction:column;gap:10px}
 .canvas{position:relative;align-self:center;line-height:0;max-width:100%;border-radius:8px;overflow:hidden;
 background:#000}
-.canvas img{display:block;max-width:100%;max-height:70vh;width:auto;height:auto;image-orientation:none;
+.canvas img{display:block;max-width:100%;max-height:70vh;width:auto;height:auto;
 user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 .canvas canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;opacity:.55;
 cursor:crosshair}
@@ -138,6 +140,11 @@ cursor:crosshair}
 .toolbar button{flex:1 1 0;min-width:0;padding-left:8px;padding-right:8px}
 .toolbar label{flex-direction:row;align-items:center;gap:10px;flex:1 1 100%}
 .lead{margin:0 0 14px}
+fieldset .pager{margin:0}
+button.default{position:absolute;width:1px;height:1px;min-height:0;padding:0;margin:-1px;border:0;
+overflow:hidden;clip-path:inset(50%)}
+.note{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+margin:0 0 16px}
 .toolbar input[type=range]{flex:1;padding:0;min-height:38px;border:0;background:none}
 button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
 button:disabled{opacity:.5;cursor:default}
@@ -188,12 +195,68 @@ FILE_FIELDS = {
     EXTEND_VIDEO: (),
     REMIX_VIDEO: (),
 }
+# The lists of kept results each form offers to pick from (each an argument). A list's Newer and Older buttons
+# send the form with SHOW_FIELD (`<list>:before:<handle>` or `<list>:after:<handle>`) to show it again with
+# other results, and no job; the field `<list>_page` keeps where each list stands.
+PICK_LISTS = {
+    "generate_image": ("reference_images",),
+    "edit_image": ("image", "reference_images"),
+    "generate_video": ("image", "last_frame", "reference_images"),
+    EXTEND_VIDEO: ("video",),
+    REMIX_VIDEO: ("video",),
+}
+SHOW_FIELD = "show"
+PAGE_FIELD = "{}_page"
 # The file fields that take one file each, and the argument (and upload name) of each.
 MASK_FILE = "mask_file"
 SINGLE_FILES = {"image_file": "image", "last_frame_file": "last_frame", MASK_FILE: "mask"}
 REFERENCE_UPLOAD = "reference-"
 
 Values = dict[str, list[str]]
+
+
+@dataclass(frozen=True)
+class Position:
+    """Where a pick list stands: its newest results (neither), or those older or newer than a result."""
+
+    before: str | None = None
+    after: str | None = None
+
+    def spec(self) -> str:
+        if self.before:
+            return f"before:{self.before}"
+        return f"after:{self.after}" if self.after else ""
+
+    @classmethod
+    def of(cls, values: Values, name: str) -> Position:
+        """The position the form asks for the list `name`: the one its button sent, else the one it kept."""
+        shown = _first(values, SHOW_FIELD)
+        prefix = name + ":"
+        spec = shown[len(prefix) :] if shown.startswith(prefix) else _first(values, PAGE_FIELD.format(name))
+        direction, _, handle = spec.partition(":")
+        if not (HANDLE.match(handle) or VIDEO_HANDLE.match(handle)):
+            return cls()
+        if direction == "before":
+            return cls(before=handle)
+        return cls(after=handle) if direction == "after" else cls()
+
+
+@dataclass(frozen=True)
+class Picks:
+    """A page of a pick list: the results it shows (the chosen ones first), where it stands, and where its
+    Newer and Older buttons lead (None: no such results)."""
+
+    name: str
+    rows: list[ResultRow]
+    at: Position
+    newer: Position | None
+    older: Position | None
+    # The chosen result (a radio) and the checked ones (checkboxes).
+    checked: tuple[str, ...] = ()
+
+    @property
+    def chosen(self) -> str:
+        return self.checked[0] if self.checked else ""
 
 
 @dataclass(frozen=True)
@@ -338,7 +401,11 @@ class Studio:
         if tool is None:
             return _notice(404, "Not found", "There is no such page.")
         limits = FormLimits(
-            text=TEXT_FIELDS[tool.name],
+            text=(
+                *TEXT_FIELDS[tool.name],
+                SHOW_FIELD,
+                *(PAGE_FIELD.format(name) for name in PICK_LISTS[tool.name]),
+            ),
             file_fields=FILE_FIELDS[tool.name],
             file_bytes=self._settings.max_image_bytes,
             files=self._settings.max_input_images,
@@ -359,6 +426,9 @@ class Studio:
             logger.info("studio: refused a %s form: %s", tool.name, exc.message)
             return await self._form_page(viewer, tool, {}, Problem(exc.status, exc.message))
         values = form.fields
+        if form.text(SHOW_FIELD):
+            # Other results to pick: the form again as it was sent (but for its files), without a job.
+            return await self._form_page(viewer, tool, values, kept_files=not form.files)
         arguments, uploads = _arguments(tool, form)
         caller = Caller(
             user=User(viewer.user_id, "admin"),
@@ -472,43 +542,67 @@ class Studio:
         return viewer
 
     async def _picks(
-        self, kind: str, chosen: Iterable[str], models: tuple[str, ...] | None = None
-    ) -> list[ResultRow]:
-        """The kept results of `kind` a form offers: the chosen ones, then the newest of every user's."""
-        rows = await self._store.find(None, kind=kind, limit=PAGE_SIZE)  # type: ignore[arg-type]
-        wanted = [handle for handle in dict.fromkeys(chosen) if handle not in {row.handle for row in rows}]
+        self, name: str, kind: str, values: Values, models: tuple[str, ...] | None = None
+    ) -> Picks:
+        """The page of the pick list `name` the form asks for: kept results of `kind` (any user's), newest
+        first, after the chosen ones that are not on it."""
+        at = Position.of(values, name)
+        found = await self._store.find(
+            None,
+            kind=kind,  # type: ignore[arg-type]
+            limit=PICKS + 1,
+            before=at.before,
+            after=at.after,
+        )
+        if not found and at != Position():
+            # The result it stood at is gone (or names no such result): the newest again.
+            at = Position()
+            found = await self._store.find(None, kind=kind, limit=PICKS + 1)  # type: ignore[arg-type]
+        page, newer, older = page_of(found, before=at.before, after=at.after, size=PICKS)
+        shown = {row.handle for row in page}
+        chosen = [handle for handle in dict.fromkeys(values.get(name, [])) if handle and handle not in shown]
         extra = [
-            row for handle in wanted if (row := await self._store.row(None, handle)) and row.kind == kind
+            row for handle in chosen if (row := await self._store.row(None, handle)) and row.kind == kind
         ]
         now = time.time()
-        kept = [
+        usable = [
             row
-            for row in [*extra, *rows]
+            for row in [*extra, *page]
             if not row.deleted
             and not row.lapsed(now)
             and self._store.owned(None, row.handle) is not None
             and (models is None or row.model in models)
         ]
-        return kept[: max(PICKS, len(extra))]
+        return Picks(
+            name,
+            usable,
+            at,
+            Position(after=page[0].handle) if newer else None,
+            Position(before=page[-1].handle) if older else None,
+            tuple(handle for handle in values.get(name, []) if handle),
+        )
 
     async def _form_page(
-        self, viewer: AdminViewer, tool: Tool, values: Values, problem: Problem | None = None
+        self,
+        viewer: AdminViewer,
+        tool: Tool,
+        values: Values,
+        problem: Problem | None = None,
+        *,
+        kept_files: bool = True,
     ) -> Response:
         properties = tool.input_schema.get("properties", {})
-        chosen = [
-            *values.get("image", []),
-            *values.get("last_frame", []),
-            *values.get("reference_images", []),
-        ]
+        lists = [name for name in PICK_LISTS[tool.name] if name in properties]
         try:
-            if tool.name in (EXTEND_VIDEO, REMIX_VIDEO):
-                videos = await self._picks(
-                    "video", values.get("video", []), capability_models(self._settings, tool.name)
+            picks = {
+                name: await self._picks(
+                    name,
+                    "video" if name == "video" else "image",
+                    values,
+                    capability_models(self._settings, tool.name) if name == "video" else None,
                 )
-                image_rows: list[ResultRow] = []
-            else:
-                videos = []
-                image_rows = await self._picks("image", chosen)
+                for name in lists
+            }
         except DatabaseUnavailable:
             return _unavailable()
         root = viewer.root
@@ -522,42 +616,46 @@ class Studio:
                 + "</div>"
             )
             fields.append(
-                self._references(root, image_rows, values, "Optional images to take style or content from")
+                _references(
+                    root,
+                    tool.name,
+                    picks["reference_images"],
+                    "Optional images to take style or content from",
+                )
             )
         elif tool.name == "edit_image":
             fields.append(
                 _image_input(
-                    root, image_rows, values, name="image", legend="Image to edit", required=True, source=True
+                    root, tool.name, picks["image"], legend="Image to edit", required=True, source=True
                 )
             )
             if self._settings.mask_model:
                 fields.append(_mask_field())
             fields.append(_prompt_field(values, "The change to make"))
             fields.append(
-                self._references(root, image_rows, values, "Optional other images to combine with it")
+                _references(
+                    root, tool.name, picks["reference_images"], "Optional other images to combine with it"
+                )
             )
         elif tool.name == "generate_video":
             fields.append(_prompt_field(values, "What happens in the clip, in detail"))
-            fields.append(
-                _image_input(root, image_rows, values, name="image", legend="Starting frame (optional)")
-            )
-            if "last_frame" in properties:
+            fields.append(_image_input(root, tool.name, picks["image"], legend="Starting frame (optional)"))
+            if "last_frame" in picks:
                 fields.append(
                     _image_input(
                         root,
-                        image_rows,
-                        values,
-                        name="last_frame",
+                        tool.name,
+                        picks["last_frame"],
                         legend="Last frame (optional, with a starting frame)",
                     )
                 )
-            if "reference_images" in properties:
+            if "reference_images" in picks:
                 limit = self._settings.video_max_reference_images
                 fields.append(
-                    self._references(
+                    _references(
                         root,
-                        image_rows,
-                        values,
+                        tool.name,
+                        picks["reference_images"],
                         "Images of a character, object or product the clip shows "
                         f"(at most {limit}, not with frames)",
                     )
@@ -570,7 +668,7 @@ class Studio:
                 + "</div>"
             )
         else:
-            fields.append(_video_input(root, videos, values, tool.name))
+            fields.append(_video_input(root, tool.name, picks["video"]))
             fields.append(
                 _prompt_field(
                     values,
@@ -581,12 +679,20 @@ class Studio:
             )
         title, blurb = TITLES[tool.name]
         alert = f'<p class="alert" role="alert">{_e(problem.message)}</p>' if problem else ""
+        if not kept_files:
+            alert += (
+                '<p class="note" role="status">Files are not kept while other results are shown: '
+                "choose them again.</p>"
+            )
         form = (
             f'<form class="studio" method="post" action="{tool.name}" enctype="multipart/form-data" '
             f'data-studio data-max-bytes="{self._settings.max_image_bytes}" '
             f'data-max-files="{self._settings.max_input_images}">'
             # The token is the first field, so that a post without it is refused before any file is read.
             + self._admin.form_field(viewer, "")
+            # The form's first button, so that Enter in a field starts the request (not a list's Newer or
+            # Older button); the visible one is at the end.
+            + '<button class="default" type="submit" tabindex="-1" aria-hidden="true">Start</button>'
             + "".join(fields)
             + '<p class="problem" role="alert" data-problem hidden></p>'
             + '<div class="submit"><button class="primary" type="submit" data-submit>Start</button>'
@@ -604,22 +710,6 @@ class Studio:
             body,
             status=problem.status if problem else 200,
             script=f"{root}studio/static/{SCRIPT_NAME}",
-        )
-
-    def _references(self, root: str, rows: list[ResultRow], values: Values, hint: str) -> str:
-        chosen = set(values.get("reference_images", []))
-        picks = "".join(
-            _pick(root, row, "reference_images", "checkbox", row.handle in chosen) for row in rows
-        )
-        listing = (
-            f'<ul class="picks">{picks}</ul>' if picks else '<p class="hint">No kept images to pick.</p>'
-        )
-        return (
-            f"<details{' open' if chosen else ''}><summary>Reference images</summary>"
-            f'<fieldset><legend>Reference images</legend><p class="hint">{_e(hint)}</p>{listing}'
-            '<label>Or upload images<input type="file" name="reference_files" '
-            f'accept="{ACCEPT}" multiple></label>'
-            "</fieldset></details>"
         )
 
 
@@ -729,18 +819,40 @@ def _pick(root: str, row: ResultRow, name: str, kind: str, checked: bool, *, sou
     )
 
 
+def _pager(tool: str, picks: Picks) -> str:
+    """Where a pick list stands (kept by the form), and its buttons to the newer and the older results: they
+    send the form to show it again, back at this list (`#<list>-picks`)."""
+    spec = picks.at.spec()
+    kept = f'<input type="hidden" name="{PAGE_FIELD.format(picks.name)}" value="{_e(spec)}">' if spec else ""
+    if picks.newer is None and picks.older is None:
+        return kept
+
+    def button(position: Position | None, label: str) -> str:
+        if position is None:
+            return "<span></span>"
+        return (
+            f'<button type="submit" name="{SHOW_FIELD}" value="{picks.name}:{_e(position.spec())}" '
+            f'formaction="{tool}#{picks.name}-picks" formnovalidate>{label}</button>'
+        )
+
+    return (
+        f'{kept}<nav class="pager" aria-label="Other results to pick">'
+        f"{button(picks.newer, 'Newer')}{button(picks.older, 'Older')}</nav>"
+    )
+
+
 def _image_input(
     root: str,
-    rows: list[ResultRow],
-    values: Values,
+    tool: str,
+    picks: Picks,
     *,
-    name: str,
     legend: str,
     required: bool = False,
     source: bool = False,
 ) -> str:
     """An image input: a kept result to pick, or a file to upload (which stands before the pick)."""
-    current = _first(values, name)
+    name = picks.name
+    current = picks.chosen
     none = ""
     if not required:
         none = (
@@ -748,32 +860,51 @@ def _image_input(
             f"{'' if current else ' checked'}>"
             '<span class="none">None</span><span class="cap">No image</span></label></li>'
         )
-    picks = none + "".join(
+    rows = picks.rows
+    shown = none + "".join(
         _pick(root, row, name, "radio", row.handle == current, source=source) for row in rows
     )
-    listing = f'<ul class="picks">{picks}</ul>' if rows or none else ""
-    empty = "" if rows else '<p class="hint">No kept images to pick: upload one.</p>'
+    listing = f'<ul class="picks">{shown}</ul>' if rows or none else ""
+    empty = "" if rows or picks.at.spec() else '<p class="hint">No kept images to pick: upload one.</p>'
     fieldset = (
-        f'<fieldset data-image-input="{name}"><legend>{_e(legend)}</legend>{listing}{empty}'
+        f'<fieldset id="{name}-picks" data-image-input="{name}"><legend>{_e(legend)}</legend>{listing}{empty}'
+        f"{_pager(tool, picks)}"
         f'<label>Or upload an image<input type="file" name="{name}_file" accept="{ACCEPT}"></label>'
         '<p class="hint">An uploaded image is used instead of a picked one.</p></fieldset>'
     )
-    if required or current:
+    if required or current or picks.at.spec():
         return fieldset
     return f"<details><summary>{_e(legend)}</summary>{fieldset}</details>"
 
 
-def _video_input(root: str, rows: list[ResultRow], values: Values, tool: str) -> str:
-    current = _first(values, "video")
-    if not rows:
+def _references(root: str, tool: str, picks: Picks, hint: str) -> str:
+    chosen = set(picks.checked)
+    shown = "".join(_pick(root, row, picks.name, "checkbox", row.handle in chosen) for row in picks.rows)
+    listing = f'<ul class="picks">{shown}</ul>' if shown else '<p class="hint">No kept images to pick.</p>'
+    opened = " open" if chosen or picks.at.spec() else ""
+    return (
+        f"<details{opened}><summary>Reference images</summary>"
+        f'<fieldset id="{picks.name}-picks"><legend>Reference images</legend><p class="hint">{_e(hint)}</p>'
+        f"{listing}{_pager(tool, picks)}"
+        '<label>Or upload images<input type="file" name="reference_files" '
+        f'accept="{ACCEPT}" multiple></label>'
+        "</fieldset></details>"
+    )
+
+
+def _video_input(root: str, tool: str, picks: Picks) -> str:
+    if not picks.rows and not picks.at.spec():
         what = "extended" if tool == EXTEND_VIDEO else "remixed"
         return (
             '<fieldset><legend>Video</legend><p class="hint">No kept video that can be '
             f"{what}: make one with Generate a video first.</p></fieldset>"
         )
-    checked = current or rows[0].handle
-    picks = "".join(_pick(root, row, "video", "radio", row.handle == checked) for row in rows)
-    return f'<fieldset><legend>Video</legend><ul class="picks">{picks}</ul></fieldset>'
+    checked = picks.chosen or (picks.rows[0].handle if picks.rows else "")
+    shown = "".join(_pick(root, row, "video", "radio", row.handle == checked) for row in picks.rows)
+    return (
+        f'<fieldset id="video-picks"><legend>Video</legend><ul class="picks">{shown}</ul>'
+        f"{_pager(tool, picks)}</fieldset>"
+    )
 
 
 def _mask_field() -> str:

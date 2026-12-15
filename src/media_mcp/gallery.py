@@ -728,15 +728,19 @@ def _thumbnail(entry: StoredMedia) -> tuple[bytes, str]:
     return (data, entry.mime_type) if small is None else (small.data, small.mime_type)
 
 
-def page_of[T](rows: list[T], *, before: object, after: object) -> tuple[list[T], bool, bool]:
-    """One page of a list fetched with PAGE_SIZE + 1 rows: the rows, and whether there are newer and older
-    ones. `after` (the page before) fetches oldest first; the rows come back newest first either way."""
+def page_of[T](
+    rows: list[T], *, before: object, after: object, size: int | None = None
+) -> tuple[list[T], bool, bool]:
+    """One page of a list fetched with `size` (PAGE_SIZE) + 1 rows: the rows, and whether there are newer
+    and older ones. `after` (the page before) fetches oldest first; the rows come back newest first either
+    way."""
+    size = PAGE_SIZE if size is None else size
     if after:
-        newer, older = len(rows) > PAGE_SIZE, True
-        rows = rows[-PAGE_SIZE:]
+        newer, older = len(rows) > size, True
+        rows = rows[-size:]
     else:
-        newer, older = before is not None, len(rows) > PAGE_SIZE
-        rows = rows[:PAGE_SIZE]
+        newer, older = before is not None, len(rows) > size
+        rows = rows[:size]
     if not rows:
         newer = older = False
     return rows, newer, older

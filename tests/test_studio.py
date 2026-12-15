@@ -16,7 +16,7 @@ from PIL import Image
 from media_mcp import gallery, studio
 from media_mcp.admin_auth import SESSION_COOKIE
 from media_mcp.images import mask_for
-from tests.stubs import ALICE_TOKEN, Behaviour, mask_png, noisy_png, png
+from tests.stubs import ALICE_TOKEN, GROUND, MARK, Behaviour, mask_png, noisy_png, png, turned_photo
 from tests.test_admin import (
     ACTOR,
     ADMIN,
@@ -383,6 +383,39 @@ def test_edit_image_with_an_uploaded_image_and_the_editors_mask(started, signed_
     assert query(started, "SELECT count(*) AS n FROM result") == [{"n": 1}]
 
 
+def near(color: tuple[int, ...], expected: tuple[int, int, int]) -> bool:
+    return all(abs(int(a) - b) <= 40 for a, b in zip(color, expected, strict=False))
+
+
+def test_a_photo_stored_turned_is_sent_upright_and_its_mask_lines_up(started, signed_in):
+    # A phone's photo: stored 80 x 40 with EXIF orientation 6, shown (and painted on) 40 x 80, with the
+    # stored top-left quadrant (MARK) at the top right.
+    photo = turned_photo(80, 40)
+    # what the editor sends for it: a mask of the shown size, its top-right quadrant painted
+    painted = Image.new("L", (40, 80), 0)
+    painted.paste(255, (20, 0, 40, 40))
+    buffer = io.BytesIO()
+    painted.save(buffer, format="PNG")
+    editor_mask = buffer.getvalue()
+    made(
+        signed_in,
+        started,
+        "edit_image",
+        {"prompt": "the red corner"},
+        [("image_file", photo), ("mask_file", editor_mask)],
+    )
+    [call] = started.gateway.calls("/images/edits")
+    sent = image_of(call["images"][0]).convert("RGB")
+    assert sent.size == (40, 80)
+    assert near(sent.getpixel((30, 10)), MARK)
+    assert near(sent.getpixel((10, 10)), GROUND)
+    assert call["mask"] == mask_for(editor_mask, width=40, height=80)
+    alpha = image_of(call["mask"]).getchannel("A")
+    assert alpha.getpixel((30, 10)) == 0  # the region to change is the red corner, as painted
+    assert alpha.getpixel((10, 10)) == 255
+    assert alpha.getpixel((30, 60)) == 255
+
+
 def test_an_uploaded_image_stands_before_a_picked_one(started, alice, signed_in):
     picked = ok(alice.call("generate_image", prompt="alice's"))
     uploaded = png(64, 48, (10, 200, 10))
@@ -717,3 +750,151 @@ def test_stored_text_is_escaped_on_the_studio_pages(started, alice, signed_in):
         assert "<img src=x" not in page.text
         assert "&lt;img src=x onerror=alert(1)&gt;" in page.text
     assert "<b>x</b>" not in signed_in.get(STUDIO + 'edit_image?image="><b>x</b>').text
+
+
+# --- picking from every kept result ----------------------------------------------------------------------
+
+PAGE_KEPT = re.compile(r'<input type="hidden" name="([a-z_]+_page)" value="([^"]*)">')
+
+
+def picks_of(page: httpx2.Response, name: str) -> list[str]:
+    """The results the list `name` of a form offers, in its order."""
+    return re.findall(
+        rf'<input type="(?:radio|checkbox)" name="{name}" value="((?:img|vid)_[0-9a-f]{{10}})"', page.text
+    )
+
+
+def checked_of(page: httpx2.Response, name: str) -> list[str]:
+    return re.findall(rf'name="{name}" value="((?:img|vid)_[0-9a-f]{{10}})"[^>]* checked', page.text)
+
+
+def shown_by(page: httpx2.Response, name: str, direction: str) -> str | None:
+    """The value of the list's Newer (after) or Older (before) button, when it has one."""
+    match = re.search(
+        rf'<button type="submit" name="show" value="({name}:{direction}:[^"]+)" '
+        rf'formaction="[a-z_]+#{name}-picks" formnovalidate>',
+        page.text,
+    )
+    return html.unescape(match.group(1)) if match else None
+
+
+def show(
+    browser: Browser, tool: str, page: httpx2.Response, shown: str, fields: dict[str, Any], files=None
+) -> httpx2.Response:
+    """Press a list's button as a browser does: the form's fields, with where each list stands."""
+    kept = {name: html.unescape(value) for name, value in PAGE_KEPT.findall(page.text)}
+    return send(browser, tool, {**fields, **kept, "show": shown}, files, token=token_of(page))
+
+
+def test_every_kept_image_can_be_picked_page_by_page(started, alice, signed_in, monkeypatch):
+    monkeypatch.setattr(studio, "PICKS", 3)
+    handles = [ok(alice.call("generate_image", prompt=f"picture {n}")).handle for n in range(7)]
+    newest_first = handles[::-1]
+    jobs = query(started, "SELECT count(*) AS n FROM job")
+    page = signed_in.get(STUDIO + "edit_image")
+    assert picks_of(page, "image") == newest_first[:3]
+    assert shown_by(page, "image", "after") is None
+    assert shown_by(page, "image", "before") == f"image:before:{newest_first[2]}"
+    # the form's first button starts the request (Enter in a field), not a list's button
+    assert re.search(
+        STUDIO_FORM.pattern
+        + r'<button class="default" type="submit" tabindex="-1" aria-hidden="true">Start</button>',
+        page.text,
+    )
+    # page through the image list, with one of the first page chosen, the prompt and a reference kept
+    fields = {"prompt": "keep <this>", "image": newest_first[0], "reference_images": newest_first[1]}
+    seen: list[str] = []
+    while True:
+        seen += [handle for handle in picks_of(page, "image") if handle not in seen]
+        older = shown_by(page, "image", "before")
+        if older is None:
+            break
+        page = show(signed_in, "edit_image", page, older, fields)
+        assert page.status_code == 200
+        assert_studio_headers(page)
+        assert "keep &lt;this&gt;</textarea>" in page.text
+        assert picks_of(page, "image")[0] == newest_first[0]  # the chosen one stays, first
+        assert checked_of(page, "image") == [newest_first[0]]
+        assert checked_of(page, "reference_images") == [newest_first[1]]
+        assert '<input type="hidden" name="image_page" value="before:' in page.text
+        assert "reference_images_page" not in page.text  # the other list stays where it was
+        assert shown_by(page, "image", "after") is not None
+    assert seen == newest_first
+    assert query(started, "SELECT count(*) AS n FROM job") == jobs  # only shown again, no job
+    assert started.gateway.calls("/images/edits") == []
+    # Newer leads back
+    newer = shown_by(page, "image", "after")
+    assert newer is not None
+    back = show(signed_in, "edit_image", page, newer, fields)
+    assert set(picks_of(back, "image")) >= set(newest_first[3:6])
+    # and the oldest, picked on the last page, is what the request edits
+    row, _ = made(
+        signed_in,
+        started,
+        "edit_image",
+        {"prompt": "the oldest", "image": handles[0], "image_page": f"before:{newest_first[5]}"},
+    )
+    assert row["arguments"] == {"prompt": "the oldest", "image": handles[0]}
+
+
+def test_the_lists_of_a_form_page_on_their_own(started, alice, signed_in, monkeypatch):
+    monkeypatch.setattr(studio, "PICKS", 2)
+    handles = [ok(alice.call("generate_image", prompt=f"frame {n}")).handle for n in range(5)][::-1]
+    page = signed_in.get(STUDIO + "generate_video")
+    for name in ("image", "last_frame", "reference_images"):
+        assert picks_of(page, name) == handles[:2], name
+    page = show(signed_in, "generate_video", page, f"reference_images:before:{handles[1]}", {"prompt": "x"})
+    assert picks_of(page, "reference_images") == handles[2:4]
+    assert picks_of(page, "image") == handles[:2]
+    assert picks_of(page, "last_frame") == handles[:2]
+    # the paged list is open, back where it was pressed (#reference_images-picks)
+    assert (
+        '<details open><summary>Reference images</summary><fieldset id="reference_images-picks">' in page.text
+    )
+    page = show(signed_in, "generate_video", page, f"last_frame:before:{handles[1]}", {"prompt": "x"})
+    assert picks_of(page, "last_frame") == handles[2:4]
+    assert picks_of(page, "reference_images") == handles[2:4]  # kept where it stood
+    assert picks_of(page, "image") == handles[:2]
+
+
+def test_the_video_list_pages_too(started, signed_in, monkeypatch):
+    monkeypatch.setattr(studio, "PICKS", 1)
+    videos = [made(signed_in, started, "generate_video", {"prompt": f"wave {n}"})[1] for n in range(2)][::-1]
+    page = signed_in.get(STUDIO + "extend_video")
+    assert picks_of(page, "video") == videos[:1]
+    page = show(signed_in, "extend_video", page, f"video:before:{videos[0]}", {"prompt": "x"})
+    assert picks_of(page, "video") == videos[1:]
+    assert checked_of(page, "video") == videos[1:]
+
+
+def test_showing_other_results_keeps_no_file_and_needs_the_token(started, alice, signed_in, monkeypatch):
+    monkeypatch.setattr(studio, "PICKS", 1)
+    handles = [ok(alice.call("generate_image", prompt=f"p {n}")).handle for n in range(2)][::-1]
+    page = signed_in.get(STUDIO + "edit_image")
+    shown = show(
+        signed_in,
+        "edit_image",
+        page,
+        f"image:before:{handles[0]}",
+        {"prompt": "x"},
+        [("image_file", png(8, 8))],
+    )
+    assert shown.status_code == 200
+    assert "Files are not kept while other results are shown" in shown.text
+    assert picks_of(shown, "image") == handles[1:]
+    assert started.gateway.calls("/images/edits") == []
+    forged = send(signed_in, "edit_image", {"show": f"image:before:{handles[0]}"}, token="forged")
+    assert forged.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "position",
+    ["image:before:img_0000000000", "image:sideways:img_0000000000", "image:before:../x", "other:before:x"],
+)
+def test_a_position_that_names_no_result_shows_the_newest(started, alice, signed_in, monkeypatch, position):
+    monkeypatch.setattr(studio, "PICKS", 1)
+    handles = [ok(alice.call("generate_image", prompt=f"p {n}")).handle for n in range(2)][::-1]
+    page = send(signed_in, "edit_image", {"prompt": "x", "show": position})
+    assert page.status_code == 200
+    assert picks_of(page, "image") == handles[:1]
+    assert "image_page" not in page.text

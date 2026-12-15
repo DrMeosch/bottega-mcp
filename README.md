@@ -158,6 +158,9 @@ and at startup when no running job names them.
   the chat model. The host part of an absolute URL is ignored: files are always read from
   `MEDIA_MCP_OPENWEBUI_URL`, with the user's token.
 
+An image whose EXIF orientation says to turn it (a phone's photo) is sent to the gateway turned upright,
+as a browser shows it (a JPEG stays a JPEG), and so is a mask; any other image is sent as it is.
+
 A video handle (`vid_...`) is not an image reference: the tools refuse it, and `last` always means the
 last image, even after a video. The `video` argument of `extend_video` and `remix_video` takes the
 opposite: `last_video` or a video handle, never an image.
@@ -365,8 +368,13 @@ with the surface `studio`. A restart while a job runs is handled as for any job.
 | Extend a video, Remix a video | `video` (pick), `prompt` | `video`, `prompt` |
 
 Every form starts with the hidden field `form`, the session's form token. An image input is either a kept
-result picked from the newest results of every user (by its thumbnail; a result's studio button picks it)
-or a file uploaded with the form; an uploaded file is used instead of a pick. An uploaded file is handed
+result picked from the results of every user (by its thumbnail; a result's studio button picks it) or a
+file uploaded with the form; an uploaded file is used instead of a pick. Each list of results to pick
+shows the newest first, a page at a time: its Newer and Older buttons send the form with `show`
+(`<list>:before:<handle>` or `<list>:after:<handle>`) and get it back with that list's other results, the
+prompt and every choice kept and no job started (a chosen result stays at the top of its list; files are
+not kept, so choose them again). The field `<list>_page` keeps where each list stands. Enter in a field
+starts the request, as the Start button does. An uploaded file is handed
 to the tool in memory, named `upload:image`, `upload:last_frame`, `upload:mask` or `upload:reference-<n>`
 in the job's arguments: it is not stored apart from the result the tool keeps, and what it holds is read
 by the server's image decoder, whatever its name or declared type says. A file that is not an image in a
@@ -383,11 +391,18 @@ read: a cross-site post is refused before its body is read, and the token must b
 **The mask editor.** The edit form paints the region to change over the image: a brush, an eraser, the
 brush size, Undo and Clear. It follows pointer events, so a mouse, a finger or a pen paints, and the page
 does not scroll while a finger paints on the image. On sending, the painting is turned into a mask image
-of the image's own size, black with the painted region white, and sent as `mask_file`; the server turns
+of the image's own size, black with the painted region white, and sent as `mask_file`. What the editor
+shows is that mask: the painted region in color with a white border, exactly what is sent, so the eraser
+leaves no trace where it took paint away. The server turns
 it into the gateway's mask as any other mask (white or transparent pixels mark the region to change; a
 mask of another size is scaled to the image). Without scripts, or instead of painting, upload a mask image
 in the same field. The editor works at phone and desktop widths; with nothing painted, the whole image is
 edited. Masked edits need `MEDIA_MCP_MASK_MODEL`; without it the form has no mask.
+
+A photo whose EXIF orientation says to turn it (as phones store them) is shown upright, as browsers show
+it, and is sent upright: on every surface, the server turns an input image as its orientation says before
+the gateway gets it (a JPEG stays a JPEG), and a mask the same way, so a region painted on the upright photo
+is the region the model changes.
 
 **Script policy.** The studio's form pages load one script, `studio-<hash>.js`, served by the server itself
 under `/images/admin/studio/static/` (its name holds a hash of its content, so it is cached for good) and
