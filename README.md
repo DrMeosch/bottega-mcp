@@ -123,7 +123,7 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
 | `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
 | `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set; with a public URL also the caller's `gallery` link. `before` takes the last handle of a page. |
-| `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). |
+| `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
 | `gallery_link()` | A fresh link to the caller's gallery (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
@@ -212,12 +212,15 @@ is gone. The gallery has no accounts and no cookies: the link is the key (the ad
   as a small JPEG. It is made when the video is saved, and on first use for a video saved before; it goes
   with the video (delete, expiry, eviction). ffmpeg reads the file itself, never in the server's memory,
   with at most two running at once and a time limit. When no frame can be taken (no ffmpeg, a file it
-  cannot read) the entry shows a plain video icon and the failure is logged once for that video.
+  cannot read) the entry shows a plain video icon and the failure is logged once for that video. Above
+  the results, a line shows what the pins of all users take against the pin limit, and the user's own (see
+  "Pins").
 - **Result page** (`/images/gallery/<token>/<handle>`): the full image, or the video in a player that can
   seek (byte ranges, so a download also resumes after an interruption or a restart), the whole prompt,
   model, size, cost, when it was made and when it expires. Its buttons download the file, pin or unpin the
-  result, and delete it after a confirmation page. Another user's handle is answered like an unknown one
-  (404).
+  result, and delete it after a confirmation page; below them, the pin usage line. A pin refused for the pin
+  limit comes back to the page with the reason above the buttons. Another user's handle is answered like an
+  unknown one (404).
 - Pages are plain HTML made by the server, without scripts, fonts or anything loaded from elsewhere. Every
   page is sent with `Content-Security-Policy: default-src 'none'` plus only what it needs (the page's own
   style, images and media from the server, forms back to it), `X-Content-Type-Options: nosniff`,
@@ -243,10 +246,30 @@ and `unpin_result`. While a result is pinned, its download links in new answers 
 link's lifetime even past the result's expiry. Unpinning returns a result to its original expiry: when that
 time has already passed, it is deleted at the next sweep (within a minute).
 
-Pinned files count toward the disk use like any other (`MEDIA_MCP_STORE_MAX_MB` and the free-space reserve).
-When a new result needs room and only pinned results are left to delete, nothing is deleted and the new
-result fails with the usual error ("The server could not store the result (the disk may be full)."): unpin
-or delete results, or give the store more room.
+Pinned files count toward the disk use like any other (`MEDIA_MCP_STORE_MAX_MB` and the free-space reserve),
+and the pins of all users together have a size limit, so that they can never take the room a new result
+needs: the oldest results that are not pinned are always enough to make that room, and a new result is
+stored. What a pinned result takes is its file plus, for a video, its poster frame. The limit is
+`MEDIA_MCP_PIN_MAX_MB`, or by default half of the store's budget: half of `MEDIA_MCP_STORE_MAX_MB` when it is
+set, else half of the room the store can use now (its results plus the volume's free space, less
+`MEDIA_MCP_STORE_MIN_FREE_MB`), which follows the free space and so shrinks as the volume fills. Either way
+it always leaves the room of the largest new result free (`MEDIA_MCP_MAX_VIDEO_MB` and its poster when a
+video model is configured, else `MEDIA_MCP_MAX_IMAGE_MB`): with a cap, a larger `MEDIA_MCP_PIN_MAX_MB` is
+refused at startup; without one, it is lowered to that when a pin is checked.
+
+A pin that would take pins over the limit is refused, on every surface with the same message: pinned
+results take X MB of Y MB, unpin or delete a pinned result first (`pin_result` answers it as a tool error,
+REST with HTTP 409, the gallery and the admin pages on the result page). Unpinning and deleting are always
+allowed, and pinning a result that is already pinned changes nothing. The check and the pin are one
+database transaction under a lock, so pins made at the same time, by several users and the admin, never
+cross the limit together. The gallery's index and result pages show what pins take against the limit
+(all users together, and the user's own), and so do the admin pages.
+
+Pins are never undone for the limit: pins that take more than it (taken before the limit existed, or
+before the free space or the cap shrank) are kept, the pages show that pins are over the limit, the server
+logs it at startup, and new pins are refused until enough pinned results are unpinned or deleted. Only such
+pins can still fill the store: a new result that then finds only pinned results to delete fails with the
+usual error ("The server could not store the result (the disk may be full).").
 
 ### Delete
 
@@ -291,11 +314,13 @@ elsewhere, and without scripts except the studio's own (see [Studio](#studio)).
   Older links that keep the filters: user, kind, model, tool, and a date range (from and to, UTC days,
   both included). Each entry has the thumbnail (for a video its poster), the user and the client it came
   through, the tool, the model, the start of the prompt, when it was made, and when it expires or that it
-  is pinned; deleted and expired results stay listed as history.
+  is pinned; deleted and expired results stay listed as history. Above them, a line shows what the pins of
+  all users take against the pin limit, and that pins are over it when they are (see "Pins").
 - **Result page** (`/images/admin/results/<handle>`): the gallery's result page with the user, the client,
   the tool and the chat. Download, Pin, Unpin and Delete (after a confirmation page) work for any user's
-  result; a pin or a delete records the admin (`admin-account:<username>`) as who made it. Videos are
-  streamed with byte ranges.
+  result; a pin or a delete records the admin (`admin-account:<username>`) as who made it. Admin pins count
+  toward the pin limit like any other, and a refused pin is explained on the page as in the gallery. Videos
+  are streamed with byte ranges.
 - **Jobs** (`/images/admin/jobs/`): every user's jobs, newest first, 50 per page, filtered by user, tool and
   state. A **job page** shows its timings (created, started, finished, duration), its state, error, gateway
   model and attempt, a link to its result, and its arguments, without anything secret: values named like a
@@ -759,6 +784,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
 | `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
+| `MEDIA_MCP_PIN_MAX_MB` | half of the store's budget | How much the pinned results of all users may take together (see "Pins"); `0` or unset is the default: half of `MEDIA_MCP_STORE_MAX_MB` when it is set, else half of the room the store can use now (its results plus the free space, less `MEDIA_MCP_STORE_MIN_FREE_MB`). It always leaves the room of the largest new result: with a cap, a larger value is refused at startup; without one, it is lowered to that when a pin is checked. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos, and the gallery; required for the video tools. |

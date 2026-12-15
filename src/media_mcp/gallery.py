@@ -40,7 +40,7 @@ from . import images, videos
 from .db import DatabaseUnavailable, utc
 from .service import GALLERY_PATH, LinkSigner
 from .serving import ranged
-from .store import Kind, MediaStore, ResultRow, StoredMedia
+from .store import Kind, MediaStore, PinLimitError, PinUsage, ResultRow, StoredMedia, megabytes, pin_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,8 @@ MAX_FORM_BYTES = 4096
 
 _HANDLE = re.compile(r"(?:img|vid)_[0-9a-f]{10}")
 _ACTIONS = ("pin", "unpin")
+# The query of a result page after its pin was refused for the pin limit: the page says why.
+PIN_REFUSED = "refused=pin"
 _EVERY_METHOD = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 FORM_FIELD = "form"
 
@@ -174,6 +176,8 @@ tr.sub td:first-child{padding-left:26px;color:var(--muted);white-space:normal;ov
 min-width:120px}
 .signin form{display:flex;flex-direction:column;gap:12px}
 .error{color:var(--danger);font-weight:600}
+.pins{margin:0 0 14px}
+.alert{margin:14px 0 0}
 """
 
 STYLE_HASH = base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()
@@ -356,7 +360,14 @@ class ResultPages:
             return found
         row = found
         entry = self._store.owned(viewer.owner, handle)
-        return _page(self._result_html(viewer, row, entry))
+        usage = None
+        if entry is not None and not row.deleted:
+            try:
+                usage = await self._store.pin_usage(viewer.owner)
+            except DatabaseUnavailable:
+                return _unavailable()
+        refused = request.url.query == PIN_REFUSED
+        return _page(self._result_html(viewer, row, entry, usage=usage, refused=refused))
 
     async def confirm_delete(self, request: Request) -> Response:
         viewer = await self.viewer(request)
@@ -446,6 +457,9 @@ class ResultPages:
             entry = await change(viewer.owner, handle, by=viewer.user_id)
         except DatabaseUnavailable:
             return _unavailable()
+        except PinLimitError:
+            # Back to the result page, which says why with the usage of the moment.
+            return _see_other(f"../{handle}?{PIN_REFUSED}")
         if entry is None:
             return _not_found()
         return _see_other(f"../{handle}")
@@ -557,9 +571,17 @@ class ResultPages:
         """Links that make something new from a kept result (the admin's studio); none in the gallery."""
         return ""
 
-    def _result_html(self, viewer: Viewer, row: ResultRow, entry: StoredMedia | None) -> str:
+    def _result_html(
+        self,
+        viewer: Viewer,
+        row: ResultRow,
+        entry: StoredMedia | None,
+        *,
+        usage: PinUsage | None = None,
+        refused: bool = False,
+    ) -> str:
         what = "Video" if row.kind == "video" else "Image"
-        media, actions, info = self.result_view(viewer, row, entry)
+        media, actions, info = self.result_view(viewer, row, entry, usage=usage, refused=refused)
         body = (
             self.chrome(viewer)
             + _header(f"{what} {row.handle}", back="./", back_label="All results")
@@ -568,7 +590,14 @@ class ResultPages:
         return _document(f"{what} {row.handle}", body)
 
     def result_view(
-        self, viewer: Viewer, row: ResultRow, entry: StoredMedia | None, *, prefix: str = ""
+        self,
+        viewer: Viewer,
+        row: ResultRow,
+        entry: StoredMedia | None,
+        *,
+        prefix: str = "",
+        usage: PinUsage | None = None,
+        refused: bool = False,
     ) -> tuple[str, str, str]:
         """A result as its page shows it: the image or video, the actions (download, pin, delete) and the
         details. `prefix` leads from the page to the list of results, for a page elsewhere."""
@@ -592,13 +621,17 @@ class ResultPages:
         if entry is not None and not row.deleted:
             action = "unpin" if entry.pinned else "pin"
             label = "Unpin" if entry.pinned else "Pin (keep for good)"
+            alert = ""
+            if refused and usage is not None and not entry.pinned:
+                alert = f'<p class="error alert" role="alert">{_e(pin_refusal(usage, entry.disk_bytes))}</p>'
             actions = (
-                '<div class="actions">'
+                alert + '<div class="actions">'
                 f'<a class="button primary" href="{link}/download">Download</a>'
                 f'<form method="post" action="{link}/{action}">{self.form_field(viewer, row.handle)}'
                 f'<button type="submit">{label}</button></form>'
                 f'<a class="button danger" href="{link}/delete">Delete</a>'
                 f"{self.studio_actions(viewer, row, entry)}</div>"
+                + ("" if usage is None else pins_html(usage))
             )
         details = [
             ("Prompt", _e(row.prompt) if row.prompt else "(not recorded)"),
@@ -690,16 +723,18 @@ class Gallery(ResultPages):
             rows = await self._store.find(
                 viewer.owner, kind=kind, limit=PAGE_SIZE + 1, before=before, after=after
             )
+            usage = await self._store.pin_usage(viewer.owner)
         except DatabaseUnavailable:
             return _unavailable()
         rows, newer, older = page_of(rows, before=before, after=after)
-        return _page(self._index_html(viewer, rows, kind, newer=newer, older=older))
+        return _page(self._index_html(viewer, rows, kind, usage, newer=newer, older=older))
 
     def _index_html(
         self,
         viewer: Viewer,
         rows: list[ResultRow],
         kind: str | None,
+        usage: PinUsage,
         *,
         newer: bool,
         older: bool,
@@ -716,7 +751,8 @@ class Gallery(ResultPages):
             newer=_query(kind=kind, after=rows[0].handle) if newer else None,
             older=_query(kind=kind, before=rows[-1].handle) if older else None,
         )
-        return _document("Your results", header + f"<main>{self.grid(viewer, rows)}{pager}</main>")
+        pins = pins_html(usage)
+        return _document("Your results", header + f"<main>{pins}{self.grid(viewer, rows)}{pager}</main>")
 
 
 # --- helpers ---------------------------------------------------------------------------------------------
@@ -744,6 +780,25 @@ def page_of[T](
     if not rows:
         newer = older = False
     return rows, newer, older
+
+
+def pins_html(usage: PinUsage) -> str:
+    """What pins take against the pin limit, which every user shares; with `usage.own`, also the user's."""
+    if usage.own is None:
+        text = f"Pinned {megabytes(usage.pinned)} of {megabytes(usage.limit)}, the limit of all users' pins."
+    else:
+        text = (
+            f"Pinned {megabytes(usage.pinned)} of {megabytes(usage.limit)}, a limit all users share "
+            f"(yours: {megabytes(usage.own)})."
+        )
+    if usage.over:
+        text = (
+            f'{_e(text)} <span class="error">Over the limit: new pins are refused until pinned results are '
+            "unpinned or deleted.</span>"
+        )
+    else:
+        text = _e(text)
+    return f'<p class="small pins">{text}</p>'
 
 
 def pager_html(*, newer: str | None, older: str | None) -> str:

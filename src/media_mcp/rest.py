@@ -83,6 +83,7 @@ STATUS_TEXT = {
     401: "No valid client token, or an invalid X-OpenWebUI-User-Jwt",
     403: "The call acts for no user, or names another user's items without an admin token",
     404: "No such tool, job, or image (handle)",
+    409: "The call conflicts with the server's state: a pin would take pins over their limit",
     413: "An input is too large",
     429: "The gateway refused the call for its rate limit",
     500: "An unexpected error",

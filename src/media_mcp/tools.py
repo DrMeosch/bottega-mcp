@@ -32,7 +32,7 @@ from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
 from .metrics import Metrics
 from .openwebui import USER_ID
 from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
-from .store import MediaStore, ResultRow, StoredMedia, StoreWriteError
+from .store import MediaStore, PinLimitError, ResultRow, StoredMedia, StoreWriteError
 
 CALLER_KEY = "media_mcp_caller"
 
@@ -156,7 +156,9 @@ user's results, so it should not be shared."""
 PIN_DESCRIPTION = """Pin a result so that it is kept until it is unpinned or deleted.
 
 Results expire after a while (7 days by default); a pinned image or video is kept past that and is never \
-deleted to make room. Use this only when the user asks to keep a result."""
+deleted to make room. Use this only when the user asks to keep a result. Pins of all users together have a \
+size limit: when this pin would cross it, the pin is refused, and the user has to unpin or delete a pinned \
+result first."""
 
 UNPIN_DESCRIPTION = """Unpin a result: it expires again at its original expiry time.
 
@@ -718,7 +720,10 @@ def build_registry(
     @tools.tool(title="Pin result", description=PIN_DESCRIPTION)
     async def pin_result(caller: Caller, handle: ResultHandle) -> Answer:
         handle = handle.strip()
-        entry = await _database(store.pin(caller.owner(None), handle, by=_actor(caller)))
+        try:
+            entry = await _database(store.pin(caller.owner(None), handle, by=_actor(caller)))
+        except PinLimitError as exc:
+            raise ToolFailure(str(exc), "conflict") from None
         if entry is None:
             raise _no_result(handle)
         return _text_answer(

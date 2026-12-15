@@ -33,7 +33,7 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 
 When the server has a public URL, every answer that names a result ends with "Gallery of all your results:" and a link. The gallery is a personal web page with all of the user's images and videos, where they can watch, download, pin and delete them, also when the chat is not available. Give that link, copied exactly, when the user asks for their results or the gallery. `gallery_link` gives a fresh link, for example when the user says theirs expired. The link is personal: tell the user not to share it.
 
-`pin_result` with a `handle` keeps that result past its expiry, until it is unpinned or deleted; use it only when the user asks to keep a result. `unpin_result` gives it its original expiry back: when that time has passed, the result is deleted within a minute. `list_results` shows which results are pinned.
+`pin_result` with a `handle` keeps that result past its expiry, until it is unpinned or deleted; use it only when the user asks to keep a result. `unpin_result` gives it its original expiry back: when that time has passed, the result is deleted within a minute. `list_results` shows which results are pinned. The pins of all users share a size limit: when `pin_result` answers that pins are at their limit, tell the user, and offer to unpin or delete one of their pinned results first (`list_results` shows them); do not retry the pin as it is.
 
 A handle from another chat can be shown with its link, but `edit_image`, `generate_video`, `extend_video` and `remix_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it. A video from another chat cannot be extended or remixed; offer to make a new one.
 

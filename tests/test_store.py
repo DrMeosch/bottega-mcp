@@ -10,11 +10,27 @@ from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
 
+import anyio
 import psycopg
 import pytest
 
+from media_mcp import posters
 from media_mcp.db import Database
-from media_mcp.store import MediaStore, Provenance, Scope, StoreDirectoryError, StoreFullError
+from media_mcp.store import (
+    MIB,
+    PIN_SHARE,
+    POSTER_SUFFIX,
+    MediaStore,
+    PinLimitError,
+    PinUsage,
+    Provenance,
+    Scope,
+    StoreDirectoryError,
+    StoreFullError,
+    largest_result_bytes,
+    megabytes,
+    pin_refusal,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -51,6 +67,8 @@ async def new_store(
     min_free_bytes: int = 0,
     ttl: float = 60,
     clock: Clock | None = None,
+    pin_max_bytes: int = 0,
+    headroom_bytes: int = 0,
 ) -> MediaStore:
     """The store as a process sees it after its start."""
     store = MediaStore(
@@ -60,6 +78,8 @@ async def new_store(
         max_bytes=max_bytes,
         min_free_bytes=min_free_bytes,
         clock=clock or Clock(),
+        pin_max_bytes=pin_max_bytes,
+        headroom_bytes=headroom_bytes,
     )
     await store.load()
     return store
@@ -789,7 +809,8 @@ async def test_pins_belong_to_the_owner(directory, db):
 
 
 async def test_a_pinned_result_is_never_evicted_for_the_byte_limit(directory, db, caplog):
-    store = await new_store(directory, db, max_bytes=30)
+    # A pin limit as large as the store, with no room kept for a new result: pins can fill it.
+    store = await new_store(directory, db, max_bytes=30, pin_max_bytes=30)
     first, second, third = await put(store, ALICE), await put(store, ALICE), await put(store, ALICE)
     await store.pin("alice", first.handle, by="alice")
     fourth = await put(store, ALICE)
@@ -855,7 +876,7 @@ async def test_pins_survive_a_restart_with_a_lower_ttl_and_byte_limit(directory,
 
 
 async def test_only_pins_over_a_lowered_byte_limit_are_kept_with_a_warning(directory, db, caplog):
-    old = await new_store(directory, db, max_bytes=100)
+    old = await new_store(directory, db, max_bytes=100, pin_max_bytes=100)
     pinned = await put(old, ALICE, 60)
     await old.pin("alice", pinned.handle, by="alice")
     with caplog.at_level("WARNING", logger="media_mcp.store"):
@@ -940,7 +961,8 @@ async def test_find_pages_towards_newer_results(directory, db):
 
 
 async def test_a_result_that_cannot_fit_even_after_deleting_every_unpinned_one_deletes_none(directory, db):
-    store = await new_store(directory, db, max_bytes=100)
+    # Pins that took the room a new result needs (a pin limit that keeps none for it).
+    store = await new_store(directory, db, max_bytes=100, pin_max_bytes=100)
     pinned = await put(store, ALICE, 90)
     await store.pin("alice", pinned.handle, by="alice")
     small = await put(store, ALICE, 5)
@@ -983,3 +1005,305 @@ async def test_a_poster_that_cannot_be_written_is_still_returned_and_never_fails
     monkeypatch.setattr(store, "_write_atomically", full)
     assert await store.poster(video) == b"jpeg"
     assert await store.poster(video) is None  # not tried again
+
+
+# --- the pin limit -------------------------------------------------------------------------------------
+
+
+async def pinned_bytes(db: Database) -> int:
+    async with db.connection() as connection:
+        cursor = await connection.execute(
+            "SELECT coalesce(sum(size_bytes + poster_bytes), 0)::bigint FROM result "
+            "WHERE pinned_at IS NOT NULL AND expired_at IS NULL"
+        )
+        return (await cursor.fetchone())[0]
+
+
+def stub_poster(monkeypatch, size: int) -> None:
+    async def frame(_path):
+        return b"j" * size
+
+    monkeypatch.setattr("media_mcp.store.posters.extract", frame)
+
+
+async def test_the_default_pin_limit_with_a_cap_is_a_share_of_the_cap_less_the_room_of_a_new_result(
+    directory, db
+):
+    store = await new_store(directory, db, max_bytes=1000)
+    assert store.pin_limit() == int(1000 * PIN_SHARE)
+    # never the room the largest new result needs
+    store = await new_store(directory, db, max_bytes=1000, headroom_bytes=900)
+    assert store.pin_limit() == 100
+    store = await new_store(directory, db, max_bytes=1000, headroom_bytes=2000)
+    assert store.pin_limit() == 0
+    # a configured limit replaces the share, under the same bound
+    store = await new_store(directory, db, max_bytes=1000, pin_max_bytes=700, headroom_bytes=200)
+    assert store.pin_limit() == 700
+    store = await new_store(directory, db, max_bytes=1000, pin_max_bytes=900, headroom_bytes=200)
+    assert store.pin_limit() == 800
+
+
+async def test_the_default_pin_limit_without_a_cap_follows_the_free_space(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=100)
+    await put(store, ALICE, 50)
+    free = {"bytes": 10_000}
+    stub_free(monkeypatch, store, lambda s: free["bytes"])
+    # the results plus the free space, less the reserve
+    assert store.pin_limit() == int((50 + 10_000 - 100) * PIN_SHARE)
+    free["bytes"] = 1_000
+    assert store.pin_limit() == int((50 + 1_000 - 100) * PIN_SHARE)
+    # the room of the largest new result stays out of it
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=100, headroom_bytes=900)
+    stub_free(monkeypatch, store, lambda s: free["bytes"])
+    assert store.pin_limit() == 50 + 1_000 - 100 - 900
+    free["bytes"] = 500
+    assert store.pin_limit() == 0
+    # a volume whose free space cannot be read lets no new pin in
+    store = await new_store(directory, db, max_bytes=0)
+
+    def unreadable(_):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr("media_mcp.store.shutil.disk_usage", unreadable)
+    assert store.pin_limit() == int(store.size_bytes * PIN_SHARE)
+
+
+async def test_a_pin_over_the_limit_is_refused_and_changes_nothing(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    limit = store.pin_limit()
+    first, second, third = await put(store, ALICE, 20), await put(store, BOB, 20), await put(store, ALICE, 20)
+    assert (await store.pin("alice", first.handle, by="alice")).pinned  # type: ignore[union-attr]
+    assert (await store.pin(None, second.handle, by="admin-account:root")).pinned  # type: ignore[union-attr]
+    assert 40 + 20 > limit >= 40
+    with pytest.raises(PinLimitError) as refused:
+        await store.pin("alice", third.handle, by="alice")
+    assert refused.value.usage.pinned == 40
+    assert refused.value.usage.limit == limit
+    assert refused.value.needed == 20
+    assert "Unpin or delete a pinned result first" in str(refused.value)
+    assert not store.get(ALICE, third.handle).pinned  # type: ignore[union-attr]
+    assert (await rows(db))[third.handle]["pinned_at"] is None
+    assert await pinned_bytes(db) == 40
+    # pins of every user count, admin pins too
+    usage = await store.pin_usage("alice")
+    assert (usage.pinned, usage.own, usage.limit) == (40, 20, limit)
+    assert not usage.over
+    # pinning a pinned result again is no change, and unpinning is always allowed
+    assert (await store.pin("alice", first.handle, by="alice")).pinned  # type: ignore[union-attr]
+    assert not (await store.unpin(None, second.handle, by="admin-account:root")).pinned  # type: ignore[union-attr]
+    assert (await store.pin("alice", third.handle, by="alice")).pinned  # type: ignore[union-attr]
+    assert await pinned_bytes(db) == 40
+
+
+async def test_the_pin_limit_holds_across_a_restart(directory, db):
+    old = await new_store(directory, db, max_bytes=100)
+    first, second = await put(old, ALICE, 40), await put(old, ALICE, 20)
+    await old.pin("alice", first.handle, by="alice")
+    store = await new_store(directory, db, max_bytes=100)
+    assert (await store.pin_usage()).pinned == 40
+    with pytest.raises(PinLimitError):
+        await store.pin("alice", second.handle, by="alice")
+
+
+async def test_pins_over_a_lowered_limit_are_kept_and_new_pins_wait_until_they_are_under_it(
+    directory, db, caplog
+):
+    old = await new_store(directory, db, max_bytes=100, pin_max_bytes=100)
+    first, second, third = await put(old, ALICE, 30), await put(old, ALICE, 30), await put(old, ALICE, 10)
+    await old.pin("alice", first.handle, by="alice")
+    await old.pin("alice", second.handle, by="alice")
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        store = await new_store(directory, db, max_bytes=100, pin_max_bytes=40)
+    assert "more than the pin limit" in caplog.text
+    assert store.get(ALICE, first.handle).pinned  # type: ignore[union-attr]
+    assert store.get(ALICE, second.handle).pinned  # type: ignore[union-attr]
+    usage = await store.pin_usage()
+    assert (usage.pinned, usage.limit, usage.over) == (60, 40, True)
+    with pytest.raises(PinLimitError):
+        await store.pin("alice", third.handle, by="alice")
+    # a pinned result pinned again is no change, even over the limit
+    assert (await store.pin("alice", first.handle, by="alice")).pinned  # type: ignore[union-attr]
+    # unpinning works, and once under the limit, a pin that fits is taken again
+    assert not (await store.unpin("alice", second.handle, by="alice")).pinned  # type: ignore[union-attr]
+    assert (await store.pin("alice", third.handle, by="alice")).pinned  # type: ignore[union-attr]
+    assert not (await store.pin_usage()).over
+
+
+async def test_pins_at_the_same_time_never_cross_the_limit_together(tmp_path, db, monkeypatch):
+    # Two servers on one database: the check and the pin are one step for each, under one lock.
+    one = await new_store(tmp_path / "one", db, max_bytes=100)
+    two = await new_store(tmp_path / "two", db, max_bytes=100)
+    first, second = await put(one, ALICE, 30), await put(two, BOB, 30)
+    for store in (one, two):
+        reading = store._pin_usage
+
+        async def slow(*args, reading=reading, **kwargs):
+            usage = await reading(*args, **kwargs)
+            await anyio.sleep(0.2)  # the other pin reads meanwhile, unless it waits for this one
+            return usage
+
+        monkeypatch.setattr(store, "_pin_usage", slow)
+    outcomes: list[object] = []
+
+    async def pin(store, owner, handle):
+        try:
+            outcomes.append(await store.pin(owner, handle, by=owner))
+        except PinLimitError as exc:
+            outcomes.append(exc)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(pin, one, "alice", first.handle)
+        group.start_soon(pin, two, "bob", second.handle)
+    assert sorted(type(outcome).__name__ for outcome in outcomes) == ["PinLimitError", "StoredMedia"]
+    assert await pinned_bytes(db) == 30
+
+
+async def test_a_full_volume_shrinks_the_limit_keeps_pins_and_still_stores_new_results(
+    directory, db, monkeypatch, caplog
+):
+    # Without a cap: a volume of `capacity` bytes, which the files of the store and `other` files fill.
+    capacity, reserve, headroom = 1_000, 100, 200
+    other = {"bytes": 0}
+
+    def free(_store):
+        return capacity - other["bytes"] - sum(path.stat().st_size for path in directory.iterdir())
+
+    store = await new_store(directory, db, max_bytes=0, min_free_bytes=reserve, headroom_bytes=headroom)
+    stub_free(monkeypatch, store, free)
+    kept = await put(store, ALICE, 300)
+    limit = store.pin_limit()
+    assert limit == int((store.size_bytes + free(store) - reserve) * PIN_SHARE)
+    await store.pin("alice", kept.handle, by="alice")
+    unpinned = [await put(store, ALICE, 100) for _ in range(3)]
+    # results that are not pinned can be deleted: they leave the limit as it was
+    assert store.pin_limit() == limit
+    # something else fills the volume: the limit shrinks under the pin, which stays
+    other["bytes"] = 350
+    assert store.pin_limit() < 300
+    usage = await store.pin_usage()
+    assert usage.over
+    with pytest.raises(PinLimitError):
+        await store.pin("alice", unpinned[-1].handle, by="alice")
+    # a new result of the largest size still stores: results that are not pinned make room
+    with caplog.at_level("WARNING", logger="media_mcp.store"):
+        new = await put(store, BOB, headroom)
+    assert store.get(BOB, new.handle) == new
+    assert store.get(ALICE, kept.handle).pinned  # type: ignore[union-attr]
+    assert free(store) >= reserve
+    assert "result store is full" in caplog.text
+
+
+async def test_the_largest_video_still_stores_with_its_poster_when_pins_are_at_the_limit(
+    directory, db, monkeypatch
+):
+    max_image, max_video = MIB, 2 * MIB
+    headroom = largest_result_bytes(max_image, max_video)
+    cap = 3 * headroom
+    # the largest pin limit the configuration allows
+    store = await new_store(
+        directory, db, max_bytes=cap, pin_max_bytes=cap - headroom, headroom_bytes=headroom
+    )
+    assert store.pin_limit() == cap - headroom
+    pinned = await put(store, ALICE, cap - headroom)
+    await store.pin("alice", pinned.handle, by="alice")
+    small = await put(store, ALICE, 10)
+    with pytest.raises(PinLimitError):
+        await store.pin("alice", small.handle, by="alice")
+    stub_poster(monkeypatch, posters.MAX_POSTER_BYTES)
+    video = await put_video(store, BOB, max_video)
+    assert await store.poster(video) == b"j" * posters.MAX_POSTER_BYTES
+    assert (directory / (video.handle + POSTER_SUFFIX)).exists()
+    assert store.size_bytes <= cap
+    assert store.get(ALICE, pinned.handle).pinned  # type: ignore[union-attr]
+    # and the largest image after it
+    image = await put(store, ALICE, max_image)
+    assert store.get(ALICE, image.handle) == image
+    assert store.size_bytes <= cap
+
+
+async def test_a_poster_counts_in_the_store_and_in_the_pins(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=100)
+    video = await put_video(store, ALICE, 10)
+    stub_poster(monkeypatch, 7)
+    assert await store.poster(video) == b"j" * 7
+    assert store.size_bytes == 17
+    assert (await rows(db))[video.handle]["poster_bytes"] == 7
+    await store.pin("alice", video.handle, by="alice")
+    assert (await store.pin_usage()).pinned == 17
+    # a poster the row does not know of is counted at the start, and the row corrected
+    async with db.connection() as connection:
+        await connection.execute("UPDATE result SET poster_bytes = 0")
+    store = await new_store(directory, db, max_bytes=100)
+    assert store.size_bytes == 17
+    assert (await rows(db))[video.handle]["poster_bytes"] == 7
+    # and one that is gone is not
+    (directory / (video.handle + POSTER_SUFFIX)).unlink()
+    store = await new_store(directory, db, max_bytes=100)
+    assert store.size_bytes == 10
+    assert (await rows(db))[video.handle]["poster_bytes"] == 0
+
+
+async def test_a_poster_makes_room_under_the_cap_but_never_by_deleting_its_video(directory, db, monkeypatch):
+    store = await new_store(directory, db, max_bytes=20)
+    video = await put_video(store, ALICE, 10)
+    image = await put(store, ALICE, 10)
+    stub_poster(monkeypatch, 5)
+    assert await store.poster(video) == b"j" * 5
+    assert store.get(ALICE, image.handle) is None
+    assert store.get(ALICE, video.handle) is not None
+    assert store.size_bytes == 15
+    assert await expired(db) == {image.handle: "evicted"}
+    # a poster that would take pins over their limit, or that only pins and its own video leave no room
+    # for, is shown without being kept
+    (directory / (video.handle + POSTER_SUFFIX)).unlink()
+    store = await new_store(directory, db, max_bytes=20, pin_max_bytes=10)
+    await store.pin("alice", video.handle, by="alice")
+    other = await put_video(store, BOB, 10)
+    stub_poster(monkeypatch, 8)
+    for entry in (store.get(ALICE, video.handle), other):
+        assert await store.poster(entry) == b"j" * 8  # type: ignore[arg-type]
+        assert not (directory / (entry.handle + POSTER_SUFFIX)).exists()  # type: ignore[union-attr]
+    assert store.get(BOB, other.handle) is not None
+    assert store.size_bytes == 20
+    assert (await store.pin_usage()).pinned == 10
+
+
+def test_the_refusal_names_what_pins_take_and_what_to_do():
+    message = pin_refusal(PinUsage(pinned=300 * MIB, limit=320 * MIB), 25 * MIB)
+    assert message == (
+        "Not pinned: pins are at their limit. Pinned results take 300 MB of 320 MB, and this one takes "
+        "25.0 MB. Unpin or delete a pinned result first."
+    )
+    assert megabytes(1234 * MIB) == "1,234 MB"
+    assert megabytes(MIB // 2) == "0.5 MB"
+    assert megabytes(99 * MIB + MIB // 2) == "99.5 MB"
+    # small sizes are never shown as nothing
+    assert megabytes(0) == "0 MB"
+    assert megabytes(760) == "under 0.1 MB"
+    assert megabytes(MIB // 10) == "0.1 MB"
+
+
+async def test_a_fresh_install_pins_up_to_a_share_of_the_room_and_keeps_the_room_of_a_new_result(
+    directory, db, monkeypatch
+):
+    from media_mcp.config import Settings
+    from tests.test_config import example_env
+
+    settings = Settings.from_env(example_env())
+    reserve, headroom = settings.store_min_free_bytes, settings.largest_result_bytes
+    store = await new_store(
+        directory,
+        db,
+        max_bytes=settings.store_max_bytes,
+        min_free_bytes=reserve,
+        pin_max_bytes=settings.pin_max_bytes,
+        headroom_bytes=headroom,
+    )
+    # an empty volume with room for a few of the largest results
+    free = reserve + 4 * headroom
+    stub_free(monkeypatch, store, lambda s: free)
+    limit = store.pin_limit()
+    assert 0 < limit <= free - reserve - headroom
+    # a volume with no more than the room of one new result: no pin may take it
+    free = reserve + headroom
+    assert store.pin_limit() == 0

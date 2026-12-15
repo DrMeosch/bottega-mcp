@@ -22,6 +22,7 @@ from PIL import Image
 
 from media_mcp import gallery
 from media_mcp.service import LinkSigner
+from media_mcp.store import PinUsage, pin_refusal
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import (
     ALICE_ID,
@@ -654,6 +655,71 @@ def test_pin_and_unpin_tools_answer_for_unknown_and_other_results(started, alice
     assert "It expires at " in unpinned.text
 
 
+def test_a_pin_over_the_limit_is_refused_on_the_result_page_and_the_usage_is_shown(stack):
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    kept = ok(alice.call("generate_image", prompt="keep me"))
+    other = ok(alice.call("generate_image", prompt="and me"))
+    path = gallery_path(ok(alice.call("pin_result", handle=kept.handle)))
+    pinned, needed = row(started, kept.handle)["size_bytes"], row(started, other.handle)["size_bytes"]
+    # the next server lets pins take just what is pinned now
+    started.start(public_url=PUBLIC_URL, pin_max_bytes=pinned)
+    usage = PinUsage(pinned=pinned, limit=pinned, own=pinned)
+    index = get(started, path)
+    assert html.unescape(index.text).count(html.unescape(gallery.pins_html(usage))) == 1
+    assert "Over the limit" not in index.text
+    page = get(started, path + other.handle)
+    assert gallery.pins_html(usage) in page.text
+    refused = post(started, f"{path}{other.handle}/pin", {"form": form(page, f"{other.handle}/pin")})
+    assert refused.status_code == 303
+    assert refused.headers["location"] == f"../{other.handle}?refused=pin"
+    assert row(started, other.handle)["pinned_at"] is None
+    page = get(started, path + other.handle + "?refused=pin")
+    assert page.status_code == 200
+    assert_page_headers(page)
+    alert = f'<p class="error alert" role="alert">{html.escape(pin_refusal(usage, needed))}</p>'
+    assert alert in page.text
+    assert "Unpin or delete a pinned result first" in page.text
+    assert ">Pin (keep for good)</button>" in page.text  # it can be tried again
+    # the result page of a pinned result, or without the query, says nothing of it
+    assert 'role="alert"' not in get(started, path + other.handle).text
+    assert 'role="alert"' not in get(started, path + kept.handle + "?refused=pin").text
+    # the tool refuses it with the same words
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    answer = alice.call("pin_result", handle=other.handle)
+    assert answer.is_error
+    assert pin_refusal(usage, needed) in answer.text
+    # unpinning is always allowed, and makes room for the other pin
+    page = get(started, path + kept.handle)
+    assert post(started, f"{path}{kept.handle}/unpin", {"form": form(page, "unpin")}).status_code == 303
+    page = get(started, path + other.handle)
+    assert post(started, f"{path}{other.handle}/pin", {"form": form(page, "pin")}).headers["location"] == (
+        f"../{other.handle}"
+    )
+    assert row(started, other.handle)["pinned_at"] is not None
+
+
+def test_pins_over_a_lowered_limit_stay_and_the_pages_say_so(stack):
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    kept = ok(alice.call("generate_image", prompt="keep me"))
+    other = ok(alice.call("generate_image", prompt="and me"))
+    path = gallery_path(ok(alice.call("pin_result", handle=kept.handle)))
+    started.start(public_url=PUBLIC_URL, pin_max_bytes=1)
+    index = get(started, path)
+    assert "Over the limit: new pins are refused until pinned results are unpinned or deleted." in index.text
+    assert '<span class="badge pin">Pinned</span>' in index.text
+    assert row(started, kept.handle)["pinned_at"] is not None
+    page = get(started, path + other.handle)
+    refused = post(started, f"{path}{other.handle}/pin", {"form": form(page, "pin")})
+    assert refused.headers["location"] == f"../{other.handle}?refused=pin"
+    # pinning what is pinned already is no change, and no refusal
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    assert ok(alice.call("pin_result", handle=kept.handle)).text.startswith(f"Pinned {kept.handle}")
+    ok(alice.call("unpin_result", handle=kept.handle))
+    assert "Over the limit" not in get(started, path).text
+
+
 # --- deletes ---------------------------------------------------------------------------------------------
 
 
@@ -751,6 +817,7 @@ def test_a_video_gets_a_poster_frame_when_it_is_saved_and_it_goes_with_the_video
     video = video_of(ok(alice.call("generate_video", prompt="waves")))
     poster_file = started.store_dir / f"{video}.poster.jpg"
     assert poster_file.exists()  # made at save, not at the first request
+    assert row(started, video)["poster_bytes"] == poster_file.stat().st_size  # it counts in the store
     path = gallery_path(ok(alice.call("gallery_link")))
     thumb = get(started, path + video + "/thumb")
     assert thumb.status_code == 200
