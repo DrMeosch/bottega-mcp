@@ -944,7 +944,7 @@ class MediaService:
         """A signed download link to a kept result, when the server has a public URL."""
         return None if self._links is None else self._links.url(stored)
 
-    async def render(self, user_id: str, tool: str, done: Done) -> Rendered:
+    async def render(self, user_id: str, tool: str, done: Done, *, gallery: bool = True) -> Rendered:
         """The answer of the tool `tool` for its result `done` of the user `user_id`: what the call
         answers, and check_job too."""
         stored = self._store.get_unscoped(done.handle)
@@ -958,13 +958,14 @@ class MediaService:
             line += "." + _cost_line(stored)
             if self._links is not None:
                 line += f" Video link for the user: {self._links.url(stored)}"
-            line += self.gallery_field(user_id)
+            if gallery:
+                line += self.gallery_field(user_id)
             return Rendered([TextContent(type="text", text=line)], stored)
         try:
             data = await anyio.to_thread.run_sync(self._store.read, stored)
         except FileNotFoundError:
             return Rendered(_expired(done.handle))
-        return Rendered(await self._respond(stored, data, done.note, verb=verb), stored)
+        return Rendered(await self._respond(stored, data, done.note, verb=verb, gallery=gallery), stored)
 
     def _check_count(self, count: int) -> None:
         if count > self._settings.max_input_images:
@@ -1078,7 +1079,7 @@ class MediaService:
         return image, info
 
     async def _respond(
-        self, stored: StoredMedia, data: bytes, note: str | None, *, verb: str
+        self, stored: StoredMedia, data: bytes, note: str | None, *, verb: str, gallery: bool
     ) -> list[ContentBlock]:
         small = await anyio.to_thread.run_sync(
             lambda: images.preview(
@@ -1102,12 +1103,16 @@ class MediaService:
             )
             if self._links is not None:
                 line += f" Full image: {self._links.url(stored)}"
+        if gallery:
+            tail = self.gallery_field(stored.scope.user_id)
+        else:
+            tail = ""
         if len(shown.data) > self._settings.preview_max_bytes:
             line += " The image is too large to show."
-            return [TextContent(type="text", text=line + self.gallery_field(stored.scope.user_id))]
+            return [TextContent(type="text", text=line + tail)]
         return [
             ImageContent(type="image", data=base64.b64encode(shown.data).decode(), mime_type=shown.mime_type),
-            TextContent(type="text", text=line + self.gallery_field(stored.scope.user_id)),
+            TextContent(type="text", text=line + tail),
         ]
 
     @staticmethod

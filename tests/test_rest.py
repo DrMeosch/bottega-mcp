@@ -158,6 +158,9 @@ def test_an_admin_sees_and_manages_every_users_results_and_jobs(rest):
 
     checked = admin.ok("check_job", job_id=bob_job, wait_seconds=0)
     assert checked["result"]["handle"] == bob_handle
+    assert "/images/gallery/" not in text_of(checked)
+    own_check = bob.ok("check_job", job_id=bob_job, wait_seconds=0)
+    assert REST_SETTINGS["public_url"] + "/images/gallery/" in text_of(own_check)
     deleted = admin.ok("delete_jobs", job_ids=[bob_job])
     assert deleted["data"] == {"deleted": [bob_job], "kept": []}
     assert bob.ok("list_jobs")["data"]["jobs"] == []

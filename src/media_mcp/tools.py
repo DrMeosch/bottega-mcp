@@ -586,7 +586,10 @@ def build_registry(
         if not job.finished:
             return _text_answer(f"{status} Check again in a minute.", job=info)
         if job.state == "succeeded" and job.result_handle:
-            rendered = await service.render(job.user_id, job.tool, Done(job.result_handle, job.result_note))
+            own = caller.user is not None and caller.user.id == job.user_id
+            rendered = await service.render(
+                job.user_id, job.tool, Done(job.result_handle, job.result_note), gallery=own
+            )
             return _result_answer([TextContent(type="text", text=status), *rendered.content], rendered, info)
         if job.state == "cancelled":
             return _text_answer(status, job=info)
