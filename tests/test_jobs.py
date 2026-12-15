@@ -498,6 +498,37 @@ def test_after_a_crash_the_next_start_resumes_what_it_can(started):
     assert [call["model"] for call in started.gateway.video_calls("create")] == ["video-fallback"]
 
 
+def test_a_resumed_video_that_fails_falls_back_like_one_never_interrupted(started):
+    started.stop()
+    started.gateway.behaviours["video-default"] = Behaviour(mode="failed")
+    gateway = httpx2.post(
+        f"{started.gateway_url}/v1/videos",
+        json={"model": "video-default", "prompt": "waves"},
+        headers={"Authorization": f"Bearer {TEST_GATEWAY_KEY}"},
+    )
+    job_id = "job_primary_resumed_____"
+    query(
+        started,
+        "INSERT INTO job (id, user_id, chat_id, tool, arguments, state, created_at, started_at, "
+        "heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, gateway_started_at) "
+        "VALUES (%s, 'user-alice', NULL, 'generate_video', %s, 'running', now(), now(), now(), %s, "
+        "'video-default', 1, now())",
+        job_id,
+        json.dumps({"prompt": "waves"}),
+        gateway.json()["id"],
+    )
+
+    started.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    video = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert not video.is_error, video.text
+    assert "fallback after video-default failed" in video.text
+    assert [call["model"] for call in started.gateway.video_calls("create")] == ["video-fallback"]
+    row = job_row(started, job_id)
+    assert row["state"] == "succeeded"
+    assert (row["gateway_model"], row["gateway_attempt"]) == ("video-fallback", 2)
+
+
 # --- the database: a stale job, an outage, readiness --------------------------------------------------------
 
 

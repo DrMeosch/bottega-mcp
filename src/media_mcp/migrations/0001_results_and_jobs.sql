@@ -44,7 +44,7 @@ CREATE TABLE job (
     chat_id text,
     tool text NOT NULL,
     arguments jsonb NOT NULL,
-    state text NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    state text NOT NULL CHECK (state IN ('running', 'succeeded', 'failed', 'cancelled')),
     result_handle text,
     -- The note the result line carries (why the fallback model answered), so that check_job answers
     -- exactly what the call answered.
@@ -63,4 +63,4 @@ CREATE TABLE job (
 );
 
 CREATE INDEX job_user_created_idx ON job (user_id, created_at DESC, id DESC);
-CREATE INDEX job_active_idx ON job (heartbeat_at) WHERE state IN ('queued', 'running');
+CREATE INDEX job_active_idx ON job (heartbeat_at) WHERE state IN ('running');

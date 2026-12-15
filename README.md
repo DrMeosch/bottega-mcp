@@ -67,7 +67,7 @@ All three tools take `background` (default false); see "Jobs".
 
 Every call of the three tools above runs as a job, recorded in the database: owner, chat, tool, arguments
 (the prompt and options, and image references as handles or Open WebUI file ids, never image data or
-tokens), state (`queued`, `running`, `succeeded`, `failed`, `cancelled`), result handle or error, and times.
+tokens), state (`running`, `succeeded`, `failed`, `cancelled`), result handle or error, and times.
 A job runs on the server, not in the request: a client that disconnects (the user presses Stop, Open WebUI
 drops the connection) does not stop it, and its result is stored and can be fetched later.
 
@@ -241,6 +241,10 @@ process or by the next one.
 every result it finds (its `<handle>.json` metadata) into the database and then removes that metadata
 file; content files are kept. Handles, `last` and download links made before the upgrade keep working until
 the results expire. The prompts of those results were never kept, so their rows have none.
+
+The upgrade is one way. A version without a database deletes every stored image and video that has no
+`<handle>.json` file, so rolling back after the upgrade loses the stored results. Back up the store volume
+before upgrading.
 
 ## Run
 

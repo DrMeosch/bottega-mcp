@@ -114,6 +114,8 @@ async def prepare(
         try:
             connection = await psycopg.AsyncConnection.connect(url, **CONNECTION_OPTIONS)
             break
+        except psycopg.ProgrammingError:
+            raise StartupError("the database URL is not valid (its value is not shown)") from None
         except psycopg.OperationalError as exc:
             left = deadline - clock()
             if left <= 0:

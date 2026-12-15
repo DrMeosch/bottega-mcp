@@ -4,7 +4,7 @@ when the database cannot be reached, and the pool's per-statement limits."""
 from __future__ import annotations
 
 import os
-import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -14,6 +14,7 @@ from pathlib import Path
 import anyio
 import psycopg
 import pytest
+from psycopg.conninfo import make_conninfo
 
 from media_mcp import db as database
 from media_mcp.db import Database, StartupError, migration_files, prepare
@@ -104,13 +105,28 @@ async def test_the_pool_limits_statements_and_keeps_the_options_of_the_url(datab
     assert not await Database(database_url).ping()  # not migrated and opened yet
 
 
-def test_the_server_never_manages_roles_databases_or_grants():
-    # SQL keywords, as the server's statements spell them.
-    forbidden = re.compile(r"\b(CREATE|ALTER|DROP)\s+(ROLE|USER|DATABASE)\b|\bGRANT\b|\bREVOKE\b")
-    sources = [*migration_files(), *Path(database.__file__).parent.glob("*.py")]
-    assert migration_files()
-    for path in sources:
-        assert not forbidden.search(path.read_text()), path
+@pytest.mark.anyio
+async def test_a_role_that_owns_only_its_schema_can_start_the_server(database_server):
+    role = f"media_test_{secrets.token_hex(4)}"
+    schema = role
+    with psycopg.connect(database_server, autocommit=True) as admin:
+        admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'pw' NOCREATEROLE NOCREATEDB")
+        admin.execute(f"CREATE SCHEMA {schema} AUTHORIZATION {role}")
+    try:
+        url = make_conninfo(database_server, user=role, password="pw", options=f"-csearch_path={schema}")
+        await prepare(url, connect_seconds=5)
+        assert "result" in tables(url)
+    finally:
+        with psycopg.connect(database_server, autocommit=True) as admin:
+            admin.execute(f"DROP SCHEMA {schema} CASCADE")
+            admin.execute(f"DROP ROLE {role}")
+
+
+@pytest.mark.anyio
+async def test_a_malformed_url_stops_the_start_without_showing_the_password():
+    with pytest.raises(StartupError) as refused:
+        await prepare("postgresql://media:se cret@127.0.0.1/media", connect_seconds=1)
+    assert "cret" not in str(refused.value)
 
 
 def test_the_server_refuses_to_start_without_a_database_url():

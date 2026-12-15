@@ -78,6 +78,17 @@ class Route:
 
 
 @dataclass(frozen=True)
+class _Resumed:
+    """A gateway video job that ran before a restart."""
+
+    video_id: str
+    model: str
+    attempt: int
+    started_at: float
+    primary_error: str | None
+
+
+@dataclass(frozen=True)
 class ModelResult:
     data: bytes
     info: images.ImageInfo
@@ -298,86 +309,155 @@ class MediaService:
         user_id = caller.user.id
 
         async def work(progress: Progress) -> Done:
-            primary_error: GatewayError | None = None
+            return await self._video_job(
+                progress,
+                route=route,
+                scope=scope,
+                user_id=user_id,
+                prompt=prompt,
+                size=size,
+                seconds=seconds,
+                frame=start,
+            )
 
-            async def call(model: str, destination: Any) -> tuple[Video, str]:
-                nonlocal primary_error
-                attempt = 1 if model == route.primary else 2
-                with self._time_limit(self._settings.video_timeout):
+        return Plan(VIDEO_TOOL, arguments, _job_work(VIDEO_TOOL, work))
+
+    def resume(self, job: Job) -> Work | None:
+        """The work that finishes a video job the gateway already runs (after a restart), or None.
+
+        It follows the rules of a job that was never interrupted: when the recorded attempt fails, the
+        fallback model is the next attempt.
+        """
+        if job.tool != VIDEO_TOOL or not job.gateway_video_id or not job.gateway_model or self._links is None:
+            return None
+        model = job.gateway_model
+        attempt = job.gateway_attempt or 1
+        route = Route(model, _other(self._settings.video_fallback_model, model) if attempt == 1 else None)
+        arguments = job.arguments
+        scope = Scope(job.user_id, job.chat_id)
+        prompt = arguments.get("prompt")
+        size = VIDEO_SIZES.get(arguments.get("aspect") or "")
+        seconds = arguments.get("seconds")
+        resumed = _Resumed(
+            job.gateway_video_id,
+            model,
+            attempt,
+            job.gateway_started_at or job.created_at,
+            job.primary_error if attempt == 2 else None,
+        )
+
+        async def work(progress: Progress) -> Done:
+            frame: InputImage | None = None
+            fallback = route.fallback
+            reference = arguments.get("image")
+            if fallback and reference:
+                # The token that could fetch a chat file is gone; a result of this server can be read again.
+                frame = await self._resume_frame(scope, reference)
+                if frame is None:
+                    fallback = None
+            return await self._video_job(
+                progress,
+                route=Route(route.primary, fallback),
+                scope=scope,
+                user_id=job.user_id,
+                prompt=prompt if isinstance(prompt, str) else "",
+                size=size,
+                seconds=seconds if isinstance(seconds, int) else None,
+                frame=frame,
+                resumed=resumed,
+            )
+
+        return _job_work(VIDEO_TOOL, work)
+
+    async def _resume_frame(self, scope: Scope, reference: str) -> InputImage | None:
+        if not HANDLE.match(reference):
+            return None
+        stored = self._store.get(scope, reference)
+        if stored is None:
+            return None
+        try:
+            data = await anyio.to_thread.run_sync(self._store.read, stored)
+            frame = await anyio.to_thread.run_sync(
+                lambda: images.for_gateway(data, formats=images.VIDEO_FRAME_FORMATS)
+            )
+        except FileNotFoundError, images.InvalidImageError:
+            return None
+        return InputImage(frame.data, frame.mime_type)
+
+    async def _video_job(
+        self,
+        progress: Progress,
+        *,
+        route: Route,
+        scope: Scope,
+        user_id: str,
+        prompt: str,
+        size: str | None,
+        seconds: int | None,
+        frame: InputImage | None,
+        resumed: _Resumed | None = None,
+    ) -> Done:
+        """Run a video job: the primary model, then the fallback once. `resumed` is a gateway job that is
+        already running, which the first call finishes instead of starting a new one."""
+        primary_error: GatewayError | None = None
+
+        async def call(model: str, destination: Any) -> tuple[Video, str]:
+            nonlocal resumed
+            attempt = (resumed.attempt if resumed else 1) if model == route.primary else 2
+            gateway = resumed if resumed and model == route.primary else None
+            resumed = None
+            if gateway is not None:
+                video_id, cost = gateway.video_id, None
+                limit = max(
+                    self._settings.video_timeout - (time.time() - gateway.started_at), MIN_RESUME_SECONDS
+                )
+                logger.info("generate_video job=%s resumed model=%s", progress.job_id[:12], model)
+            else:
+                limit = self._settings.video_timeout
+            with self._time_limit(limit):
+                if gateway is None:
                     started = await self._gateway.start_video(
-                        model=model, prompt=prompt, size=size, seconds=seconds, image=start, user=user_id
+                        model=model, prompt=prompt, size=size, seconds=seconds, image=frame, user=user_id
                     )
+                    video_id, cost = started.video_id, started.cost
                     await progress.gateway_started(
                         GatewayStart(
-                            started.video_id,
+                            video_id,
                             model,
                             attempt,
                             time.time(),
                             None if primary_error is None else primary_error.reason,
                         )
                     )
-                    video = await self._gateway.finish_video(
-                        started.video_id,
-                        poll_interval=self._settings.video_poll_interval,
-                        destination=destination,
-                        make_room=self._store.make_room,
-                    )
-                return Video(
-                    video.path, video.size, video.mime_type, video.cost or started.cost
-                ), started.video_id
+                video = await self._gateway.finish_video(
+                    video_id,
+                    poll_interval=self._settings.video_poll_interval,
+                    destination=destination,
+                    make_room=self._store.make_room,
+                )
+            return Video(video.path, video.size, video.mime_type, video.cost or cost), video_id
 
-            with self._store.temp_file() as destination:
+        with self._store.temp_file() as destination:
 
-                async def attempt(model: str) -> tuple[Video, str]:
-                    nonlocal primary_error
-                    try:
-                        return await call(model, destination)
-                    except GatewayError as exc:
-                        if model == route.primary:
-                            primary_error = exc
-                        # Free the disk a failed download used while the fallback runs.
-                        with contextlib.suppress(OSError):
-                            os.truncate(destination, 0)
-                        raise
-
-                (video, video_id), model, note = await self._run("generate_video", "Video", route, attempt)
-                return await self._keep_video(scope, video, model, note, prompt, progress.job_id, video_id)
-
-        return Plan(VIDEO_TOOL, arguments, _job_work(VIDEO_TOOL, work))
-
-    def resume(self, job: Job) -> Work | None:
-        """The work that finishes a video job the gateway already runs (after a restart), or None."""
-        if job.tool != VIDEO_TOOL or not job.gateway_video_id or not job.gateway_model or self._links is None:
-            return None
-        video_id, model = job.gateway_video_id, job.gateway_model
-        scope = Scope(job.user_id, job.chat_id)
-        prompt = job.arguments.get("prompt") if isinstance(job.arguments.get("prompt"), str) else None
-        started_at = job.gateway_started_at or job.created_at
-        note = None
-        if job.gateway_attempt == 2 and job.primary_error:
-            primary = self._settings.video_model
-            note = f"fallback after {primary} failed: {job.primary_error}"
-
-        async def work(progress: Progress) -> Done:
-            left = self._settings.video_timeout - (time.time() - started_at)
-            begun = time.monotonic()
-            logger.info("generate_video job=%s resumed model=%s", progress.job_id[:12], model)
-            with self._store.temp_file() as destination:
+            async def attempt(model: str) -> tuple[Video, str]:
+                nonlocal primary_error
                 try:
-                    with self._time_limit(max(left, MIN_RESUME_SECONDS)):
-                        video = await self._gateway.finish_video(
-                            video_id,
-                            poll_interval=self._settings.video_poll_interval,
-                            destination=destination,
-                            make_room=self._store.make_room,
-                        )
+                    return await call(model, destination)
                 except GatewayError as exc:
-                    self._log("generate_video", model, "failed", begun, exc)
-                    raise ToolError(f"Video request failed: {model}: {exc.reason}") from None
-                self._log("generate_video", model, "ok", begun)
-                return await self._keep_video(scope, video, model, note, prompt, progress.job_id, video_id)
+                    if model == route.primary:
+                        primary_error = exc
+                    # Free the disk a failed download used while the fallback runs.
+                    with contextlib.suppress(OSError):
+                        os.truncate(destination, 0)
+                    raise
 
-        return _job_work(VIDEO_TOOL, work)
+            held_note = None
+            if resumed and resumed.primary_error:
+                held_note = f"fallback after {self._settings.video_model} failed: {resumed.primary_error}"
+            (video, video_id), model, note = await self._run("generate_video", "Video", route, attempt)
+            return await self._keep_video(
+                scope, video, model, note or held_note, prompt, progress.job_id, video_id
+            )
 
     @staticmethod
     @contextlib.contextmanager

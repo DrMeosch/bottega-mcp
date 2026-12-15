@@ -172,13 +172,23 @@ def test_example_configuration_is_valid():
             env[name] = value
     assert all(name.startswith("MEDIA_MCP_") for name in env)
     # the database URL holds a password, so the example only shows it in a comment
-    assert "# MEDIA_MCP_DATABASE_URL=postgresql://" in (ROOT / "examples" / "media-mcp.env").read_text()
+    assert "MEDIA_MCP_DATABASE_URL" not in env
     settings = Settings.from_env({**env, "MEDIA_MCP_DATABASE_URL": MINIMAL["MEDIA_MCP_DATABASE_URL"]})
     # the example routes every case to a model
     assert settings.default_model
     assert settings.quality_model
     assert settings.mask_model
     assert settings.video_model
+
+
+@pytest.mark.parametrize(
+    "url", ["postgresql://media:se cret@db/media", "postgresql://media:pw@db/media?bad=1 2"]
+)
+def test_a_malformed_database_url_is_refused_without_showing_it(url):
+    with pytest.raises(ConfigError) as refused:
+        Settings.from_env({**MINIMAL, "MEDIA_MCP_DATABASE_URL": url})
+    assert "cret" not in str(refused.value)
+    assert url not in str(refused.value)
 
 
 def test_free_space_reserve_can_be_turned_off():

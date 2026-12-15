@@ -112,7 +112,7 @@ be billed; the answer says so."""
 
 LIST_JOBS_DESCRIPTION = """List the user's jobs (tool calls), newest first.
 
-Each job has its id, tool, state (queued, running, succeeded, failed, cancelled), times, and its result \
+Each job has its id, tool, state (running, succeeded, failed, cancelled), times, and its result \
 handle or error. Pass `before` (the last job id of a page) for the next page. When a media call ended \
 without an answer (a connection error or timeout, for example while the server restarted), its job \
 usually still runs: find it here with state `running` and get its result with check_job instead of \
@@ -400,7 +400,7 @@ def create_app(settings: Settings) -> Starlette:
     async def list_jobs(
         ctx: Context,
         state: Annotated[
-            Literal["queued", "running", "succeeded", "failed", "cancelled"] | None,
+            Literal["running", "succeeded", "failed", "cancelled"] | None,
             Field(description="Only jobs in this state"),
         ] = None,
         limit: Annotated[int, Field(ge=1, le=100, description="How many jobs at most")] = 20,
@@ -524,12 +524,17 @@ def create_app(settings: Settings) -> Starlette:
         swept = time.monotonic()
         while True:
             await anyio.sleep(MAINTENANCE_SECONDS)
-            await runner.maintain()
-            if time.monotonic() - swept >= SWEEP_SECONDS:
-                swept = time.monotonic()
-                await store.expire()
-            elif store.unwritten:
-                await store.flush()
+            try:
+                await runner.maintain()
+                if time.monotonic() - swept >= SWEEP_SECONDS:
+                    swept = time.monotonic()
+                    await store.expire()
+                elif store.unwritten:
+                    await store.flush()
+            except DatabaseUnavailable:
+                pass
+            except Exception:
+                logger.exception("a maintenance round failed; it is tried again")
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:

@@ -12,6 +12,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
 logger = logging.getLogger(__name__)
 
 PREFIX = "MEDIA_MCP_"
@@ -192,6 +195,12 @@ class _Reader:
             )
         if not re.match(r"postgres(?:ql)?://", value):
             raise ConfigError(f"{PREFIX}{name} must be a postgresql:// URL")
+        try:
+            conninfo_to_dict(value)
+        except psycopg.ProgrammingError:
+            raise ConfigError(
+                f"{PREFIX}{name} is not a valid PostgreSQL URL (its value is not shown)"
+            ) from None
         return value
 
     def optional_number(self, name: str, *, minimum: float = 1) -> float | None:

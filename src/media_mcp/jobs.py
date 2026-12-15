@@ -35,8 +35,8 @@ from .db import Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
 
-State = Literal["queued", "running", "succeeded", "failed", "cancelled"]
-ACTIVE: tuple[State, ...] = ("queued", "running")
+State = Literal["running", "succeeded", "failed", "cancelled"]
+ACTIVE: tuple[State, ...] = ("running",)
 FINISHED: tuple[State, ...] = ("succeeded", "failed", "cancelled")
 
 ID_PREFIX = "job_"
@@ -421,6 +421,8 @@ class JobRunner:
             await self._write_outcome(job_id, outcome)
         except DatabaseUnavailable:
             logger.warning("the end of job %s waits for the database", job_id[:12])
+        except Exception:
+            logger.exception("the end of job %s could not be written; it is tried again", job_id[:12])
 
     async def _write_outcome(self, job_id: str, outcome: Outcome) -> None:
         async with self._db.connection() as connection:
@@ -449,6 +451,8 @@ class JobRunner:
             await self._write_gateway(job_id, start)
         except DatabaseUnavailable:
             logger.warning("the video id of job %s waits for the database", job_id[:12])
+        except Exception:
+            logger.exception("the video id of job %s could not be written; it is tried again", job_id[:12])
 
     async def _write_gateway(self, job_id: str, start: GatewayStart) -> None:
         async with self._db.connection() as connection:
@@ -460,7 +464,7 @@ class JobRunner:
                     start.model,
                     start.attempt,
                     utc(start.started_at),
-                    start.primary_error,
+                    None if start.primary_error is None else _clip(start.primary_error),
                     job_id,
                 ),
             )
@@ -553,7 +557,7 @@ def _ended(job: Job, outcome: Outcome) -> Job:
 
 
 def _clip(text: str) -> str:
-    return text[:MAX_ERROR_CHARS]
+    return text.replace("\x00", "")[:MAX_ERROR_CHARS]
 
 
 def iso(value: float | None) -> str | None:

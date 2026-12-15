@@ -33,4 +33,4 @@ A handle from another chat can be shown with its link, but `edit_image` and `gen
 
 ## The job list
 
-`list_jobs` lists the user's jobs, newest first, with their state (`queued`, `running`, `succeeded`, `failed`, `cancelled`), result handle or error. `state` limits it to one state, and `before` (the last job id of a page) gives the next page. `delete_jobs` removes finished jobs from the list, named by `job_ids` or all those that ended longer ago than `finished_older_than_hours`; it never deletes a running job or a result.
+`list_jobs` lists the user's jobs, newest first, with their state (`running`, `succeeded`, `failed`, `cancelled`), result handle or error. `state` limits it to one state, and `before` (the last job id of a page) gives the next page. `delete_jobs` removes finished jobs from the list, named by `job_ids` or all those that ended longer ago than `finished_older_than_hours`; it never deletes a running job or a result.

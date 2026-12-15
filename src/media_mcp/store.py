@@ -210,11 +210,11 @@ class MediaStore:
         size = os.stat(temp).st_size
         if self._max_bytes and size > self._max_bytes:
             raise StoreFullError(f"{kind} is larger than the result store")
+        handle = await self._new_handle(kind)
         self._expire_now()
         while self._entries and self._max_bytes and self._bytes + size > self._max_bytes:
             self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
         self._keep_reserve()
-        handle = await self._new_handle(kind)
         now = self._clock()
         entry = StoredMedia(
             handle=handle,
