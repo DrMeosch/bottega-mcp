@@ -8,7 +8,10 @@ import html
 import io
 import itertools
 import json
+import os
 import re
+import shutil
+import subprocess
 import time
 from typing import Any
 
@@ -20,7 +23,16 @@ from PIL import Image
 from media_mcp import gallery
 from media_mcp.service import LinkSigner
 from tests.mcp_client import McpClient, ToolResult
-from tests.stubs import ALICE_ID, ALICE_TOKEN, BOB_ID, BOB_TOKEN, Behaviour, mp4
+from tests.stubs import (
+    ALICE_ID,
+    ALICE_TOKEN,
+    BOB_ID,
+    BOB_TOKEN,
+    Behaviour,
+    apply_video_options,
+    mp4,
+    mp4_part,
+)
 
 PUBLIC_URL = "https://media.example.org"
 GALLERY_LINK = re.compile(re.escape(PUBLIC_URL) + r"(/images/gallery/([A-Za-z0-9_-]+\.\d+\.[A-Za-z0-9_-]+)/)")
@@ -89,6 +101,23 @@ def tampered(token: str) -> list[str]:
         "",
         "..",
     ]
+
+
+def test_non_ascii_tokens_signatures_and_form_values_are_refused_not_crashed():
+    clock = Clock()
+    links = signer(clock)
+    token = token_of(links.gallery_url("user-alice")[0])
+    user, expires, mac = token.split(".")
+    for bad in (
+        f"{user}.{expires}.\u00e9{mac[1:]}",
+        f"{user}.\u00b2{expires[1:]}.{mac}",
+        f"{user}.\u0663.{mac}",
+    ):
+        assert links.gallery_user(bad) is None, bad
+    assert links.check_form_token(token, "img_0000000000", "\u00e9") is False
+    soon = int(clock.now) + 100
+    assert links.verify("img_0000000000", f"\u00b2{soon}", "abc") is False
+    assert links.verify("img_0000000000", str(soon), "\u00e9") is False
 
 
 def test_a_changed_or_foreign_gallery_token_is_refused():
@@ -328,10 +357,10 @@ def test_the_gallery_lists_the_users_results_newest_first(started, alice, bob):
     assert "video-default" in page.text
     assert page.text.count("Created ") == 3
     assert page.text.count('<p class="small">Expires <time') == 3
-    # an image has a thumbnail, a video an icon
+    # every entry has a thumbnail or poster; a video also shows a play marker
     assert f'src="{first.handle}/thumb"' in page.text
-    assert f'src="{video}/thumb"' not in page.text
-    assert "<svg" in page.text
+    assert f'src="{video}/thumb"' in page.text
+    assert page.text.count('class="play"') == 1
     # the filter
     images = get(started, gallery_path(first) + "?kind=image")
     assert re.findall(r'<a href="((?:img|vid)_[0-9a-f]{10})">', images.text) == [
@@ -456,7 +485,6 @@ def test_the_video_page_plays_the_video_with_byte_ranges(started, alice):
     assert rest.headers["content-disposition"] == f'attachment; filename="{video}.mp4"'
     assert rest.content == data[4000:]
     assert get(started, path + video + "/file", headers={"Range": "bytes=5000-"}).status_code == 416
-    assert get(started, path + video + "/thumb").status_code == 404
 
 
 # --- refusals --------------------------------------------------------------------------------------------
@@ -650,13 +678,13 @@ def test_delete_removes_the_file_and_keeps_the_history(started, alice):
         assert found["deleted_by"] == ALICE_ID
         assert found["expired_at"] is not None
         assert found["pinned_at"] is None
-        # its pages and links answer 410
-        for suffix in ("", "/file", "/download", "/thumb", "/delete"):
-            assert get(started, path + handle + suffix).status_code == 410, suffix
-        assert post(started, f"{path}{handle}/delete", {"form": form(confirm, "delete")}).status_code == 410
-        old = get(started, link[handle].removeprefix(PUBLIC_URL))
-        assert old.status_code == 410
-        assert old.json() == {"error": "deleted"}
+        # it is no longer kept: its content routes answer 404, its page shows the history
+        assert get(started, path + handle).status_code == 200
+        for suffix in ("/file", "/download", "/thumb", "/delete"):
+            assert get(started, path + handle + suffix).status_code == 404, suffix
+        assert post(started, f"{path}{handle}/delete", {"form": form(confirm, "delete")}).status_code == 404
+        assert post(started, f"{path}{handle}/pin", {"form": form(confirm, "delete")}).status_code == 404
+        assert get(started, link[handle].removeprefix(PUBLIC_URL)).status_code == 404
         assert alice.call("pin_result", handle=handle).is_error
     page = get(started, path + image.handle)
     assert "Deleted " in page.text
@@ -695,3 +723,80 @@ def test_links_and_pins_survive_a_restart_and_a_new_server_on_the_same_store(sta
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
     assert gallery_path(ok(alice.call("generate_image", prompt="new"))) == path
     assert {item["handle"]: item["pinned"] for item in listed(alice)["results"]}[image.handle] is True
+
+
+# --- posters ---------------------------------------------------------------------------------------------
+
+needs_ffmpeg = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None and not os.environ.get("CI"), reason="ffmpeg is not installed"
+)
+
+
+def real_video(tmp_path, width: int = 640, height: int = 360) -> bytes:
+    """A one second MP4 of a test pattern, made by ffmpeg (the external oracle for a decodable video)."""
+    out = tmp_path / "pattern.mp4"
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    source = f"testsrc=size={width}x{height}:rate=5"
+    command = [ffmpeg, "-v", "error", "-f", "lavfi", "-i", source, "-t", "1", "-pix_fmt", "yuv420p", str(out)]
+    subprocess.run(command, check=True)  # noqa: S603
+    return out.read_bytes()
+
+
+@needs_ffmpeg
+def test_a_video_gets_a_poster_frame_when_it_is_saved_and_it_goes_with_the_video(stack, tmp_path):
+    stack.gateway.behaviours["video-default"] = Behaviour(video=real_video(tmp_path))
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    video = video_of(ok(alice.call("generate_video", prompt="waves")))
+    poster_file = started.store_dir / f"{video}.poster.jpg"
+    assert poster_file.exists()  # made at save, not at the first request
+    path = gallery_path(ok(alice.call("gallery_link")))
+    thumb = get(started, path + video + "/thumb")
+    assert thumb.status_code == 200
+    assert thumb.headers["content-type"] == "image/jpeg"
+    picture = Image.open(io.BytesIO(thumb.content))
+    assert picture.format == "JPEG"
+    assert picture.size == (480, 270)  # longest side 480, aspect kept
+    confirm = get(started, f"{path}{video}/delete")
+    post(started, f"{path}{video}/delete", {"form": form(confirm, "delete")})
+    assert not poster_file.exists()
+
+
+@needs_ffmpeg
+def test_an_older_video_without_a_poster_gets_one_on_first_use(stack, tmp_path):
+    stack.gateway.behaviours["video-default"] = Behaviour(video=real_video(tmp_path))
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    video = video_of(ok(alice.call("generate_video", prompt="waves")))
+    poster_file = started.store_dir / f"{video}.poster.jpg"
+    poster_file.unlink()  # a video saved before posters existed
+    path = gallery_path(ok(alice.call("gallery_link")))
+    thumb = get(started, path + video + "/thumb")
+    assert thumb.headers["content-type"] == "image/jpeg"
+    assert poster_file.read_bytes() == thumb.content
+
+
+def test_a_video_ffmpeg_cannot_read_shows_the_icon_and_is_logged_once(started, alice, caplog):
+    video = video_of(ok(alice.call("generate_video", prompt="waves")))
+    path = gallery_path(ok(alice.call("gallery_link")))
+    for _ in range(3):
+        thumb = get(started, path + video + "/thumb")
+        assert thumb.status_code == 200
+        assert thumb.headers["content-type"] == "image/svg+xml"
+        assert b"<svg" in thumb.content
+    assert not (started.store_dir / f"{video}.poster.jpg").exists()
+    assert sum(f"no poster for {video}" in record.getMessage() for record in caplog.records) == 1
+
+
+def test_the_stub_streams_a_large_video_with_byte_ranges(stack):
+    apply_video_options(stack.gateway, [], ["video-default=3"])
+    size = 3 * 1024 * 1024
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    video = video_of(ok(alice.call("generate_video", prompt="waves")))
+    path = gallery_path(ok(alice.call("gallery_link")))
+    whole = get(started, path + video + "/file")
+    assert whole.content == mp4_part(size, "video-default", 0, size)
+    tail = get(started, path + video + "/file", headers={"Range": f"bytes={size - 1000}-"})
+    assert tail.status_code == 206
+    assert tail.content == mp4_part(size, "video-default", size - 1000, size)

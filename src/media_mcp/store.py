@@ -38,6 +38,7 @@ from typing import Any, BinaryIO, Literal
 
 import anyio
 
+from . import posters
 from .db import Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,8 @@ KINDS: dict[str, Kind] = {prefix: kind for kind, prefix in PREFIXES.items()}
 _HANDLE = re.compile(r"(?:img|vid)_[0-9a-f]{10}")
 _PART = re.compile(r"[0-9a-f]{16}\.part")
 META_SUFFIX = ".json"
+# A video's poster frame is kept beside it, named by its handle plus this, and goes when the video goes.
+POSTER_SUFFIX = ".poster.jpg"
 
 # The key that signs download links, kept with the results so that links work after a restart.
 LINK_KEY_FILE = "link-signing.key"
@@ -198,6 +201,8 @@ class MediaStore:
         # Rows to mark expired, not written yet: handle -> (reason, time).
         self._marks: dict[str, tuple[ExpiredReason, float]] = {}
         self._flush_lock = anyio.Lock()
+        # Videos whose poster could not be made: logged once, not tried again until a restart.
+        self._poster_failed: set[str] = set()
 
     @property
     def size_bytes(self) -> int:
@@ -256,9 +261,10 @@ class MediaStore:
             raise StoreFullError(f"{kind} is larger than the result store")
         handle = await self._new_handle(kind)
         self._expire_now()
+        if self._max_bytes and self._bytes - self._unpinned_bytes() + size > self._max_bytes:
+            raise OSError(errno.ENOSPC, f"MEDIA_MCP_STORE_MAX_MB: {PINNED_FULL}")
         while self._max_bytes and self._bytes + size > self._max_bytes:
-            if not self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB"):
-                raise OSError(errno.ENOSPC, f"MEDIA_MCP_STORE_MAX_MB: {PINNED_FULL}")
+            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
         self._keep_reserve()
         now = self._clock()
         entry = StoredMedia(
@@ -316,10 +322,13 @@ class MediaStore:
         before = len(self._entries)
         self._expire_now()
         shortfall = size + WRITE_MARGIN_BYTES - shutil.disk_usage(self._dir).free
+        if shortfall > self._unpinned_bytes():
+            if any(entry.pinned for entry in self._entries.values()):
+                logger.warning("the volume has no room for a new result: %s", PINNED_FULL)
+            return before - len(self._entries)
         while shortfall > 0:
             oldest = self._oldest_unpinned()
             if oldest is None:
-                logger.warning("the volume has no room for a new result: %s", PINNED_FULL)
                 break
             shortfall -= oldest.size
             self._evict_oldest("the volume has no room for a new result")
@@ -336,7 +345,7 @@ class MediaStore:
             return
         free = shutil.disk_usage(self._dir).free
         shortfall = self._min_free_bytes - free
-        if shortfall > sum(entry.size for entry in self._entries.values() if not entry.pinned):
+        if shortfall > self._unpinned_bytes():
             logger.warning(
                 "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
                 "that are not pinned cannot restore it",
@@ -350,6 +359,9 @@ class MediaStore:
                 break
             shortfall -= oldest.size
             self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
+
+    def _unpinned_bytes(self) -> int:
+        return sum(entry.size for entry in self._entries.values() if not entry.pinned)
 
     def _oldest_unpinned(self) -> StoredMedia | None:
         return next((entry for entry in self._entries.values() if not entry.pinned), None)
@@ -454,6 +466,29 @@ class MediaStore:
             row = await cursor.fetchone()
         return None if row is None else _row_of(row)
 
+    # --- posters ---------------------------------------------------------------------------------------
+
+    async def poster(self, entry: StoredMedia) -> bytes | None:
+        """The poster frame (a small JPEG) of the video `entry`: kept beside it, taken on first use for a
+        video that has none. None when no frame can be taken; that is logged once per video."""
+        path = self._dir / (entry.handle + POSTER_SUFFIX)
+        try:
+            with _open_no_follow(path) as file:
+                return file.read()
+        except FileNotFoundError:
+            pass
+        if entry.handle in self._poster_failed:
+            return None
+        try:
+            data = await posters.extract(entry.path)
+        except posters.PosterError as exc:
+            self._poster_failed.add(entry.handle)
+            logger.warning("no poster for %s: %s", entry.handle, exc)
+            return None
+        if entry.handle in self._entries:  # not deleted or evicted while the frame was taken
+            self._write_atomically(path, data)
+        return data
+
     # --- pins and deletes ------------------------------------------------------------------------------
 
     async def pin(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
@@ -477,6 +512,11 @@ class MediaStore:
         if entry.pinned == pinned:
             return entry
         await self._recorded(handle)
+        entry = self.owned(owner, handle)
+        if entry is None:
+            return None
+        if entry.pinned == pinned:
+            return entry
         # Changed in memory first, so that nothing evicts it while the row is written.
         self._entries[handle] = changed = replace(entry, pinned=pinned)
         try:
@@ -662,6 +702,7 @@ class MediaStore:
         self._bytes -= entry.size
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
+        self._poster_failed.discard(handle)
         self._remove(handle)
 
     async def _new_handle(self, kind: Kind) -> str:
@@ -709,10 +750,11 @@ class MediaStore:
 
     def _remove(self, *names: str) -> None:
         for name in names:
-            try:
-                (self._dir / name).unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("could not delete %s: %s", name, exc)
+            for victim in (name, name + POSTER_SUFFIX) if _HANDLE.fullmatch(name) else (name,):
+                try:
+                    (self._dir / victim).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("could not delete %s: %s", victim, exc)
 
     # --- startup ---------------------------------------------------------------------------------------
 
@@ -761,7 +803,8 @@ class MediaStore:
             )
         # Content that no live row names: an orphan, or the leftover of an expired result.
         for name in names:
-            if _HANDLE.fullmatch(name) and name not in live and name not in self._unrecorded:
+            owner = name.removesuffix(POSTER_SUFFIX)
+            if _HANDLE.fullmatch(owner) and owner not in live and owner not in self._unrecorded:
                 self._remove(name)
         # A byte limit lowered since the results were made applies to them too (pins stay).
         while self._max_bytes and self._bytes > self._max_bytes:

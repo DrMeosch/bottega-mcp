@@ -8,13 +8,13 @@ link's user, so that a link for one user never shows another user's results: ano
 answered like one that does not exist (404). The forms carry a token derived from the link and the result.
 
 All links in the pages are relative, so that the pages work behind a reverse proxy that serves this server
-under a path. A deleted result answers 410 (Gone).
+under a path. A result that is not kept (deleted, expired) answers 404 on every route but its page, which
+shows it as history.
 """
 
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import html
 import logging
@@ -87,6 +87,10 @@ display:flex;flex-direction:column;min-width:0}
 .card>a:hover .thumb img{opacity:.92}
 .thumb{aspect-ratio:1/1;background:var(--line);display:flex;align-items:center;justify-content:center;
 overflow:hidden;color:var(--muted)}
+.thumb{position:relative}
+.play{position:absolute;right:8px;bottom:8px;width:30px;height:30px;border-radius:50%;
+background:rgba(0,0,0,.62);color:#fff;display:flex;align-items:center;justify-content:center}
+.thumb .play svg{width:14px;height:14px}
 .thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .thumb svg{width:44px;height:44px}
 .thumb.gone svg{opacity:.45}
@@ -154,6 +158,16 @@ VIDEO_ICON = (
     '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" '
     'stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/>'
     '<path d="M10 9.2v5.6l4.8-2.8z" fill="currentColor"/></svg>'
+)
+
+# What a video without a poster frame shows instead, served as an image of its own.
+VIDEO_FALLBACK = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a929c" '
+    b'stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/></svg>'
+)
+PLAY_MARKER = (
+    '<span class="play"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l12-7.5z" '
+    'fill="currentColor"/></svg></span>'
 )
 
 FORBIDDEN = (
@@ -245,8 +259,6 @@ class Gallery:
             return found
         row = found
         entry = self._store.owned(viewer.owner, handle)
-        if row.deleted:
-            return _page(self._result_html(viewer, row, None), status=410)
         return _page(self._result_html(viewer, row, entry))
 
     async def confirm_delete(self, request: Request) -> Response:
@@ -258,16 +270,11 @@ class Gallery:
         if isinstance(found, Response):
             return found
         entry = self._store.owned(viewer.owner, handle)
-        if found.deleted:
-            return _gone()
         if entry is None:
             return _not_found()
         what = "video" if entry.kind == "video" else "image"
-        preview = (
-            f'<div class="thumb">{VIDEO_ICON}</div>'
-            if entry.kind == "video"
-            else '<div class="thumb"><img src="thumb" alt=""></div>'
-        )
+        marker = PLAY_MARKER if entry.kind == "video" else ""
+        preview = f'<div class="thumb"><img src="thumb" alt="">{marker}</div>'
         body = (
             _header(f"Delete this {what}?", back=f"../{handle}", back_label="Back")
             + '<main><div class="notice confirm">'
@@ -310,15 +317,19 @@ class Gallery:
         return ranged(request, file, media_type=entry.mime_type, headers=headers)
 
     async def thumb(self, request: Request) -> Response:
-        """A small copy of an image for the list, made on the server once and then kept in memory."""
+        """A small copy of an image for the list, made on the server once and then kept in memory; for a video
+        its poster frame, or an icon when none can be taken."""
         viewer = self._viewer(request)
         if viewer is None:
             return _forbidden()
         entry = await self._entry(viewer, request.path_params["handle"])
         if isinstance(entry, Response):
             return entry
-        if entry.kind != "image":
-            return _not_found()
+        if entry.kind == "video":
+            poster = await self._store.poster(entry)
+            if poster is None:
+                return Response(VIDEO_FALLBACK, media_type="image/svg+xml", headers=COMMON_HEADERS)
+            return Response(poster, media_type="image/jpeg", headers=THUMB_HEADERS)
         cached = self._thumbs.get(entry.handle)
         if cached is None:
             try:
@@ -354,7 +365,7 @@ class Gallery:
         except DatabaseUnavailable:
             return _unavailable()
         if entry is None:
-            return await self._missing(viewer, handle)
+            return _not_found()
         return _see_other(f"../{handle}")
 
     async def delete(self, request: Request) -> Response:
@@ -371,7 +382,7 @@ class Gallery:
             return _unavailable()
         self._thumbs.pop(handle, None)
         if entry is None:
-            return await self._missing(viewer, handle)
+            return _not_found()
         return _see_other("../")
 
     async def _checked_form(self, request: Request, viewer: Viewer, handle: str) -> Response | None:
@@ -403,19 +414,11 @@ class Gallery:
         return _not_found() if row is None else row
 
     async def _entry(self, viewer: Viewer, handle: str) -> StoredMedia | Response:
-        """The kept result `handle` of the viewer; else 410 when it was deleted, 404 otherwise."""
+        """The kept result `handle` of the viewer; else the 404 answer."""
         if not _HANDLE.fullmatch(handle):
             return _not_found()
         entry = self._store.owned(viewer.owner, handle)
-        return entry if entry is not None else await self._missing(viewer, handle)
-
-    async def _missing(self, viewer: Viewer, handle: str) -> Response:
-        """The answer for a result of the viewer that is not kept: 410 when it was deleted, else 404."""
-        with contextlib.suppress(DatabaseUnavailable):
-            row = await self._store.row(viewer.owner, handle)
-            if row is not None and row.deleted:
-                return _gone()
-        return _not_found()
+        return entry if entry is not None else _not_found()
 
     # --- HTML ------------------------------------------------------------------------------------------
 
@@ -475,7 +478,8 @@ class Gallery:
         else:
             if entry.pinned:
                 badges.append('<span class="badge pin">Pinned</span>')
-            shown = icon if row.kind == "video" else f'<img src="{row.handle}/thumb" alt="" loading="lazy">'
+            marker = PLAY_MARKER if row.kind == "video" else ""
+            shown = f'<img src="{row.handle}/thumb" alt="" loading="lazy">{marker}'
             picture = f'<div class="thumb">{shown}</div>'
         prompt = _prompt_start(row.prompt)
         if row.deleted:
@@ -662,10 +666,6 @@ def _forbidden() -> Response:
 
 def _not_found() -> Response:
     return _notice(404, "Not found", "There is no such result in this gallery.")
-
-
-def _gone() -> Response:
-    return _notice(410, "Deleted", "This result was deleted.")
 
 
 def _unavailable() -> Response:

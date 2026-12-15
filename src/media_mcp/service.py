@@ -63,8 +63,8 @@ MAX_PROMPT_CHARS = 32_000
 # forwards /images/ serves them too.
 GALLERY_PATH = "/images/gallery"
 GALLERY_LINK_SECONDS = 30 * 86400
-# An expiry has at most this many digits (Unix seconds), so that parsing one stays cheap.
-MAX_EXPIRY_DIGITS = 12
+# An expiry is ASCII digits only, at most 12 (Unix seconds), so that parsing one stays cheap.
+_EXPIRY = re.compile(r"[0-9]{1,12}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]{1,400}")
 
 
@@ -227,9 +227,9 @@ class LinkSigner:
         )
 
     def verify(self, handle: str, expires: str, signature: str) -> bool:
-        if not expires.isdigit() or int(expires) < self._clock():
+        if not _EXPIRY.fullmatch(expires) or int(expires) < self._clock():
             return False
-        return hmac.compare_digest(self._sign(handle, int(expires)), signature)
+        return _same(self._sign(handle, int(expires)), signature)
 
     def _sign(self, handle: str, expires: int) -> str:
         return hmac.new(self._secret, f"{handle}:{expires}".encode(), hashlib.sha256).hexdigest()
@@ -257,13 +257,13 @@ class LinkSigner:
         if len(parts) != 3:
             return None
         user, expires, mac = parts
-        if not (_BASE64URL.fullmatch(user) and expires.isdigit() and len(expires) <= MAX_EXPIRY_DIGITS):
+        if not (_BASE64URL.fullmatch(user) and _EXPIRY.fullmatch(expires)):
             return None
         try:
             user_id = base64.urlsafe_b64decode(user + "=" * (-len(user) % 4)).decode()
         except ValueError:
             return None
-        if not hmac.compare_digest(self._gallery_mac(user_id, int(expires)), mac):
+        if not _same(self._gallery_mac(user_id, int(expires)), mac):
             return None
         return user_id if int(expires) >= self._clock() else None
 
@@ -273,7 +273,7 @@ class LinkSigner:
         return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
 
     def check_form_token(self, gallery_token: str, handle: str, value: str) -> bool:
-        return hmac.compare_digest(self.form_token(gallery_token, handle), value)
+        return _same(self.form_token(gallery_token, handle), value)
 
     def _current_expiry(self) -> int:
         half = self._gallery_seconds // 2
@@ -282,6 +282,10 @@ class LinkSigner:
     def _gallery_mac(self, user_id: str, expires: int) -> str:
         message = f"gallery\0{user_id}\0{expires}".encode()
         return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
+
+
+def _same(expected: str, given: str) -> bool:
+    return hmac.compare_digest(expected.encode(), given.encode())
 
 
 def _base64url(data: bytes) -> str:
@@ -843,6 +847,7 @@ class MediaService:
             )
         except StoreFullError:
             raise ToolError("The result video is too large to keep.") from None
+        await self._store.poster(stored)
         return Done(stored.handle, note)
 
     async def _keep_image(self, caller: Caller, result: ModelResult, *, prompt: str, job_id: str) -> Done:

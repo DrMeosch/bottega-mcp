@@ -304,13 +304,14 @@ async def test_make_room_deletes_nothing_when_the_file_fits(directory, db, monke
     assert store.get(ALICE, kept.handle) == kept
 
 
-async def test_make_room_deletes_everything_and_then_reports_nothing_left(directory, db, monkeypatch):
+async def test_make_room_deletes_nothing_when_every_result_together_cannot_cover_the_shortfall(
+    directory, db, monkeypatch
+):
     store = await new_store(directory, db, max_bytes=0)
-    await put(store, ALICE, 5000)
+    kept = await put(store, ALICE, 5000)
     stub_free(monkeypatch, store, lambda s: 0)
-    assert store.make_room(1_000_000) == 1
-    assert len(store) == 0
     assert store.make_room(1_000_000) == 0
+    assert store.get(ALICE, kept.handle) == kept
 
 
 async def test_free_space_reserve_of_zero_is_off(directory, db, monkeypatch):
@@ -815,8 +816,11 @@ async def test_make_room_and_the_reserve_never_delete_a_pin(directory, db, monke
     pinned, other = await put(store, ALICE, 60), await put(store, ALICE, 60)
     await store.pin("alice", pinned.handle, by="alice")
     stub_free(monkeypatch, store, lambda s: 0)
+    stub_free(monkeypatch, store, lambda s: 4096 + 1_000 - 50)
     with caplog.at_level("WARNING", logger="media_mcp.store"):
         assert store.make_room(1_000) == 1
+        assert "no room for a new result" not in caplog.text  # no pin is in the way of the first
+        stub_free(monkeypatch, store, lambda s: 0)
         assert store.make_room(1_000) == 0
     assert "no room for a new result" in caplog.text
     assert store.get(ALICE, pinned.handle) is not None
@@ -933,3 +937,33 @@ async def test_find_pages_towards_newer_results(directory, db):
     assert [row.handle for row in newer] == [made[4].handle, made[3].handle]
     assert await store.find("alice", after=made[4].handle) == []
     assert await store.find("bob", after=made[0].handle) == []
+
+
+async def test_a_result_that_cannot_fit_even_after_deleting_every_unpinned_one_deletes_none(directory, db):
+    store = await new_store(directory, db, max_bytes=100)
+    pinned = await put(store, ALICE, 90)
+    await store.pin("alice", pinned.handle, by="alice")
+    small = await put(store, ALICE, 5)
+    with pytest.raises(OSError, match="unpin or delete") as failure:
+        await put(store, ALICE, 20)
+    assert failure.value.errno == errno.ENOSPC
+    assert store.get(ALICE, small.handle) == small
+    assert await expired(db) == {}
+
+
+async def test_a_pin_racing_an_eviction_during_the_flush_does_not_bring_the_result_back(
+    directory, db, monkeypatch
+):
+    store = await new_store(directory, db, max_bytes=30)
+    waiting = await put(store, ALICE, 10)
+    store._unrecorded[waiting.handle] = (waiting, Provenance())  # its row is still unwritten
+    flushing = store.flush
+
+    async def evict_meanwhile() -> bool:
+        store._evict_oldest("test")
+        return await flushing()
+
+    monkeypatch.setattr(store, "flush", evict_meanwhile)
+    assert await store.pin("alice", waiting.handle, by="alice") is None
+    assert store.get(ALICE, waiting.handle) is None
+    assert store.size_bytes == 0

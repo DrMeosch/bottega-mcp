@@ -732,11 +732,11 @@ def create_app(settings: Settings) -> Starlette:
             return _not_found()
         entry = service.store.get_unscoped(handle)
         if entry is None:
-            return await _gone_or_not_found(store, handle)
+            return _not_found()
         try:
             file = service.store.open(entry)
         except FileNotFoundError:  # deleted since it was found
-            return await _gone_or_not_found(store, handle)
+            return _not_found()
         extension = {**images.EXTENSIONS, **videos.EXTENSIONS}.get(entry.mime_type)
         filename = f"{handle}.{extension}" if extension else handle
         headers = {
@@ -876,15 +876,6 @@ def _excerpt(prompt: str) -> str:
 
 def _not_found() -> Response:
     return JSONResponse({"error": "not found"}, status_code=404)
-
-
-async def _gone_or_not_found(store: MediaStore, handle: str) -> Response:
-    """The answer for a genuine link to a result that is not kept: 410 when its owner deleted it."""
-    with contextlib.suppress(DatabaseUnavailable):
-        row = await store.row(None, handle)
-        if row is not None and row.deleted:
-            return JSONResponse({"error": "deleted"}, status_code=410)
-    return _not_found()
 
 
 def _no_result(handle: str) -> str:

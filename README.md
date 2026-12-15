@@ -192,11 +192,17 @@ videos from every chat, that work in any browser, on a phone too, also when Open
 is gone. There are no accounts and no cookies: the link is the key.
 
 - **Index** (`/images/gallery/<token>/`): the user's results, newest first, 50 per page with Newer and
-  Older links, filtered to all, images or videos. Each entry has a thumbnail (for a video an icon), the
+  Older links, filtered to all, images or videos. Each entry has a thumbnail (for a video its poster frame with a play marker), the
   model, the start of the prompt, when it was made, and when it expires or that it is pinned. Expired and
   deleted results stay listed as history, without their content. The thumbnails are small JPEG or PNG
   previews that the server makes from the image when a page first asks for them and keeps in memory, so
-  that a page of 50 results loads a few megabytes on a phone instead of the full images.
+  that a page of 50 results loads a few megabytes on a phone instead of the full images. A video's poster
+  is its first frame, taken with `ffmpeg` (part of the image; it must be on the `PATH` when the server runs
+  outside the image), scaled to at most 480 pixels and kept beside the video file in the store directory
+  as a small JPEG. It is made when the video is saved, and on first use for a video saved before; it goes
+  with the video (delete, expiry, eviction). ffmpeg reads the file itself, never in the server's memory,
+  with at most two running at once and a time limit. When no frame can be taken (no ffmpeg, a file it
+  cannot read) the entry shows a plain video icon and the failure is logged once for that video.
 - **Result page** (`/images/gallery/<token>/<handle>`): the full image, or the video in a player that can
   seek (byte ranges, so a download also resumes after an interruption or a restart), the whole prompt,
   model, size, cost, when it was made and when it expires. Its buttons download the file, pin or unpin the
@@ -236,7 +242,8 @@ or delete results, or give the store more room.
 
 The Delete button (after its confirmation page) deletes the result's file at once and marks its row
 `deleted`, with the time and who deleted it. The result stays in the gallery and in `list_results` as
-deleted history, without its content; its gallery pages and download links answer 410 Gone.
+deleted history, without its content; its file, thumbnail and download routes answer 404 like any result
+that is no longer kept.
 
 ## Skills
 
@@ -531,7 +538,15 @@ docker run -d --name media-mcp-test-db -e POSTGRES_PASSWORD=<password> -p 127.0.
 MEDIA_MCP_TEST_DATABASE_URL=postgresql://postgres:<password>@127.0.0.1:5432/postgres python -m pytest
 ```
 
+The poster tests need `ffmpeg` on the `PATH` (they are skipped without it, except in CI).
+
 The stubs can also be started on their own for a manual check: `python -m tests.stubs --openwebui-port 8081 --gateway-port 8082`.
+
+To check a large video (1 GiB) end to end: start the stubs with `--video-mb <video-model>=1024` (the stub
+gateway then makes that model's videos 1024 MB, streamed from a generator, never held in memory), run the
+server against them with that model as `MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_MAX_VIDEO_MB` at least 1024,
+generate a video, then stream its `/images/...` link whole and with a range near the end
+(`curl -r <start>- -o /dev/null <link>`), watching the server's memory stay flat.
 
 Dependencies are pinned with hashes. After changing `pyproject.toml`, regenerate both files:
 
