@@ -86,13 +86,13 @@ def parse_tokens(env: Mapping[str, str], prefix: str) -> tuple[ClientToken, ...]
                 )
             if len(token) < MIN_TOKEN_CHARS or not TOKEN_TEXT.fullmatch(token):
                 raise TokenConfigError(
-                    f"{name_of_variable}: the token of {name!r} must have at least {MIN_TOKEN_CHARS} "
+                    f"{name_of_variable}: the token of entry {position} must have at least {MIN_TOKEN_CHARS} "
                     "characters, without spaces, commas or colons"
                 )
             user = fields[2] if role == "user" else None
             if user is not None and not USER_ID.fullmatch(user):
                 raise TokenConfigError(
-                    f"{name_of_variable}: the user of {name!r} is not an Open WebUI user id "
+                    f"{name_of_variable}: the user of entry {position} is not an Open WebUI user id "
                     "(1 to 128 letters, digits, _ or -)"
                 )
             if name in names:

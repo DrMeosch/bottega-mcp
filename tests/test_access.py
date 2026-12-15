@@ -62,6 +62,8 @@ def test_all_lists_empty_means_no_tokens():
         ({"ADMIN_TOKENS": f"ops:{ADMIN}:user-a"}, "name:token"),
         ({"TOKENS": f"bad name:{SERVICE}"}, "invalid name"),
         ({"TOKENS": "openwebui:short"}, "at least 16"),
+        ({"TOKENS": f"{SERVICE}:openwebui"}, "at least 16"),
+        ({"USER_TOKENS": f"{PERSONAL}:alice-laptop:user-a"}, "at least 16"),
         ({"TOKENS": "openwebui:with space in it 0001"}, "at least 16"),
         ({"USER_TOKENS": f"me:{PERSONAL}:not a user"}, "not an Open WebUI user id"),
     ],
