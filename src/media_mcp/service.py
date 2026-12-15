@@ -425,6 +425,9 @@ class MediaService:
             )
             if self._links is not None:
                 line += f" Full image: {self._links.url(stored)}"
+        if len(shown.data) > self._settings.preview_max_bytes:
+            line += " The image is too large to show."
+            return [TextContent(type="text", text=line)]
         return [
             ImageContent(type="image", data=base64.b64encode(shown.data).decode(), mime_type=shown.mime_type),
             TextContent(type="text", text=line),

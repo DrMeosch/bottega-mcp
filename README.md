@@ -9,7 +9,9 @@ returns the image into the chat (or a link to the video), and gives the result a
 turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
 mask-capable model, and fall back to a second model when the first one fails.
 
-- Transport: MCP Streamable HTTP at `/mcp` (stateless; JSON responses).
+- Transport: MCP Streamable HTTP at `/mcp` (stateless; SSE responses with keep-alive). A call is answered
+  as an SSE stream that sends a keep-alive comment every 15 seconds until the result is ready (with
+  protocol version 2026-07-28, a call that ends within 15 seconds is answered with plain JSON).
 - Auth: Open WebUI tool server auth type **session**. The user's own Open WebUI token is checked on every
   request with Open WebUI's `GET /api/v1/users/{id}/info`. Session tokens and the sub-agent and
   automation tokens Open WebUI uses for queued turns, sub-agent runs and automations are accepted;
@@ -153,11 +155,15 @@ started twice for one model.
    (`X-OpenWebUI-Chat-Id`). Handles and `last` are then scoped per chat instead of per user.
 5. Consider turning off Open WebUI's built-in image generation for those models, so the chat model sees
    one set of image tools.
-6. With video generation: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice
-   that when the fallback runs). Open WebUI stops a tool call after `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER`
-   seconds (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset; no limit when neither is set), so set it
-   longer than that, and allow it in any proxy between Open WebUI and this server. `MEDIA_MCP_PUBLIC_URL`
-   must be set too, or the video tool is not offered.
+6. Long calls: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice that when the
+   fallback runs), and an image call up to `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` (also twice with the
+   fallback). Open WebUI's MCP client gives up only after 300 seconds without any data, and the keep-alive
+   comments of the answer stream reset that wait, so Open WebUI keeps the call open as long as the call
+   runs. `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER` (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset) does not
+   lengthen that wait: when set, it limits the whole tool call, so leave both unset or set it longer than
+   the longest call. A proxy between Open WebUI and this server must pass streamed responses through
+   without buffering them and must not cut a response that stays open this long. For video generation,
+   `MEDIA_MCP_PUBLIC_URL` must be set too, or the video tool is not offered.
 7. For download links (`MEDIA_MCP_PUBLIC_URL`): give this server's `/images/` an address on a reverse proxy
    that the user's browser reaches, for example the proxy in front of Open WebUI, and set
    `MEDIA_MCP_PUBLIC_URL` to it. With a host name (`https://media.example.org`) the proxy forwards
@@ -220,7 +226,7 @@ server per store directory.
 | `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
 | `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. Must not exceed `MEDIA_MCP_STORE_MAX_MB`. |
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
-| `MEDIA_MCP_PREVIEW_MAX_KB` | `768` | Results larger than this get a preview of at most this size. |
+| `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos; required for `generate_video`. |
 | `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |

@@ -231,6 +231,8 @@ class Behaviour:
     video_bytes: int = 4096
     # Send the video in chunks without a Content-Length, so that only the bytes show its size.
     chunked: bool = False
+    # Image requests: seconds the stub waits before it answers.
+    delay: float = 0.0
 
 
 def mp4(size: int, model: str = "") -> bytes:
@@ -288,6 +290,7 @@ class GatewayStub:
                 "headers": dict(request.headers),
                 "raw": raw,
             }
+            await asyncio.sleep(self.behaviours.get(str(body.get("model")), Behaviour()).delay)
             return self._answer(request, record, default_size=_parse_size(body.get("size")) or (256, 256))
 
         async def edits(request: Request) -> Response:
@@ -491,9 +494,18 @@ class ServerThread:
         self._running.pop(id(server)).result(timeout=10)
 
     def close(self) -> None:
+        # Tasks the servers leave behind (such as the SSE library's shutdown watcher) end with the loop.
+        asyncio.run_coroutine_threadsafe(_cancel_other_tasks(), self._loop).result(timeout=10)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=5)
         self._loop.close()
+
+
+async def _cancel_other_tasks() -> None:
+    tasks = asyncio.all_tasks() - {asyncio.current_task()}
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def main() -> None:

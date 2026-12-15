@@ -231,7 +231,9 @@ def create_app(settings: Settings) -> Starlette:
     mcp_app = mcp.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
-        json_response=True,
+        # Answer long calls as SSE streams that send a keep-alive comment every 15 seconds, so that a
+        # client with a read timeout (Open WebUI: 300 seconds) keeps waiting for a long video.
+        json_response=False,
         # Every request must carry a valid Open WebUI token, which a rebinding page cannot add.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         host="0.0.0.0",  # noqa: S104

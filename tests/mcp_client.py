@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import itertools
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,7 +69,7 @@ class McpClient:
             payload["params"] = params
         response = self.post(payload, protocol=method != "initialize")
         response.raise_for_status()
-        body = response.json()
+        body = answer(response, payload["id"])
         if "error" in body:
             raise McpError(body["error"])
         return body["result"]
@@ -95,3 +96,18 @@ class McpClient:
 
     def close(self) -> None:
         self._http.close()
+
+
+def answer(response: httpx2.Response, request_id: int) -> dict[str, Any]:
+    """The JSON-RPC answer to request `request_id`, which the server sends as a stream of SSE events."""
+    content_type = response.headers.get("content-type", "")
+    assert content_type.startswith("text/event-stream"), f"not an SSE stream: {content_type}: {response.text}"
+    messages = []
+    for event in response.text.replace("\r\n", "\n").split("\n\n"):
+        lines = event.split("\n")
+        data = [line.removeprefix("data:").removeprefix(" ") for line in lines if line.startswith("data:")]
+        if data:
+            messages.append(json.loads("\n".join(data)))
+    answers = [message for message in messages if message.get("id") == request_id]
+    assert len(answers) == 1, f"expected one answer to request {request_id}: {messages}"
+    return answers[0]
