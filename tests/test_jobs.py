@@ -524,7 +524,11 @@ def test_a_resumed_video_that_fails_falls_back_like_one_never_interrupted(starte
     video = alice.call("check_job", job_id=job_id, wait_seconds=30)
     assert not video.is_error, video.text
     assert "fallback after video-default failed" in video.text
-    assert [call["model"] for call in started.gateway.video_calls("create")] == ["video-fallback"]
+    # the first create is this test's own seeding of the primary job; the server made the second
+    assert [call["model"] for call in started.gateway.video_calls("create")] == [
+        "video-default",
+        "video-fallback",
+    ]
     row = job_row(started, job_id)
     assert row["state"] == "succeeded"
     assert (row["gateway_model"], row["gateway_attempt"]) == ("video-fallback", 2)
