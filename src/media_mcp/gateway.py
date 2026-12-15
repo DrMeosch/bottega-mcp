@@ -187,6 +187,7 @@ class Gateway:
         """Stream the video into `destination`; after a full disk, make room and start again."""
         received = [0]
         furthest = -1
+        step = ROOM_STEP_BYTES
         while True:
             try:
                 return await self._stream(path, destination, received, make_room)
@@ -196,8 +197,9 @@ class Gateway:
                 furthest = received[0]
                 with contextlib.suppress(OSError):
                     os.truncate(destination, 0)
-                if not make_room(2 * received[0] + ROOM_STEP_BYTES):
+                if not make_room(received[0] + step):
                     raise
+                step *= 2
 
     async def _stream(
         self, path: str, destination: Path, received: list[int], make_room: Callable[[int], bool]

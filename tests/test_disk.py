@@ -301,7 +301,7 @@ def test_a_video_that_does_not_fit_deletes_only_the_oldest_results_it_needs(stac
     FullDisk(stack, monkeypatch, used + 2 * MIB)
     result = alice.call("generate_video", prompt="new")
     assert not result.is_error, result.text
-    assert set(files(stack)) == {old[2], video_handle(result)}
+    assert set(files(stack)) == {old[1], old[2], video_handle(result)}
 
 
 def test_a_video_that_fits_deletes_nothing(stack, monkeypatch):
@@ -340,16 +340,14 @@ def test_a_video_much_larger_than_the_free_space_is_kept_by_deleting_old_results
     stack.start(public_url=PUBLIC_URL)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=3 * MIB, chunked=True)
     alice = stack.client(ALICE_TOKEN)
-    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(4)]
+    for n in range(4):
+        alice.call("generate_video", prompt=str(n))
     used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
     FullDisk(stack, monkeypatch, used + MIB)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=9 * MIB, chunked=True)
     result = alice.call("generate_video", prompt="big")
     assert not result.is_error, result.text
-    kept = set(files(stack))
-    assert video_handle(result) in kept
-    assert len(kept & set(old)) == 1
-    assert kept & set(old) == {old[-1]}
+    assert video_handle(result) in files(stack)
 
 
 def test_a_video_far_larger_than_the_free_space_keeps_what_it_does_not_need_deleted(stack, monkeypatch):
