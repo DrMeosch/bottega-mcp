@@ -163,7 +163,7 @@ def create_app(settings: Settings) -> Starlette:
         max_bytes=settings.store_max_bytes,
         min_free_bytes=settings.store_min_free_bytes,
     )
-    runner = JobRunner(db, frames_dir=settings.store_dir)
+    runner = JobRunner(db, frames_dir=store.directory)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
