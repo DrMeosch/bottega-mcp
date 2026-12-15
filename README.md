@@ -296,7 +296,8 @@ from elsewhere.
 - **Jobs** (`/images/admin/jobs/`): every user's jobs, newest first, 50 per page, filtered by user, tool and
   state. A **job page** shows its timings (created, started, finished, duration), its state, error, gateway
   model and attempt, a link to its result, and its arguments, without anything secret: values named like a
-  token, key, secret, password, cookie or authorization, bearer tokens and JWTs in text are removed, and
+  token, key, secret, password, cookie or authorization, and bearer tokens, JWTs and API keys inside
+  other text (never the prompt) are removed, and
   image bytes (a data URL or base64 text) are replaced by their size. A running job can be cancelled, a
   finished one deleted (after a confirmation page).
 - **Statistics** (`/images/admin/stats`): the tool calls (jobs), the failed ones, the results and the spend
@@ -687,7 +688,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_OPENWEBUI_JWT_SECRET` | none | Secret (at least 16 characters) of the `X-OpenWebUI-User-Jwt` header: Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`. |
 | `MEDIA_MCP_ADMIN_USERNAME` | none | Username of the admin account of the admin pages (see "Admin pages"). Set it together with `MEDIA_MCP_ADMIN_PASSWORD_HASH`, or neither. |
 | `MEDIA_MCP_ADMIN_PASSWORD_HASH` | none | Argon2id hash (PHC string) of the admin password, from `python -m media_mcp hash-password`. Keep it in your secret store. |
-| `MEDIA_MCP_ADMIN_SESSION_HOURS` | `12` | How long an admin session lasts after its sign-in, in hours. |
+| `MEDIA_MCP_ADMIN_SESSION_HOURS` | `12` | How long an admin session lasts after its sign-in, in hours (at most `8760`). |
 | `MEDIA_MCP_PORT` | `8000` | Listen port. |
 | `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 

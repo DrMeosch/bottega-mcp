@@ -128,6 +128,17 @@ def test_the_session_lifetime_is_configurable():
         Settings.from_env({**MINIMAL, **ADMIN_ENV, "MEDIA_MCP_ADMIN_SESSION_HOURS": "0"})
 
 
+@pytest.mark.parametrize("hours", ["inf", "nan", "8761", "1e9"])
+def test_an_unusable_session_lifetime_is_refused(hours):
+    with pytest.raises(ConfigError, match="MEDIA_MCP_ADMIN_SESSION_HOURS"):
+        Settings.from_env({**MINIMAL, **ADMIN_ENV, "MEDIA_MCP_ADMIN_SESSION_HOURS": hours})
+
+
+def test_a_non_finite_number_is_refused_for_any_setting():
+    with pytest.raises(ConfigError, match="MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS"):
+        Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS": "inf"})
+
+
 def run_module(
     *args: str, env: dict[str, str] | None = None, stdin: str = ""
 ) -> subprocess.CompletedProcess[str]:
@@ -312,8 +323,17 @@ async def test_at_most_two_passwords_are_checked_at_once(monkeypatch):
             dict.fromkeys(("client_secret", "password", "cookie"), admin.REMOVED),
         ),
         ({"nested": {"refresh_token": "x", "ok": 1}}, {"nested": {"refresh_token": admin.REMOVED, "ok": 1}}),
-        ({"prompt": "use Bearer abcdef123 please"}, {"prompt": f"use {admin.REMOVED} please"}),
-        ({"prompt": "key sk-0123456789abcdef"}, {"prompt": f"key {admin.REMOVED}"}),
+        ({"note": "use Bearer abcdef1234567890XYZ please"}, {"note": f"use {admin.REMOVED} please"}),
+        ({"note": "key sk-0123456789abcdef01"}, {"note": f"key {admin.REMOVED}"}),
+        *[
+            ({field: text}, {field: text})
+            for field in ("prompt", "note")
+            for text in ("a standard bearer of the king rides at dawn", "the flagbearer holds a banner")
+        ],
+        (
+            {"prompt": "use Bearer abcdef1234567890XYZ please"},
+            {"prompt": "use Bearer abcdef1234567890XYZ please"},
+        ),
         (
             {"note": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1In0.c2lnbmF0dXJl"},
             {"note": admin.REMOVED},
@@ -817,6 +837,14 @@ def test_the_results_list_shows_every_users_results_newest_first(started, alice,
     assert_admin_headers(thumb)
     poster = signed_in.get(ADMIN + f"results/{video}/thumb")
     assert poster.status_code == 200
+
+
+def test_a_results_filter_ending_on_the_last_day_means_no_end_date(started, alice, signed_in):
+    ok(alice.call("generate_image", prompt="alice's"))
+    page = signed_in.get(ADMIN + "results/?to=9999-12-31")
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-store"
+    assert "alice&#x27;s" in page.text or "alice's" in page.text
 
 
 def test_the_results_list_filters_and_its_pages_keep_the_filters(started, alice, bob, signed_in, monkeypatch):

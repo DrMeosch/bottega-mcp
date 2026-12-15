@@ -103,9 +103,12 @@ class AdminViewer(Viewer):
 _SECRET_NAME = re.compile(
     r"token|secret|password|passwd|authorization|cookie|jwt|credential|api[_-]?key|^key$", re.I
 )
-# Text that holds a secret is shown without it: a bearer token, a JWT, an API key.
+# Free text that holds a token-shaped secret is shown without it: a bearer token, a JWT, an API key. The value
+# must look like a token (at least 16 characters with a digit), so ordinary words stay as they are.
 _SECRET_TEXT = re.compile(
-    r"(?i:bearer)\s+[A-Za-z0-9._~+/=-]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*|\bsk-[A-Za-z0-9_-]{8,}"
+    r"\b(?i:bearer)\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{16,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
+    r"|\bsk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}"
 )
 _DATA_URL = re.compile(r"data:[^,\s]{0,100},", re.I)
 _ENCODED = re.compile(r"[A-Za-z0-9+/=_-]{64,}")
@@ -117,7 +120,9 @@ def shown_arguments(value: Any) -> Any:
     and any image bytes (a data URL, base64 text) replaced by a marker of their size."""
     if isinstance(value, dict):
         return {
-            str(name): REMOVED if _SECRET_NAME.search(str(name)) else shown_arguments(item)
+            str(name): REMOVED
+            if _SECRET_NAME.search(str(name))
+            else (_shown_prompt(item) if name == "prompt" else shown_arguments(item))
             for name, item in value.items()
         }
     if isinstance(value, list | tuple):
@@ -125,6 +130,10 @@ def shown_arguments(value: Any) -> Any:
     if isinstance(value, str):
         return _shown_text(value)
     return value
+
+
+def _shown_prompt(value: Any) -> Any:
+    return value if isinstance(value, str) and not _DATA_URL.match(value) else shown_arguments(value)
 
 
 def _shown_text(text: str) -> str:
@@ -763,6 +772,8 @@ def _day_start(value: str | None, *, next_day: bool = False) -> float | None:
         return None
     day = datetime.fromisoformat(value).replace(tzinfo=UTC)
     if next_day:
+        if day.date() == date.max:
+            return None
         day += timedelta(days=1)
     return day.timestamp()
 

@@ -7,6 +7,7 @@ Model names have no defaults in code: the deployment chooses them.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -198,7 +199,7 @@ class Settings:
             gallery_link_days=reader.number("GALLERY_LINK_DAYS", 30.0),
             admin_username=reader.text("ADMIN_USERNAME"),
             admin_password_hash=reader.text("ADMIN_PASSWORD_HASH"),
-            admin_session_hours=reader.number("ADMIN_SESSION_HOURS", 12.0, minimum=0.1),
+            admin_session_hours=reader.number("ADMIN_SESSION_HOURS", 12.0, minimum=0.1, maximum=8760),
             port=int(reader.number("PORT", 8000, minimum=1)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
@@ -297,7 +298,7 @@ class _Reader:
             return None
         return self.number(name, 0.0, minimum=minimum)
 
-    def number(self, name: str, default: float, *, minimum: float = 1) -> float:
+    def number(self, name: str, default: float, *, minimum: float = 1, maximum: float | None = None) -> float:
         value = self.text(name)
         if value is None:
             return default
@@ -305,8 +306,12 @@ class _Reader:
             number = float(value)
         except ValueError:
             raise ConfigError(f"{PREFIX}{name} must be a number") from None
+        if not math.isfinite(number):
+            raise ConfigError(f"{PREFIX}{name} must be a finite number")
         if number < minimum:
             raise ConfigError(f"{PREFIX}{name} must be at least {minimum:g}")
+        if maximum is not None and number > maximum:
+            raise ConfigError(f"{PREFIX}{name} must be at most {maximum:g}")
         return number
 
     def megabytes(self, name: str, default: float, *, minimum: float = 1) -> int:
