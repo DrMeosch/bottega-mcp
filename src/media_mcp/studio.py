@@ -550,6 +550,8 @@ class Studio:
         found = await self._store.find(
             None,
             kind=kind,  # type: ignore[arg-type]
+            models=models,
+            kept=True,
             limit=PICKS + 1,
             before=at.before,
             after=at.after,
@@ -557,7 +559,13 @@ class Studio:
         if not found and at != Position():
             # The result it stood at is gone (or names no such result): the newest again.
             at = Position()
-            found = await self._store.find(None, kind=kind, limit=PICKS + 1)  # type: ignore[arg-type]
+            found = await self._store.find(
+                None,
+                kind=kind,  # type: ignore[arg-type]
+                models=models,
+                kept=True,
+                limit=PICKS + 1,
+            )
         page, newer, older = page_of(found, before=at.before, after=at.after, size=PICKS)
         shown = {row.handle for row in page}
         chosen = [handle for handle in dict.fromkeys(values.get(name, [])) if handle and handle not in shown]

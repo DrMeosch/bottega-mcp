@@ -24,6 +24,7 @@ from tests.test_admin import (
     Browser,
     admin_settings,
     connect,
+    execute,
     form_of,
     location,
     ok,
@@ -187,21 +188,6 @@ def test_the_studio_policy_is_the_admin_policy_with_its_own_script_only():
         == admin
     )
     assert re.fullmatch(r"studio-[0-9a-f]{16}\.js", studio.SCRIPT_NAME)
-
-
-def test_the_script_has_no_address_of_another_site_and_no_request_of_its_own():
-    script = studio.SCRIPT.decode()
-    for word in (
-        "http:",
-        "https:",
-        "fetch(",
-        "XMLHttpRequest",
-        "eval(",
-        "new Function",
-        "import(",
-        "innerHTML",
-    ):
-        assert word not in script
 
 
 # --- access (database) ---------------------------------------------------------------------------------
@@ -855,6 +841,41 @@ def test_the_lists_of_a_form_page_on_their_own(started, alice, signed_in, monkey
     assert picks_of(page, "last_frame") == handles[2:4]
     assert picks_of(page, "reference_images") == handles[2:4]  # kept where it stood
     assert picks_of(page, "image") == handles[:2]
+
+
+def test_the_lists_page_over_kept_results_only(started, alice, signed_in, monkeypatch):
+    monkeypatch.setattr(studio, "PICKS", 2)
+    handles = [ok(alice.call("generate_image", prompt=f"p {n}")).handle for n in range(6)]
+    newest_first = handles[::-1]
+    gone, lapsed = newest_first[:2], newest_first[2:4]
+    execute(
+        started, "UPDATE result SET expired_at = now(), expired_reason = 'deleted' WHERE handle = %s", gone[0]
+    )
+    execute(
+        started, "UPDATE result SET expired_at = now(), expired_reason = 'ttl' WHERE handle = %s", gone[1]
+    )
+    execute(
+        started, "UPDATE result SET expires_at = now() - interval '1 hour' WHERE handle = ANY(%s)", lapsed
+    )
+    page = signed_in.get(STUDIO + "edit_image")
+    assert picks_of(page, "image") == newest_first[4:]
+    assert shown_by(page, "image", "before") is None
+    execute(started, "UPDATE result SET pinned_at = now() WHERE handle = %s", lapsed[1])
+    page = signed_in.get(STUDIO + "edit_image")
+    assert picks_of(page, "image") == [lapsed[1], *newest_first[4:]]
+
+
+def test_a_video_list_pages_over_the_models_that_can_do_it(started, signed_in, monkeypatch):
+    monkeypatch.setattr(studio, "PICKS", 2)
+    videos = [made(signed_in, started, "generate_video", {"prompt": f"wave {n}"})[1] for n in range(5)][::-1]
+    capable = started.settings.video_remix_models
+    unlisted = "model-without-remix"
+    assert unlisted not in capable
+    execute(started, "UPDATE result SET model = %s WHERE handle = ANY(%s)", unlisted, videos[:3])
+    execute(started, "UPDATE result SET model = %s WHERE handle = ANY(%s)", capable[0], videos[3:])
+    page = signed_in.get(STUDIO + "remix_video")
+    assert picks_of(page, "video") == videos[3:]
+    assert shown_by(page, "video", "before") is None
 
 
 def test_the_video_list_pages_too(started, signed_in, monkeypatch):

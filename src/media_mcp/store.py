@@ -439,11 +439,16 @@ class MediaStore:
         before: str | None = None,
         after: str | None = None,
         model: str | None = None,
+        models: tuple[str, ...] | None = None,
+        kept: bool = False,
         tool: str | None = None,
         since: float | None = None,
         until: float | None = None,
     ) -> list[ResultRow]:
         """The results of `owner` (all chats; None: every user's, for an admin), newest first.
+
+        `models` keeps the results of any of those models; `kept` only those whose file is still kept (not
+        deleted, and pinned or not yet lapsed).
 
         `before` lists those older than that result, `after` those newer (the page before). `model` and
         `tool` keep the results of that model or tool, `since` and `until` those made in [since, until).
@@ -457,6 +462,8 @@ class MediaStore:
             "after": after,
             "limit": limit,
             "model": model,
+            "models": None if models is None else list(models),
+            "now": utc(self._clock()),
             "tool": tool,
             "since": None if since is None else utc(since),
             "until": None if until is None else utc(until),
@@ -467,6 +474,10 @@ class MediaStore:
             where += " AND kind = %(kind)s"
         if model is not None:
             where += " AND model = %(model)s"
+        if models is not None:
+            where += " AND model = ANY(%(models)s)"
+        if kept:
+            where += " AND expired_at IS NULL AND (pinned_at IS NOT NULL OR expires_at > %(now)s)"
         if tool is not None:
             where += " AND tool = %(tool)s"
         if since is not None:
