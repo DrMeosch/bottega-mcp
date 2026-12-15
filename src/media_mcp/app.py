@@ -42,8 +42,9 @@ CALLER_KEY = "media_mcp_caller"
 INSTRUCTIONS = (
     "Image tools. Use generate_image to create a new image and edit_image to change an image that is "
     "already in the chat. Every result ends with a handle (img_...) that later calls can use. Every call "
-    "runs as a job: when one answers with a job id instead of its result, call check_job with that id. "
-    "list_results lists the user's earlier results, also those of other chats and days."
+    "runs as a job: when one answers with a job id instead of its result, call check_job with that id; "
+    "when one ends without any answer, list_jobs shows it, still running. list_results lists the "
+    "user's earlier results, also those of other chats and days."
 )
 
 VIDEO_INSTRUCTIONS = (
@@ -112,7 +113,10 @@ be billed; the answer says so."""
 LIST_JOBS_DESCRIPTION = """List the user's jobs (tool calls), newest first.
 
 Each job has its id, tool, state (queued, running, succeeded, failed, cancelled), times, and its result \
-handle or error. Pass `before` (the last job id of a page) for the next page."""
+handle or error. Pass `before` (the last job id of a page) for the next page. When a media call ended \
+without an answer (a connection error or timeout, for example while the server restarted), its job \
+usually still runs: find it here with state `running` and get its result with check_job instead of \
+starting the request again."""
 
 DELETE_JOBS_DESCRIPTION = """Delete finished jobs from the user's job list.
 

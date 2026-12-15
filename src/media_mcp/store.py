@@ -40,6 +40,9 @@ from .db import Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
 
+# How many handles of results whose files are gone the startup log names.
+MISSING_LOGGED = 10
+
 Kind = Literal["image", "video"]
 ExpiredReason = Literal["retention", "evicted", "missing"]
 
@@ -555,6 +558,7 @@ class MediaStore:
             )
             rows = await cursor.fetchall()
         live: set[str] = set()
+        missing: list[str] = []
         for row in rows:
             entry = _entry_of(self._dir, row)
             # A TTL lowered since the result was made applies to it too.
@@ -563,12 +567,20 @@ class MediaStore:
                 self._remove(entry.handle)
                 self._marks[entry.handle] = ("retention", now)
             elif not _complete(entry):
-                logger.warning("result %s has no complete file any more; marking it expired", entry.handle)
+                missing.append(entry.handle)
                 self._remove(entry.handle)
                 self._marks[entry.handle] = ("missing", now)
             else:
                 self._index(entry)
                 live.add(entry.handle)
+        if missing:
+            # Many at once when the store volume was replaced while the database was kept.
+            logger.warning(
+                "%d results have no complete file any more and are marked expired: %s%s",
+                len(missing),
+                ", ".join(missing[:MISSING_LOGGED]),
+                ", ..." if len(missing) > MISSING_LOGGED else "",
+            )
         # Content that no live row names: an orphan, or the leftover of an expired result.
         for name in names:
             if _HANDLE.fullmatch(name) and name not in live and name not in self._unrecorded:

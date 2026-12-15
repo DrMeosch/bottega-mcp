@@ -527,13 +527,24 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--openwebui-port", type=int, default=8081)
     parser.add_argument("--gateway-port", type=int, default=8082)
+    parser.add_argument(
+        "--slow-video",
+        action="append",
+        default=[],
+        metavar="MODEL=SECONDS",
+        help="Video jobs of MODEL complete only after SECONDS (repeatable)",
+    )
     args = parser.parse_args()
     openwebui, gateway = OpenWebUIStub(), GatewayStub()
+    openwebui_app, gateway_app = openwebui.app(), gateway.app()
+    for item in args.slow_video:
+        model, _, seconds = item.partition("=")
+        gateway.behaviours[model] = Behaviour(seconds=float(seconds))
 
     async def serve() -> None:
         servers = [
-            uvicorn.Server(uvicorn.Config(openwebui.app(), host=args.host, port=args.openwebui_port)),
-            uvicorn.Server(uvicorn.Config(gateway.app(), host=args.host, port=args.gateway_port)),
+            uvicorn.Server(uvicorn.Config(openwebui_app, host=args.host, port=args.openwebui_port)),
+            uvicorn.Server(uvicorn.Config(gateway_app, host=args.host, port=args.gateway_port)),
         ]
         await asyncio.gather(*(server.serve() for server in servers))
 

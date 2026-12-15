@@ -1,6 +1,6 @@
 ---
 name: media-jobs
-description: Use when a media tool answered with a job id instead of its result, when the user asks about an earlier image or video (also from another chat or day), or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs or list_results tools of the media MCP server are available.
+description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs or list_results tools of the media MCP server are available.
 ---
 
 # Jobs and earlier results of the media tools
@@ -18,6 +18,7 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 - Call `check_job` with that `job_id`. It waits up to `wait_seconds` (20 by default) for the job to end. A finished job answers with the result exactly as the tool would have: the image is shown, a video comes with its link. Treat it as that tool's result.
 - A job that is still running answers `running`. Tell the user it is still being made, and check again later (each check waits again); do not start the same request again.
 - A job that failed answers with the tool's error; a cancelled job says so.
+- A call that ended without any answer (a connection error or a timeout, for example while the server restarted) usually still runs as a job. Call `list_jobs` with `state` set to `running`, then `check_job` with its id, instead of starting the same request again.
 - Use `background` set to true when the user wants to go on chatting while a video is made, or asks for several things at once. Otherwise leave it out.
 
 ## Stopping a job
