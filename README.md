@@ -4,9 +4,9 @@ MCP server that generates and edits images, and generates, extends and remixes v
 OpenAI-compatible gateway, for Open WebUI.
 
 Open WebUI's chat model calls the tools `generate_image` and `edit_image`, `generate_video` when a video
-model is configured, and `extend_video` and `remix_video` when models for them are configured. The server sends each request to a model behind your gateway (for example LiteLLM),
-returns the image into the chat (or a link to the video), and gives the result a short handle so that later
-turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
+model is configured, and `extend_video` and `remix_video` when models for them are configured. The server
+sends each request to a model behind your gateway (for example LiteLLM), returns the image into the chat (or a link to the video), and gives the result a short handle so that
+later turns can keep working with it. It can read images the user attached in Open WebUI, route masked edits to a
 mask-capable model, and fall back to a second model when the first one fails.
 
 - Transport: MCP Streamable HTTP at `/mcp` (stateless; SSE responses with keep-alive). A call is answered
