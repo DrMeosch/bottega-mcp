@@ -7,7 +7,8 @@ database at startup. A result expires after a TTL, and the oldest results are ev
 byte limit or the free-space reserve would be crossed: their files are deleted and their rows marked
 expired, never deleted, so that the history stays. A pinned result is kept past its TTL and never
 evicted; its owner can unpin it again, or delete it (its file is deleted and its row marked deleted, also
-kept).
+kept). Pins together never take more than the pin limit (`pin_limit`), which always leaves the room the
+largest new result needs, so that pins cannot fill the store; a pin that would cross it is refused.
 A handle only resolves inside the scope that created it.
 
 A result is written in this order: its content goes to a temporary file, which is renamed into place,
@@ -98,6 +99,13 @@ class StoredMedia:
     cost: Decimal | None = None
     # Kept past expires_at and never evicted, until unpinned.
     pinned: bool = False
+    # The size of a video's poster frame, kept beside it (0: none).
+    poster_size: int = 0
+
+    @property
+    def disk_bytes(self) -> int:
+        """What the result takes on disk: its file and its poster."""
+        return self.size + self.poster_size
 
 
 @dataclass(frozen=True)
@@ -173,8 +181,81 @@ class StoreDirectoryError(Exception):
     """The store directory cannot be used."""
 
 
-# The message of the disk error a new result gets when pinned results hold all the room it needs.
+# The message of the disk error a new result gets when pinned results hold all the room it needs (pins
+# taken before the pin limit existed, or under a larger store).
 PINNED_FULL = "pinned results hold the room a new result needs; unpin or delete some of them"
+
+# The share of the store's size budget that pins may take when MEDIA_MCP_PIN_MAX_MB is not set.
+PIN_SHARE = 0.5
+# The advisory lock that makes the check of the pin limit and the pin one step for every server on the
+# database.
+PIN_LOCK_ID = 7_301_552_015
+MIB = 1024 * 1024
+
+
+def largest_result_bytes(max_image_bytes: int, max_video_bytes: int | None) -> int:
+    """The most room one new result can need: the largest image, or the largest video with its poster frame
+    (None: the server makes no videos), plus the margin a write keeps free."""
+    video = 0 if max_video_bytes is None else max_video_bytes + posters.MAX_POSTER_BYTES
+    return max(max_image_bytes, video) + WRITE_MARGIN_BYTES
+
+
+def megabytes(size: int) -> str:
+    """A size in MB (MiB), for the pin limit: one decimal below 100 MB, and never a size that is not nothing
+    shown as nothing."""
+    value = size / MIB
+    if size <= 0:
+        return "0 MB"
+    if value < 0.05:
+        return "under 0.1 MB"
+    return f"{value:,.1f} MB" if value < 100 else f"{value:,.0f} MB"
+
+
+@dataclass(frozen=True)
+class PinUsage:
+    """What the pinned results of every user take on disk, against the pin limit (bytes)."""
+
+    pinned: int
+    limit: int
+    # What the pinned results of the owner asked for take (None: no owner was asked for).
+    own: int | None = None
+    # The store's size budget, and the room kept in it for the largest new result (bytes).
+    budget: int = 0
+    reserved: int = 0
+
+    @property
+    def over(self) -> bool:
+        """Whether pins take more than the limit (pins taken before the limit, or before it shrank)."""
+        return self.pinned > self.limit
+
+
+def pin_refusal(usage: PinUsage, needed: int) -> str:
+    """Why a pin of a result that takes `needed` bytes is refused: the same words on every surface."""
+    if usage.limit <= 0:
+        return (
+            "Not pinned: pinning is off right now because the store has no room to spare beyond what new "
+            f"results need. The store's budget is {megabytes(usage.budget)} and {megabytes(usage.reserved)} "
+            "of it is kept for the largest new result. Free disk space or raise MEDIA_MCP_STORE_MAX_MB."
+        )
+    if needed > usage.limit:
+        return (
+            f"Not pinned: this result ({megabytes(needed)}) is larger than the pin limit "
+            f"({megabytes(usage.limit)}) and cannot be pinned."
+        )
+    return (
+        f"Not pinned: pins are at their limit. Pinned results take {megabytes(usage.pinned)} of "
+        f"{megabytes(usage.limit)}, and this one takes {megabytes(needed)}. Unpin or delete a pinned result "
+        "first."
+    )
+
+
+class PinLimitError(Exception):
+    """The pin would take pins over the pin limit. The message is safe to show."""
+
+    def __init__(self, usage: PinUsage, needed: int) -> None:
+        super().__init__(pin_refusal(usage, needed))
+        self.usage = usage
+        self.needed = needed
 
 
 class StoreWriteError(Exception):
@@ -193,13 +274,20 @@ class MediaStore:
         ttl_seconds: float,
         max_bytes: int,
         min_free_bytes: int = 0,
+        pin_max_bytes: int = 0,
+        headroom_bytes: int = 0,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        """`pin_max_bytes` is the configured pin limit (0: the default share of the budget), and
+        `headroom_bytes` the room pins always leave free: what the largest new result needs
+        (`largest_result_bytes`)."""
         self._dir = _open_directory(Path(directory))
         self._db = db
         self._ttl = ttl_seconds
         self._max_bytes = max_bytes
         self._min_free_bytes = min_free_bytes
+        self._pin_max_bytes = pin_max_bytes
+        self._headroom_bytes = headroom_bytes
         self._clock = clock
         # In creation order, which is the eviction order.
         self._entries: OrderedDict[str, StoredMedia] = OrderedDict()
@@ -210,6 +298,8 @@ class MediaStore:
         self._unrecorded: dict[str, tuple[StoredMedia, Provenance]] = {}
         # Rows to mark expired, not written yet: handle -> (reason, time).
         self._marks: dict[str, tuple[ExpiredReason, float]] = {}
+        # Poster sizes not written to their rows yet: handle -> bytes.
+        self._poster_sizes: dict[str, int] = {}
         self._flush_lock = anyio.Lock()
         # Videos whose poster could not be made: logged once, not tried again until a restart.
         self._poster_failed: set[str] = set()
@@ -224,8 +314,8 @@ class MediaStore:
 
     @property
     def unwritten(self) -> int:
-        """How many rows (new results and expiry marks) wait for the database."""
-        return len(self._unrecorded) + len(self._marks)
+        """How many rows (new results, expiry marks and poster sizes) wait for the database."""
+        return len(self._unrecorded) + len(self._marks) + len(self._poster_sizes)
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -262,8 +352,9 @@ class MediaStore:
 
         The oldest results that are not pinned are deleted to make room. StoreFullError only when it is
         larger than the whole store (an explicit size cap); OSError (no space) when pinned results hold the
-        room it needs under that cap. The free-space reserve never refuses a result. The result is usable at
-        once; its row is written now, or later when the database is away.
+        room it needs under that cap, which the pin limit prevents for pins taken under it. The free-space
+        reserve never refuses a result. The result is usable at once; its row is written now, or later when
+        the database is away.
         """
         provenance = provenance or Provenance()
         size = os.stat(temp).st_size
@@ -341,7 +432,7 @@ class MediaStore:
             oldest = self._oldest_unpinned()
             if oldest is None:
                 break
-            shortfall -= oldest.size
+            shortfall -= oldest.disk_bytes
             self._evict_oldest("the volume has no room for a new result")
         return before - len(self._entries)
 
@@ -368,18 +459,20 @@ class MediaStore:
             oldest = self._oldest_unpinned()
             if oldest is None:
                 break
-            shortfall -= oldest.size
+            shortfall -= oldest.disk_bytes
             self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
 
     def _unpinned_bytes(self) -> int:
-        return sum(entry.size for entry in self._entries.values() if not entry.pinned)
+        return sum(entry.disk_bytes for entry in self._entries.values() if not entry.pinned)
 
-    def _oldest_unpinned(self) -> StoredMedia | None:
-        return next((entry for entry in self._entries.values() if not entry.pinned), None)
+    def _oldest_unpinned(self, keep: str | None = None) -> StoredMedia | None:
+        return next(
+            (entry for entry in self._entries.values() if not entry.pinned and entry.handle != keep), None
+        )
 
-    def _evict_oldest(self, hint: str) -> bool:
-        """Delete the oldest result that is not pinned; False when every result is pinned."""
-        oldest = self._oldest_unpinned()
+    def _evict_oldest(self, hint: str, *, keep: str | None = None) -> bool:
+        """Delete the oldest result that is not pinned (other than `keep`); False when there is none."""
+        oldest = self._oldest_unpinned(keep)
         if oldest is None:
             return False
         logger.warning(
@@ -530,12 +623,38 @@ class MediaStore:
             data = await posters.extract(entry.path)
         except posters.PosterError as exc:
             return self._poster_lost(entry.handle, exc, None)
-        if entry.handle in self._entries:  # not deleted or evicted while the frame was taken
+        current = self._entries.get(entry.handle)
+        if current is not None:  # not deleted or evicted while the frame was taken
+            if not self._room_for_poster(current, len(data)):
+                return self._poster_lost(
+                    entry.handle, OSError(errno.ENOSPC, f"MEDIA_MCP_STORE_MAX_MB: {PINNED_FULL}"), data
+                )
             try:
                 self._write_atomically(path, data)
             except OSError as exc:
                 return self._poster_lost(entry.handle, exc, data)
+            self._count_poster(current, len(data))
+            await self.flush()
         return data
+
+    def _room_for_poster(self, entry: StoredMedia, size: int) -> bool:
+        """Delete the oldest results that are not pinned, other than `entry`, until its poster of `size` bytes
+        fits under the size cap; False when it cannot fit (it is then served without being kept). The poster
+        of a pinned video counts toward the pin limit too: it is kept only when the pins stay within it."""
+        if entry.pinned:
+            pinned = sum(other.disk_bytes for other in self._entries.values() if other.pinned)
+            if pinned - entry.poster_size + size > self.pin_limit():
+                return False
+        while self._max_bytes and self._bytes - entry.poster_size + size > self._max_bytes:
+            if not self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB", keep=entry.handle):
+                return False
+        return True
+
+    def _count_poster(self, entry: StoredMedia, size: int) -> None:
+        """Count the poster of `entry` (`size` bytes) in its disk use, and note that its row is to say so."""
+        self._entries[entry.handle] = replace(entry, poster_size=size)
+        self._bytes += size - entry.poster_size
+        self._poster_sizes[entry.handle] = size
 
     def _poster_lost(self, handle: str, error: Exception, data: bytes | None) -> bytes | None:
         """Note, once per video, that its poster could not be made or kept; `data` is returned as it is."""
@@ -548,10 +667,11 @@ class MediaStore:
 
     async def pin(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
         """Keep the result `handle` of `owner` (None: any user) past its expiry and out of eviction, until
-        it is unpinned. `by` is who pins it.
+        it is unpinned. `by` is who pins it. A result that is pinned already stays pinned.
 
-        None when it is not kept (expired, deleted, another user's). DatabaseUnavailable when the pin cannot
-        be written, and then nothing changed.
+        None when it is not kept (expired, deleted, another user's). PinLimitError when pins would take more
+        than the pin limit with it. DatabaseUnavailable when the pin cannot be written. Either way nothing
+        changed.
         """
         return await self._set_pin(owner, handle, by=by, pinned=True)
 
@@ -572,10 +692,27 @@ class MediaStore:
             return None
         if entry.pinned == pinned:
             return entry
-        # Changed in memory first, so that nothing evicts it while the row is written.
-        self._entries[handle] = changed = replace(entry, pinned=pinned)
+        changed: StoredMedia | None = None
         try:
-            async with self._db.connection() as connection:
+            async with self._db.connection() as connection, connection.transaction():
+                current = self._entries.get(handle)
+                if current is None or current.pinned == pinned:  # gone, or changed by another call, meanwhile
+                    return current
+                entry = current
+                if pinned:
+                    # The check and the pin are one transaction under a lock that every pin takes, so that
+                    # pins made at the same time (by any server on the database) never cross the limit
+                    # together.
+                    await connection.execute("SELECT pg_advisory_xact_lock(%s)", (PIN_LOCK_ID,))
+                    usage = await self._pin_usage(connection, others_than=handle)
+                    current = self._entries.get(handle)
+                    if current is None or current.pinned:  # evicted, or pinned by another call, meanwhile
+                        return current
+                    entry = current
+                    if usage.pinned + entry.disk_bytes > usage.limit:
+                        raise PinLimitError(usage, entry.disk_bytes)
+                # Changed in memory before the row, so that nothing evicts it while the row is written.
+                self._entries[handle] = changed = replace(entry, pinned=pinned)
                 cursor = await connection.execute(
                     "UPDATE result SET pinned_at = %s, pinned_by = %s "
                     "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING handle",
@@ -588,7 +725,7 @@ class MediaStore:
                 )
                 written = await cursor.fetchone() is not None
         except BaseException:
-            if self._entries.get(handle) == changed:
+            if changed is not None and self._entries.get(handle) == changed:
                 self._entries[handle] = entry
             raise
         if not written:  # marked expired meanwhile
@@ -597,6 +734,57 @@ class MediaStore:
             return None
         logger.info("%s %s", "pinned" if pinned else "unpinned", handle)
         return changed
+
+    def pin_limit(self) -> int:
+        """How many bytes the pinned results of every user may take on disk together, now.
+
+        `MEDIA_MCP_PIN_MAX_MB`, or else PIN_SHARE of the store's budget: the size cap, or without a cap the
+        room the store can use now (its results plus the free space, less the free-space reserve). Either way
+        at most the budget less the room the largest new result needs, so that pins never take that room.
+        Without a cap it follows the free space, so it shrinks as the volume fills.
+        """
+        return self._pin_limit_of(self._pin_budget())
+
+    def _pin_budget(self) -> int:
+        if self._max_bytes:
+            return self._max_bytes
+        try:
+            free = shutil.disk_usage(self._dir).free
+        except OSError as exc:
+            logger.warning("cannot read the free space of the store volume: %s", exc)
+            free = 0
+        return self._bytes + free - self._min_free_bytes
+
+    def _pin_limit_of(self, budget: int) -> int:
+        share = self._pin_max_bytes or int(budget * PIN_SHARE)
+        return max(0, min(share, budget - self._headroom_bytes))
+
+    async def pin_usage(self, owner: str | None = None) -> PinUsage:
+        """What the pinned results of every user take against the pin limit, and those of `owner` when one is
+        given. DatabaseUnavailable when the database is away."""
+        async with self._db.connection() as connection:
+            return await self._pin_usage(connection, owner=owner)
+
+    async def _pin_usage(
+        self, connection: Any, *, owner: str | None = None, others_than: str | None = None
+    ) -> PinUsage:
+        """The pin usage from the rows; `others_than` leaves that result out of the pinned bytes."""
+        cursor = await connection.execute(
+            "SELECT coalesce(sum(size_bytes + poster_bytes) "
+            "FILTER (WHERE handle IS DISTINCT FROM %(others_than)s), 0)::bigint, "
+            "coalesce(sum(size_bytes + poster_bytes) FILTER (WHERE user_id = %(owner)s), 0)::bigint "
+            "FROM result WHERE pinned_at IS NOT NULL AND expired_at IS NULL",
+            {"others_than": others_than, "owner": owner},
+        )
+        pinned, own = await cursor.fetchone()
+        budget = self._pin_budget()
+        return PinUsage(
+            pinned=pinned,
+            limit=self._pin_limit_of(budget),
+            own=None if owner is None else own,
+            budget=budget,
+            reserved=self._headroom_bytes,
+        )
 
     async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
         """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark
@@ -720,6 +908,14 @@ class MediaStore:
                                 (utc(when), reason, handle),
                             )
                             self._marks.pop(handle, None)
+                if self._poster_sizes:
+                    async with self._db.connection() as connection:
+                        for handle, size in list(self._poster_sizes.items()):
+                            await connection.execute(
+                                "UPDATE result SET poster_bytes = %s WHERE handle = %s", (size, handle)
+                            )
+                            if self._poster_sizes.get(handle) == size:
+                                del self._poster_sizes[handle]
             except DatabaseUnavailable:
                 logger.warning("%d result rows wait for the database", self.unwritten)
                 return False
@@ -767,7 +963,7 @@ class MediaStore:
 
     def _index(self, entry: StoredMedia) -> None:
         self._entries[entry.handle] = entry
-        self._bytes += entry.size
+        self._bytes += entry.disk_bytes
         self._last[entry.scope, entry.kind] = entry.handle
 
     def _drop(self, handle: str, reason: ExpiredReason) -> None:
@@ -778,7 +974,8 @@ class MediaStore:
     def _forget(self, handle: str) -> None:
         """Forget a result and delete its file."""
         entry = self._entries.pop(handle)
-        self._bytes -= entry.size
+        self._bytes -= entry.disk_bytes
+        self._poster_sizes.pop(handle, None)
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
         self._poster_failed.discard(handle)
@@ -855,8 +1052,8 @@ class MediaStore:
         async with self._db.connection() as connection:
             cursor = await connection.execute(
                 "SELECT handle, kind, user_id, chat_id, model, size_bytes, file_name, mime_type, width, "
-                "height, created_at, expires_at, cost, pinned_at FROM result WHERE expired_at IS NULL "
-                "ORDER BY seq"
+                "height, created_at, expires_at, cost, pinned_at, poster_bytes FROM result "
+                "WHERE expired_at IS NULL ORDER BY seq"
             )
             rows = await cursor.fetchall()
         live: set[str] = set()
@@ -873,7 +1070,11 @@ class MediaStore:
                 self._remove(entry.handle)
                 self._marks[entry.handle] = ("missing", now)
             else:
-                self._index(entry)
+                # The poster as it is on disk (made, or lost, while the row was not told).
+                poster_size = self._poster_size(entry.handle)
+                if poster_size != entry.poster_size:
+                    self._poster_sizes[entry.handle] = poster_size
+                self._index(replace(entry, poster_size=poster_size))
                 live.add(entry.handle)
         if missing:
             # Many at once when the store volume was replaced while the database was kept.
@@ -896,6 +1097,30 @@ class MediaStore:
         await self.flush()
         if self._entries:
             logger.info("kept %d results (%d bytes) from before the start", len(self._entries), self._bytes)
+        # Pins are never undone for the limit: those over it stay, and new pins wait until they are below it.
+        usage = await self.pin_usage()
+        if usage.limit <= 0:
+            logger.warning(
+                "pinning is off: the store's budget of %s leaves no room beyond the %s kept for a new "
+                "result; free disk space or raise MEDIA_MCP_STORE_MAX_MB",
+                megabytes(usage.budget),
+                megabytes(usage.reserved),
+            )
+        if usage.over:
+            logger.warning(
+                "pinned results take %s, more than the pin limit of %s: they are kept, and new pins are "
+                "refused until pinned results are unpinned or deleted",
+                megabytes(usage.pinned),
+                megabytes(usage.limit),
+            )
+
+    def _poster_size(self, handle: str) -> int:
+        """The size of the poster file of `handle` on disk (0: none)."""
+        try:
+            info = (self._dir / (handle + POSTER_SUFFIX)).lstat()
+        except OSError:
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
     async def _import_records(self, names: set[str], now: float) -> None:
         """Insert the row of every record file that has none: results made before the database existed, and
@@ -994,6 +1219,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         expires,
         cost,
         pinned_at,
+        poster_bytes,
     ) = row
     return StoredMedia(
         handle=handle,
@@ -1009,6 +1235,7 @@ def _entry_of(directory: Path, row: Any) -> StoredMedia:
         height=height,
         cost=cost,
         pinned=pinned_at is not None,
+        poster_size=poster_bytes,
     )
 
 

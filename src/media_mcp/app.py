@@ -85,6 +85,8 @@ def create_app(settings: Settings) -> Starlette:
         ttl_seconds=settings.store_ttl_seconds,
         max_bytes=settings.store_max_bytes,
         min_free_bytes=settings.store_min_free_bytes,
+        pin_max_bytes=settings.pin_max_bytes,
+        headroom_bytes=settings.largest_result_bytes,
     )
     runner = JobRunner(db, files=store)
     openwebui_client = httpx2.AsyncClient(
@@ -121,9 +123,7 @@ def create_app(settings: Settings) -> Starlette:
         links=links,
     )
 
-    if not settings.public_url and (
-        settings.video_model or settings.video_extend_models or settings.video_remix_models
-    ):
+    if not settings.public_url and settings.makes_videos:
         logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
     instructions = (
         INSTRUCTIONS

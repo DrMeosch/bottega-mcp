@@ -329,8 +329,8 @@ def test_a_video_is_refused_when_deleting_everything_does_not_make_room(stack, m
     assert files(stack) == {}
 
 
-def test_a_full_disk_never_deletes_a_pinned_video_and_new_work_fails_clearly(stack, monkeypatch):
-    stack.start(public_url=PUBLIC_URL)
+def test_a_filling_disk_keeps_pinned_videos_refuses_new_pins_and_still_stores_new_videos(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL, max_image_bytes=MIB, max_video_bytes=4 * MIB)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=3 * MIB, chunked=True)
     alice = stack.client(ALICE_TOKEN)
     pinned = video_handle(alice.call("generate_video", prompt="keep"))
@@ -342,12 +342,14 @@ def test_a_full_disk_never_deletes_a_pinned_video_and_new_work_fails_clearly(sta
     made = alice.call("generate_video", prompt="new")
     assert not made.is_error, made.text
     assert set(files(stack)) == {pinned, video_handle(made)}
-    assert not alice.call("pin_result", handle=video_handle(made)).is_error
-    # only pins are left: the new video fails with the disk error, and both pins stay
-    refused = alice.call("generate_video", prompt="one more")
+    # the volume is nearly full: pinning the new video too would take the room the next one needs
+    refused = alice.call("pin_result", handle=video_handle(made))
     assert refused.is_error
-    assert "could not store the result (the disk may be full)" in refused.text
-    assert set(files(stack)) == {pinned, video_handle(made)}
+    assert "Unpin or delete a pinned result first" in refused.text
+    # so the next video still stores, in the room of the one that is not pinned, and the pin stays
+    again = alice.call("generate_video", prompt="one more")
+    assert not again.is_error, again.text
+    assert set(files(stack)) == {pinned, video_handle(again)}
     assert other not in files(stack)
 
 

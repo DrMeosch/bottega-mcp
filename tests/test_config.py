@@ -5,6 +5,7 @@ import pathlib
 import pytest
 
 from media_mcp.config import ConfigError, Settings
+from media_mcp.store import MIB
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MINIMAL = {
@@ -64,6 +65,8 @@ def test_required_settings(name):
         ("MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES", "0"),
         ("MEDIA_MCP_VIDEO_LAST_FRAME_MODELS", "a, b, c"),
         ("MEDIA_MCP_VIDEO_REFERENCE_MODELS", "a,b,c"),
+        ("MEDIA_MCP_PIN_MAX_MB", "-1"),
+        ("MEDIA_MCP_PIN_MAX_MB", "lots"),
     ],
 )
 def test_invalid_values(name, value):
@@ -116,6 +119,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_MAX_IMAGE_MB": "8",
         "MEDIA_MCP_MAX_INPUT_IMAGES": "4",
         "MEDIA_MCP_MAX_VIDEO_MB": "32",
+        "MEDIA_MCP_PIN_MAX_MB": "16",
         "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
         "MEDIA_MCP_PREVIEW_MAX_KB": "256",
         "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
@@ -149,6 +153,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.video_extend_models == ("x1", "x2", "x3")
     assert settings.video_remix_models == ("r1",)
     assert settings.max_video_bytes == 32 * 1024 * 1024
+    assert settings.pin_max_bytes == 16 * 1024 * 1024
     assert settings.preview_max_bytes == 256 * 1024
     assert settings.public_url == "https://media.example.org"
     assert settings.link_signing_key == "dummy-link-signing-key-of-32-chars"
@@ -200,7 +205,8 @@ def test_an_ordinary_video_call_answers_within_the_default_job_wait():
     assert Settings.from_env({**MINIMAL, "MEDIA_MCP_JOB_WAIT_SECONDS": "0"}).job_wait == 0
 
 
-def test_example_configuration_is_valid():
+def example_env() -> dict[str, str]:
+    """The settings of the example configuration, with a database URL (which it only shows in a comment)."""
     env: dict[str, str] = {}
     for line in (ROOT / "examples" / "media-mcp.env").read_text().splitlines():
         line = line.strip()
@@ -210,7 +216,11 @@ def test_example_configuration_is_valid():
     assert all(name.startswith("MEDIA_MCP_") for name in env)
     # the database URL holds a password, so the example only shows it in a comment
     assert "MEDIA_MCP_DATABASE_URL" not in env
-    settings = Settings.from_env({**env, "MEDIA_MCP_DATABASE_URL": MINIMAL["MEDIA_MCP_DATABASE_URL"]})
+    return {**env, "MEDIA_MCP_DATABASE_URL": MINIMAL["MEDIA_MCP_DATABASE_URL"]}
+
+
+def test_example_configuration_is_valid():
+    settings = Settings.from_env(example_env())
     # the example routes every case to a model
     assert settings.default_model
     assert settings.quality_model
@@ -231,3 +241,56 @@ def test_a_malformed_database_url_is_refused_without_showing_it(url):
 def test_free_space_reserve_can_be_turned_off():
     settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_STORE_MIN_FREE_MB": "0"})
     assert settings.store_min_free_bytes == 0
+
+
+# --- the pin limit ------------------------------------------------------------------------------------
+
+CAPPED = {
+    **MINIMAL,
+    "MEDIA_MCP_STORE_MAX_MB": "64",
+    "MEDIA_MCP_MAX_IMAGE_MB": "8",
+    "MEDIA_MCP_MAX_VIDEO_MB": "32",
+    "MEDIA_MCP_VIDEO_MODEL": "v",
+}
+
+
+def test_the_pin_limit_is_unset_by_default_so_the_store_derives_it():
+    assert Settings.from_env(MINIMAL).pin_max_bytes == 0
+    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_PIN_MAX_MB": "0"}).pin_max_bytes == 0
+    assert Settings.from_env(CAPPED).pin_max_bytes == 0
+
+
+def test_the_largest_new_result_is_the_largest_video_with_its_poster_or_the_largest_image():
+    settings = Settings.from_env(CAPPED)
+    assert settings.makes_videos
+    assert settings.largest_result_bytes == 32 * MIB + 512 * 1024 + 4096
+    images_only = Settings.from_env({key: value for key, value in CAPPED.items() if "VIDEO_MODEL" not in key})
+    assert not images_only.makes_videos
+    assert images_only.largest_result_bytes == 8 * MIB + 4096
+    # an extend or remix model makes videos too
+    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_VIDEO_REMIX_MODELS": "r"}).makes_videos
+
+
+@pytest.mark.parametrize("videos", [True, False])
+def test_a_pin_limit_must_leave_the_largest_new_result_room_under_the_cap(videos):
+    env = CAPPED if videos else {key: value for key, value in CAPPED.items() if "VIDEO_MODEL" not in key}
+    settings = Settings.from_env(env)
+    room = (settings.store_max_bytes - settings.largest_result_bytes) // MIB
+    assert Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": str(room)}).pin_max_bytes == room * MIB
+    largest = "MEDIA_MCP_MAX_VIDEO_MB" if videos else "MEDIA_MCP_MAX_IMAGE_MB"
+    with pytest.raises(ConfigError, match=rf"MEDIA_MCP_PIN_MAX_MB .*{largest}.*: at most {room}$"):
+        Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": str(room + 1)})
+
+
+def test_without_a_cap_any_pin_limit_is_accepted_and_bounded_by_the_free_space_later():
+    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_PIN_MAX_MB": "10000000"})
+    assert settings.pin_max_bytes == 10_000_000 * MIB
+
+
+def test_a_cap_with_no_room_beyond_the_largest_result_refuses_pins(caplog):
+    env = {**CAPPED, "MEDIA_MCP_MAX_VIDEO_MB": CAPPED["MEDIA_MCP_STORE_MAX_MB"]}
+    with caplog.at_level("WARNING"):
+        Settings.from_env(env)
+    assert "pins are refused" in caplog.text
+    with pytest.raises(ConfigError, match="leaves no room for pins"):
+        Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": "1"})

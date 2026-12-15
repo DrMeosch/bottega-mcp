@@ -10,6 +10,7 @@ import psycopg
 import pytest
 
 from media_mcp.rest import MAX_BODY_BYTES
+from media_mcp.store import PinUsage, pin_refusal
 from tests.rest_support import (
     ADMIN_TOKEN,
     ALICE_PERSONAL_TOKEN,
@@ -164,6 +165,28 @@ def test_an_admin_sees_and_manages_every_users_results_and_jobs(rest):
     deleted = admin.ok("delete_jobs", job_ids=[bob_job])
     assert deleted["data"] == {"deleted": [bob_job], "kept": []}
     assert bob.ok("list_jobs")["data"]["jobs"] == []
+
+
+def test_a_pin_over_the_limit_is_refused_over_rest_with_a_conflict(stack):
+    started = stack.start(**REST_SETTINGS, pin_max_bytes=1)
+    alice = RestClient(started.url, ALICE_PERSONAL_TOKEN)
+    admin = RestClient(started.url, ADMIN_TOKEN)
+    try:
+        handle = alice.ok("generate_image", prompt="a fox to keep")["result"]["handle"]
+        [(size,)] = rows(started.database_url, "SELECT size_bytes FROM result")
+        usage = PinUsage(pinned=0, limit=1)
+        for client in (admin, alice):
+            refused = client.call("pin_result", handle=handle)
+            assert refused.status_code == 409
+            assert refused.json() == {"error": f"Error executing tool pin_result: {pin_refusal(usage, size)}"}
+        assert rows(started.database_url, "SELECT pinned_at FROM result") == [(None,)]
+        # unpinning is always allowed
+        assert admin.ok("unpin_result", handle=handle)["data"]["pinned"] is False
+        operation = httpx2.get(started.url + "/openapi.json").json()["paths"]["/api/v1/tools/pin_result"]
+        assert "409" in operation["post"]["responses"]
+    finally:
+        alice.close()
+        admin.close()
 
 
 def test_pins_over_rest_reach_only_the_callers_own_results_except_for_an_admin(rest):

@@ -40,6 +40,7 @@ from media_mcp.admin_auth import (
 from media_mcp.config import ConfigError, Settings
 from media_mcp.db import Database
 from media_mcp.stats import SERIES_LENGTH, Statistics, buckets, series_start, starts
+from media_mcp.store import PinUsage, pin_refusal
 from tests.mcp_client import McpClient, ToolResult
 from tests.rest_support import ADMIN_TOKEN, REST_SETTINGS, SERVICE_TOKEN, RestClient, forwarded_jwt
 from tests.stubs import ALICE_ID, ALICE_TOKEN, BOB_ID, BOB_TOKEN, Behaviour, mp4
@@ -932,6 +933,55 @@ def test_the_admin_opens_pins_and_deletes_another_users_result(started, alice, b
     history = signed_in.get(ADMIN + f"results/{image.handle}")
     assert history.status_code == 200
     assert f"by {ACTOR}" in history.text
+
+
+def test_the_admin_sees_pin_usage_and_a_pin_over_the_limit_is_refused_on_the_result_page(stack):
+    stack.start(**admin_settings())
+    alice, bob = connect(stack, ALICE_TOKEN, chat_id="chat-1"), connect(stack, BOB_TOKEN)
+    kept = ok(alice.call("generate_image", prompt="alice's")).handle
+    other = ok(bob.call("generate_image", prompt="bob's")).handle
+    ok(alice.call("pin_result", handle=kept))
+    sizes = {row["handle"]: row["size_bytes"] for row in query(stack, "SELECT * FROM result")}
+    pinned, needed = sizes[kept], sizes[other]
+    # the next server lets pins take just what is pinned now
+    stack.start(**admin_settings(pin_max_bytes=pinned))
+    browser = Browser(stack)
+    try:
+        assert location(browser.sign_in()) == ADMIN
+        usage = PinUsage(pinned=pinned, limit=pinned)
+        results = browser.get(ADMIN + "results/")
+        assert gallery.pins_html(usage) in results.text
+        assert "the limit of all users&#x27; pins" in results.text
+        page = browser.get(ADMIN + f"results/{other}")
+        assert gallery.pins_html(usage) in page.text
+        refused = browser.submit(page, "/pin")
+        assert refused.status_code == 303
+        assert refused.headers["location"] == f"../{other}?refused=pin"
+        assert query(stack, "SELECT pinned_at FROM result WHERE handle = %s", other) == [{"pinned_at": None}]
+        page = browser.get(ADMIN + f"results/{other}?refused=pin")
+        assert page.status_code == 200
+        assert_admin_headers(page)
+        alert = f'<p class="error alert" role="alert">{html.escape(pin_refusal(usage, needed))}</p>'
+        assert alert in page.text
+        # unpinning is always allowed, and makes room for the other pin
+        assert location(browser.submit(browser.get(ADMIN + f"results/{kept}"), "/unpin")) == (
+            ADMIN + f"results/{kept}"
+        )
+        assert location(browser.submit(browser.get(ADMIN + f"results/{other}"), "/pin")) == (
+            ADMIN + f"results/{other}"
+        )
+        [row] = query(stack, "SELECT pinned_by FROM result WHERE handle = %s", other)
+        assert row["pinned_by"] == ACTOR
+        # pins over a lowered limit stay, and the pages say so
+        stack.start(**admin_settings(pin_max_bytes=1))
+        browser.moved()
+        results = browser.get(ADMIN + "results/")
+        assert "Over the limit: new pins are refused" in results.text
+        assert query(stack, "SELECT pinned_at IS NOT NULL AS kept FROM result WHERE handle = %s", other) == [
+            {"kept": True}
+        ]
+    finally:
+        browser.close()
 
 
 def test_a_video_is_served_with_byte_ranges(started, alice, signed_in):

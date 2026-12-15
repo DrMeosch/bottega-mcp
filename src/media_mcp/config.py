@@ -19,6 +19,7 @@ from argon2.exceptions import InvalidHashError
 from psycopg.conninfo import conninfo_to_dict
 
 from .access import ClientToken, TokenConfigError, parse_tokens
+from .store import MIB, largest_result_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,9 @@ class Settings:
     max_image_bytes: int = 20 * 1024 * 1024
     max_input_images: int = 14
     max_video_bytes: int = 1024 * 1024 * 1024
+    # How much the pinned results of every user may take together (0: half of the store's budget); never
+    # the room the largest new result needs (see MediaStore.pin_limit)
+    pin_max_bytes: int = 0
 
     # Preview returned to the chat when the full image is large
     preview_max_side: int = 1024
@@ -149,6 +153,16 @@ class Settings:
         # A video and its fallback each take up to the video timeout; the margin covers the inputs.
         return 2 * max(self.video_timeout, self.gateway_timeout) + JOB_WAIT_MARGIN_SECONDS
 
+    @property
+    def makes_videos(self) -> bool:
+        """Whether a video tool is configured (whether it is offered also needs a public URL)."""
+        return bool(self.video_model or self.video_extend_models or self.video_remix_models)
+
+    @property
+    def largest_result_bytes(self) -> int:
+        """The room the largest new result needs, which pins always leave free."""
+        return largest_result_bytes(self.max_image_bytes, self.max_video_bytes if self.makes_videos else None)
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
@@ -188,6 +202,7 @@ class Settings:
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
             max_input_images=int(reader.number("MAX_INPUT_IMAGES", 14, minimum=1)),
             max_video_bytes=reader.megabytes("MAX_VIDEO_MB", 1024),
+            pin_max_bytes=reader.megabytes("PIN_MAX_MB", 0, minimum=0),
             preview_max_side=int(reader.number("PREVIEW_MAX_SIDE", 1024, minimum=64)),
             preview_max_bytes=int(
                 reader.number("PREVIEW_MAX_KB", MAX_PREVIEW_BYTES / 1024, minimum=16) * 1024
@@ -220,7 +235,36 @@ class Settings:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
         if settings.store_max_bytes and settings.max_video_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_VIDEO_MB must not exceed {PREFIX}STORE_MAX_MB")
+        _check_pins(settings)
         return settings
+
+
+def _check_pins(settings: Settings) -> None:
+    """With a size cap, ConfigError when MEDIA_MCP_PIN_MAX_MB would take room the largest new result needs,
+    and a warning when the cap leaves no room for pins at all. Without a cap the room follows the free space,
+    so a larger value is lowered when a pin is checked."""
+    if not settings.store_max_bytes:
+        return
+    room = settings.store_max_bytes - settings.largest_result_bytes
+    video = settings.makes_videos and settings.max_video_bytes >= settings.max_image_bytes
+    largest = f"{PREFIX}MAX_VIDEO_MB" if video else f"{PREFIX}MAX_IMAGE_MB"
+    if room <= 0:
+        if settings.pin_max_bytes:
+            raise ConfigError(
+                f"{PREFIX}STORE_MAX_MB leaves no room for pins beyond the largest new result ({largest} and "
+                f"its margin): raise {PREFIX}STORE_MAX_MB, or unset {PREFIX}PIN_MAX_MB"
+            )
+        logger.warning(
+            "pins are refused: %sSTORE_MAX_MB leaves no room beyond the largest new result (%s and its "
+            "margin); raise it to allow pins",
+            PREFIX,
+            largest,
+        )
+    elif settings.pin_max_bytes > room:
+        raise ConfigError(
+            f"{PREFIX}PIN_MAX_MB must leave room under {PREFIX}STORE_MAX_MB for the largest new result "
+            f"({largest} and its margin): at most {room // MIB}"
+        )
 
 
 def _check_admin(settings: Settings) -> None:

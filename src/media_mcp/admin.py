@@ -68,6 +68,7 @@ from .gallery import (
     form_body,
     page_of,
     pager_html,
+    pins_html,
 )
 from .jobs import FINISHED, ID_PATTERN, Job, JobRunner
 from .metrics import Metrics
@@ -474,6 +475,7 @@ class AdminPages(ResultPages):
                 before=before,
                 after=after,
             )
+            usage = await self._store.pin_usage()
         except DatabaseUnavailable:
             return _unavailable()
         rows, newer, older = page_of(rows, before=before, after=after)
@@ -494,7 +496,7 @@ class AdminPages(ResultPages):
         body = (
             self.chrome(viewer)
             + '<header><div class="bar"><h1>Every user&#x27;s results</h1></div></header>'
-            + f"<main>{form}{self.grid(viewer, rows)}{pager}</main>"
+            + f"<main>{form}{pins_html(usage)}{self.grid(viewer, rows)}{pager}</main>"
         )
         return _page(_document("Results - media-mcp admin", body))
 
