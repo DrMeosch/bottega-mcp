@@ -2,8 +2,8 @@
 
 The tool calls are counted in this process (counters start at zero after a restart, which Prometheus
 handles). The jobs by state and the spend come from the database at every scrape, so they survive a
-restart. No label holds a user, a token name, a prompt or a handle: only tool, surface (mcp or rest),
-outcome (ok or an error kind), state and model names. The sign-ins of the admin pages are counted by
+restart. No label holds a user, a token name, a prompt or a handle: only tool, surface (mcp, rest or
+studio), outcome (ok or an error kind), state and model names. The sign-ins of the admin pages are counted by
 outcome only (there is one admin account).
 """
 
@@ -73,7 +73,8 @@ class Metrics:
         self.registry = CollectorRegistry(auto_describe=True)
         self._calls = Counter(
             "media_mcp_tool_calls",
-            "Tool calls since the start, by tool, surface (mcp or rest) and outcome (ok or the error kind).",
+            "Tool calls since the start, by tool, surface (mcp, rest or studio) and outcome "
+            "(ok or the error kind).",
             ["tool", "surface", "outcome"],
             registry=self.registry,
         )

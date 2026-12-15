@@ -553,8 +553,27 @@ class ResultPages:
             return f'<li class="card">{inner}</li>'
         return f'<li class="card"><a href="{row.handle}">{inner}</a></li>'
 
+    def studio_actions(self, viewer: Viewer, row: ResultRow, entry: StoredMedia) -> str:
+        """Links that make something new from a kept result (the admin's studio); none in the gallery."""
+        return ""
+
     def _result_html(self, viewer: Viewer, row: ResultRow, entry: StoredMedia | None) -> str:
         what = "Video" if row.kind == "video" else "Image"
+        media, actions, info = self.result_view(viewer, row, entry)
+        body = (
+            self.chrome(viewer)
+            + _header(f"{what} {row.handle}", back="./", back_label="All results")
+            + f"<main>{media}{actions}{info}</main>"
+        )
+        return _document(f"{what} {row.handle}", body)
+
+    def result_view(
+        self, viewer: Viewer, row: ResultRow, entry: StoredMedia | None, *, prefix: str = ""
+    ) -> tuple[str, str, str]:
+        """A result as its page shows it: the image or video, the actions (download, pin, delete) and the
+        details. `prefix` leads from the page to the list of results, for a page elsewhere."""
+        what = "Video" if row.kind == "video" else "Image"
+        link = prefix + row.handle
         if row.deleted:
             deleted = _when(row.expired_at)
             media = f'<div class="media gone"><span>Deleted {deleted}. The file is gone.</span></div>'
@@ -563,22 +582,23 @@ class ResultPages:
             media = f'<div class="media gone"><span>Expired {expired}. The file is gone.</span></div>'
         elif row.kind == "video":
             media = (
-                f'<div class="media"><video src="{row.handle}/file" controls playsinline preload="metadata">'
+                f'<div class="media"><video src="{link}/file" controls playsinline preload="metadata">'
                 "</video></div>"
             )
         else:
             alt = _e(_prompt_start(row.prompt))
-            media = f'<div class="media"><img src="{row.handle}/file" alt="{alt}"></div>'
+            media = f'<div class="media"><img src="{link}/file" alt="{alt}"></div>'
         actions = ""
         if entry is not None and not row.deleted:
             action = "unpin" if entry.pinned else "pin"
             label = "Unpin" if entry.pinned else "Pin (keep for good)"
             actions = (
                 '<div class="actions">'
-                f'<a class="button primary" href="{row.handle}/download">Download</a>'
-                f'<form method="post" action="{row.handle}/{action}">{self.form_field(viewer, row.handle)}'
+                f'<a class="button primary" href="{link}/download">Download</a>'
+                f'<form method="post" action="{link}/{action}">{self.form_field(viewer, row.handle)}'
                 f'<button type="submit">{label}</button></form>'
-                f'<a class="button danger" href="{row.handle}/delete">Delete</a></div>'
+                f'<a class="button danger" href="{link}/delete">Delete</a>'
+                f"{self.studio_actions(viewer, row, entry)}</div>"
             )
         details = [
             ("Prompt", _e(row.prompt) if row.prompt else "(not recorded)"),
@@ -608,12 +628,7 @@ class ResultPages:
             details.append(("Expires", _when(row.expires_at)))
         details.append(("Handle", row.handle))
         info = "<dl>" + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in details) + "</dl>"
-        body = (
-            self.chrome(viewer)
-            + _header(f"{what} {row.handle}", back="./", back_label="All results")
-            + f"<main>{media}{actions}{info}</main>"
-        )
-        return _document(f"{what} {row.handle}", body)
+        return media, actions, info
 
 
 class Gallery(ResultPages):
@@ -713,15 +728,19 @@ def _thumbnail(entry: StoredMedia) -> tuple[bytes, str]:
     return (data, entry.mime_type) if small is None else (small.data, small.mime_type)
 
 
-def page_of[T](rows: list[T], *, before: object, after: object) -> tuple[list[T], bool, bool]:
-    """One page of a list fetched with PAGE_SIZE + 1 rows: the rows, and whether there are newer and older
-    ones. `after` (the page before) fetches oldest first; the rows come back newest first either way."""
+def page_of[T](
+    rows: list[T], *, before: object, after: object, size: int | None = None
+) -> tuple[list[T], bool, bool]:
+    """One page of a list fetched with `size` (PAGE_SIZE) + 1 rows: the rows, and whether there are newer
+    and older ones. `after` (the page before) fetches oldest first; the rows come back newest first either
+    way."""
+    size = PAGE_SIZE if size is None else size
     if after:
-        newer, older = len(rows) > PAGE_SIZE, True
-        rows = rows[-PAGE_SIZE:]
+        newer, older = len(rows) > size, True
+        rows = rows[-size:]
     else:
-        newer, older = before is not None, len(rows) > PAGE_SIZE
-        rows = rows[:PAGE_SIZE]
+        newer, older = before is not None, len(rows) > size
+        rows = rows[:size]
     if not rows:
         newer = older = False
     return rows, newer, older

@@ -22,7 +22,11 @@ Only the latest image (`ghcr.io/drmeosch/media-mcp:latest`) receives fixes.
 - The optional admin pages (`/images/admin/`) are protected by one admin account whose password is
   configured only as an Argon2id hash, with sessions in the database, `__Host-` cookies, form tokens,
   cross-site checks and a limit on failed sign-ins per client address. That account sees and manages
-  every user's results and jobs.
+  every user's results and jobs, and its studio (`/images/admin/studio/`) runs every media tool for it.
+  The studio's pages are the only pages that load a script: one file served by the server itself, under
+  a policy of `script-src 'self'` without inline scripts, `eval` or requests of its own. Its uploads are
+  read while they stream, within the configured size and count limits, and checked for the session, the
+  same site and the form token before any file is read.
 - Images and videos are kept as owner-only files in the store directory, per user (and per chat), for a
   limited time, also across a restart, and are deleted when they expire.
 

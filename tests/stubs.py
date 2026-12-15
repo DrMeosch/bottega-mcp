@@ -121,6 +121,24 @@ def mask_png(width: int, height: int) -> bytes:
     return buffer.getvalue()
 
 
+# The colors of `turned_photo`: its stored top-left quadrant, and the rest.
+MARK = (230, 20, 20)
+GROUND = (20, 40, 230)
+
+
+def turned_photo(width: int, height: int, *, orientation: int = 6, fmt: str = "JPEG") -> bytes:
+    """A photo as a phone stores it: `width` x `height` pixels as the sensor read them, with the EXIF
+    orientation that says how to turn them (6: a quarter turn clockwise, shown `height` x `width`). The
+    stored top-left quadrant is MARK, the rest GROUND."""
+    image = Image.new("RGB", (width, height), GROUND)
+    image.paste(MARK, (0, 0, width // 2, height // 2))
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    buffer = io.BytesIO()
+    image.save(buffer, format=fmt, exif=exif.tobytes(), **({"quality": 95} if fmt == "JPEG" else {}))
+    return buffer.getvalue()
+
+
 def _color_for(model: str) -> tuple[int, int, int]:
     digest = hashlib.sha256(model.encode()).digest()
     return digest[0], digest[1], digest[2]

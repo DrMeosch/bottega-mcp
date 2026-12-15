@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from media_mcp import images
-from tests.stubs import mask_png, png
+from tests.stubs import GROUND, MARK, mask_png, png, turned_photo
 
 
 def encode(image: Image.Image, fmt: str) -> bytes:
@@ -78,3 +78,53 @@ def test_mask_with_transparency_is_kept():
     with Image.open(io.BytesIO(mask)) as image:
         assert image.getchannel("A").getpixel((1, 5)) == 0
         assert image.getchannel("A").getpixel((8, 5)) == 255
+
+
+def near(color: tuple[int, ...], expected: tuple[int, int, int]) -> bool:
+    return all(abs(int(a) - b) <= 40 for a, b in zip(color, expected, strict=False))
+
+
+@pytest.mark.parametrize("formats", [images.GATEWAY_FORMATS, images.VIDEO_FRAME_FORMATS])
+def test_a_turned_photo_reaches_the_gateway_upright(formats):
+    # Stored 80 x 40 with orientation 6: shown (and sent) 40 x 80, the stored top-left at the top right.
+    sent = images.for_gateway(turned_photo(80, 40), formats=formats)
+    assert (sent.mime_type, sent.width, sent.height) == ("image/jpeg", 40, 80)
+    with Image.open(io.BytesIO(sent.data)) as image:
+        assert image.size == (40, 80)
+        assert image.getexif().get(0x0112, 1) == 1
+        rgb = image.convert("RGB")
+        assert near(rgb.getpixel((30, 10)), MARK)
+        assert near(rgb.getpixel((10, 10)), GROUND)
+        assert near(rgb.getpixel((30, 70)), GROUND)
+
+
+@pytest.mark.parametrize(
+    ("orientation", "size", "marked"),
+    [(3, (80, 40), (70, 30)), (6, (40, 80), (30, 10)), (8, (40, 80), (10, 70))],
+)
+def test_every_turn_is_undone(orientation, size, marked):
+    sent = images.for_gateway(turned_photo(80, 40, orientation=orientation, fmt="PNG"))
+    assert (sent.mime_type, (sent.width, sent.height)) == ("image/png", size)
+    with Image.open(io.BytesIO(sent.data)) as image:
+        assert image.size == size
+        assert near(image.convert("RGB").getpixel(marked), MARK)
+
+
+def test_an_upright_photo_is_sent_as_it_is():
+    data = turned_photo(80, 40, orientation=1)
+    assert images.for_gateway(data).data == data
+
+
+def test_a_turned_mask_lines_up_with_the_turned_image():
+    # A mask photo stored turned like the image: its white region is where it is shown.
+    stored = Image.new("L", (80, 40), 0)
+    stored.paste(255, (0, 0, 40, 20))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = io.BytesIO()
+    stored.save(buffer, format="PNG", exif=exif.tobytes())
+    mask = images.mask_for(buffer.getvalue(), width=40, height=80)
+    with Image.open(io.BytesIO(mask)) as image:
+        alpha = image.getchannel("A")
+        assert alpha.getpixel((30, 10)) == 0
+        assert alpha.getpixel((10, 10)) == 255

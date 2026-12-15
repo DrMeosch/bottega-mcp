@@ -38,6 +38,7 @@ from .service import Caller, LinkSigner, MediaService
 from .serving import ranged
 from .stats import Statistics
 from .store import MediaStore
+from .studio import Studio
 from .tools import CALLER_KEY, build_registry, offered_video_tools
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,8 @@ def create_app(settings: Settings) -> Starlette:
         admin = AdminPages(store, runner, account, Statistics(db), metrics=metrics, thumbs=thumbs)
     registry = build_registry(settings, service=service, runner=runner, store=store, metrics=metrics)
     registry.register_mcp(mcp)
+    if admin is not None:
+        Studio(admin, registry, settings, links=links)
     tokens = TokenTable(settings.client_tokens)
     rest = RestApi(registry, tokens, jwt_secret=settings.openwebui_jwt_secret)
 
