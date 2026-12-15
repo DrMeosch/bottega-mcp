@@ -687,7 +687,8 @@ def test_delete_removes_the_file_and_keeps_the_history(started, alice):
         assert get(started, link[handle].removeprefix(PUBLIC_URL)).status_code == 404
         assert alice.call("pin_result", handle=handle).is_error
     page = get(started, path + image.handle)
-    assert "Deleted " in page.text
+    # One flex item, so the space before the time is kept.
+    assert '<div class="media gone"><span>Deleted <time ' in page.text
     assert "a lighthouse" in page.text  # the history stays
     assert "/file" not in page.text
     index = get(started, path)

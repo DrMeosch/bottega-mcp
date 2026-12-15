@@ -438,18 +438,41 @@ class MediaStore:
         limit: int = DEFAULT_LIST_LIMIT,
         before: str | None = None,
         after: str | None = None,
+        model: str | None = None,
+        tool: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
     ) -> list[ResultRow]:
         """The results of `owner` (all chats; None: every user's, for an admin), newest first.
 
-        `before` lists those older than that result, `after` those newer (the page before). Results whose
-        rows are not written yet are not listed. DatabaseUnavailable when it is away.
+        `before` lists those older than that result, `after` those newer (the page before). `model` and
+        `tool` keep the results of that model or tool, `since` and `until` those made in [since, until).
+        Results whose rows are not written yet are not listed. DatabaseUnavailable when it is away.
         """
         limit = max(1, min(limit, MAX_LIST_LIMIT))
-        values = {"owner": owner, "kind": kind, "before": before, "after": after, "limit": limit}
+        values = {
+            "owner": owner,
+            "kind": kind,
+            "before": before,
+            "after": after,
+            "limit": limit,
+            "model": model,
+            "tool": tool,
+            "since": None if since is None else utc(since),
+            "until": None if until is None else utc(until),
+        }
         mine = "" if owner is None else " AND user_id = %(owner)s"
         where = "TRUE" + mine
         if kind is not None:
             where += " AND kind = %(kind)s"
+        if model is not None:
+            where += " AND model = %(model)s"
+        if tool is not None:
+            where += " AND tool = %(tool)s"
+        if since is not None:
+            where += " AND created_at >= %(since)s"
+        if until is not None:
+            where += " AND created_at < %(until)s"
         # A handle of another owner (or none) matches no row, so the page is empty.
         if before is not None:
             where += " AND (created_at, seq) < " + _POSITION.format(handle="%(before)s", mine=mine)

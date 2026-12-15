@@ -3,7 +3,8 @@
 The tool calls are counted in this process (counters start at zero after a restart, which Prometheus
 handles). The jobs by state and the spend come from the database at every scrape, so they survive a
 restart. No label holds a user, a token name, a prompt or a handle: only tool, surface (mcp or rest),
-outcome (ok or an error kind), state and model names.
+outcome (ok or an error kind), state and model names. The sign-ins of the admin pages are counted by
+outcome only (there is one admin account).
 """
 
 from __future__ import annotations
@@ -83,12 +84,23 @@ class Metrics:
             buckets=DURATION_BUCKETS,
             registry=self.registry,
         )
+        self._sign_ins = Counter(
+            "media_mcp_admin_sign_ins",
+            "Sign-ins of the admin pages since the start, by outcome: ok, failed (wrong username or "
+            "password), limited (too many failures of the client), busy (too many checks waiting), refused "
+            "(no valid form token, or a cross-site post).",
+            ["outcome"],
+            registry=self.registry,
+        )
         self._database = _DatabaseCollector()
         self.registry.register(self._database)
 
     def call(self, tool: str, surface: str, outcome: str, seconds: float) -> None:
         self._calls.labels(tool, surface, outcome).inc()
         self._duration.labels(tool).observe(seconds)
+
+    def sign_in(self, outcome: str) -> None:
+        self._sign_ins.labels(outcome).inc()
 
     async def render(
         self,

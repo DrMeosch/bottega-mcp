@@ -10,6 +10,11 @@ answered like one that does not exist (404). The forms carry a token derived fro
 All links in the pages are relative, so that the pages work behind a reverse proxy that serves this server
 under a path. A result that is not kept (deleted, expired) answers 404 on every route but its page, which
 shows it as history.
+
+`ResultPages` holds what the gallery shares with the admin pages (`admin.py`), which show every user's
+results with the same result page, files, thumbnails, pins and deletes: the scope is the viewer's `owner`,
+one user (the gallery) or None (every user, the admin). Only how a viewer is found and what a form carries
+differ.
 """
 
 from __future__ import annotations
@@ -59,9 +64,9 @@ FORM_FIELD = "form"
 
 STYLE = """
 :root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--text:#1c1f24;--muted:#5d6570;--line:#dde1e6;
---accent:#2c63d4;--on-accent:#fff;--danger:#c0362c;--pin:#9a6200}
+--accent:#2c63d4;--on-accent:#fff;--danger:#c0362c;--pin:#9a6200;--ok:#1d7a3a}
 @media (prefers-color-scheme:dark){:root{--bg:#111317;--card:#1b1e23;--text:#e7e9ec;--muted:#9aa2ad;
---line:#2d323a;--accent:#7ba5ff;--on-accent:#0d1626;--danger:#ff7b6f;--pin:#e3b14f}}
+--line:#2d323a;--accent:#7ba5ff;--on-accent:#0d1626;--danger:#ff7b6f;--pin:#e3b14f;--ok:#5cc98a}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--text);
@@ -127,6 +132,48 @@ max-width:640px;margin:24px auto}
 .notice>:last-child{margin-bottom:0}
 .confirm .thumb{width:160px;border-radius:8px;margin:0 0 14px}
 @media (max-width:480px){dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:8px}}
+nav.top{background:var(--card);border-bottom:1px solid var(--line)}
+nav.top .bar{padding:8px 16px;gap:6px 16px}
+nav.top a{text-decoration:none;font-weight:600}
+nav.top form{margin:0}
+nav.top .links{display:flex;gap:16px;order:1;flex-basis:100%}
+@media (min-width:600px){nav.top .links{order:0;flex-basis:auto}}
+nav.top button{min-height:32px;padding:4px 12px}
+.brand{font-weight:700;margin-right:auto}
+h2{font-size:16px;margin:22px 0 8px}
+nav.filters{flex-wrap:wrap;align-items:center}
+nav.filters span{color:var(--muted);font-size:13px;margin-right:2px}
+.choices{display:flex;flex-wrap:wrap;gap:8px 24px;margin:0 0 10px}
+label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}
+input,select{font:inherit;font-size:16px;color:var(--text);background:var(--bg);border:1px solid var(--line);
+border-radius:8px;min-height:38px;padding:6px 10px;width:100%;min-width:0}
+form.filter{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px 12px;
+align-items:end;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+margin:0 0 16px}
+.go{display:flex;gap:8px}
+.rows{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);
+border-radius:10px;overflow:hidden}
+.rows li+li{border-top:1px solid var(--line)}
+.rows a{display:flex;flex-direction:column;gap:3px;padding:10px 14px;color:inherit;text-decoration:none}
+.rows a:hover{background:var(--bg)}
+.line{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;min-width:0}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;overflow-wrap:anywhere}
+.who{color:var(--text);font-weight:600}
+.badge.running{color:var(--accent)}
+.badge.succeeded{color:var(--ok)}
+.badge.failed{color:var(--danger)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:0;
+font-size:13px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.table{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{padding:7px 12px;text-align:left;border-top:1px solid var(--line);white-space:nowrap}
+thead th{border-top:0;color:var(--muted);font-weight:600}
+tbody th{font-weight:600}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.sub td:first-child{padding-left:26px;color:var(--muted);white-space:normal;overflow-wrap:anywhere;
+min-width:120px}
+.signin form{display:flex;flex-direction:column;gap:12px}
+.error{color:var(--danger);font-weight:600}
 """
 
 STYLE_HASH = base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()
@@ -160,9 +207,10 @@ VIDEO_ICON = (
     '<path d="M10 9.2v5.6l4.8-2.8z" fill="currentColor"/></svg>'
 )
 
-# What a video without a poster frame shows instead, served as an image of its own.
+# What a video without a poster frame shows instead, served as an image of its own: the outline of a
+# screen, with room around it so that it looks like the other placeholder icons when it fills a thumbnail.
 VIDEO_FALLBACK = (
-    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#8a929c" '
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-26 -26 76 76" fill="none" stroke="#8a929c" '
     b'stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/></svg>'
 )
 PLAY_MARKER = (
@@ -179,31 +227,114 @@ FORBIDDEN = (
 
 @dataclass(frozen=True)
 class Viewer:
-    """Who looks at the gallery: the link's user, whose results the pages show and change.
+    """Who looks at the pages: whose results they show and change, and who acts.
 
-    `owner` is whose results the pages show: the user's own (None would be every user's, for an admin view).
+    `owner` is whose results the pages show: one user's (the gallery), or None for every user's (the admin).
+    `user_id` is who acts, as a pin or a delete records it. `token` is what the forms are bound to: the
+    gallery link's token, or the admin session's.
     """
 
     user_id: str
     token: str
     owner: str | None
 
+    @property
+    def everyone(self) -> bool:
+        """Whether the viewer sees every user's results (the admin), so the pages also name their user."""
+        return self.owner is None
 
-class Gallery:
+
+class Thumbnails:
+    """The small copies of images that the lists show, made on the server once and then kept in memory; for
+    a video, its poster frame. Shared by the gallery and the admin pages."""
+
+    def __init__(self) -> None:
+        self._cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._limiter = anyio.CapacityLimiter(THUMB_WORKERS)
+
+    async def response(self, store: MediaStore, entry: StoredMedia, headers: dict[str, str]) -> Response:
+        """The thumbnail of `entry` (an icon for a video without a poster frame), or a 404 page."""
+        if entry.kind == "video":
+            poster = await store.poster(entry)
+            if poster is None:
+                return Response(
+                    VIDEO_FALLBACK, media_type="image/svg+xml", headers={**headers, **COMMON_HEADERS}
+                )
+            return Response(poster, media_type="image/jpeg", headers=headers)
+        cached = self._cache.get(entry.handle)
+        if cached is None:
+            try:
+                cached = await anyio.to_thread.run_sync(_thumbnail, entry, limiter=self._limiter)
+            except FileNotFoundError:
+                return _not_found()
+            except images.InvalidImageError:
+                logger.warning("result %s is not a readable image; no thumbnail", entry.handle)
+                return _not_found()
+            self._cache[entry.handle] = cached
+            while len(self._cache) > THUMB_CACHE_ENTRIES:
+                self._cache.popitem(last=False)
+        else:
+            self._cache.move_to_end(entry.handle)
+        data, mime_type = cached
+        return Response(data, media_type=mime_type, headers=headers)
+
+    def forget(self, handle: str) -> None:
+        self._cache.pop(handle, None)
+
+
+class ResultPages:
+    """The pages of single results, shared by the gallery and the admin pages: a result's page, its file
+    inline and as a download, its thumbnail, pin, unpin and delete (with a confirmation page).
+
+    A subclass says how a request's viewer is found (`viewer`), what the forms carry (`form_field`,
+    `form_ok`), and what stands above each page (`chrome`). Every route is relative to a list page at
+    `base + "/"`, and a result's routes are `base + "/<handle>..."`.
+    """
+
+    # The headers of a thumbnail: the gallery lets the browser keep it (it never changes for its handle).
+    thumb_headers: dict[str, str] = THUMB_HEADERS
+
     def __init__(
-        self, store: MediaStore, links: LinkSigner, *, clock: Callable[[], float] = time.time
+        self,
+        store: MediaStore,
+        *,
+        thumbs: Thumbnails | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
-        self._links = links
+        self._thumbs = thumbs or Thumbnails()
         self._clock = clock
-        self._thumbs: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
-        self._thumb_limiter = anyio.CapacityLimiter(THUMB_WORKERS)
 
-    def routes(self) -> list[Route]:
-        base = GALLERY_PATH + "/{token}"
+    # --- what a subclass says --------------------------------------------------------------------------
+
+    async def viewer(self, request: Request) -> Viewer | Response:
+        """The viewer of the request, or the answer that refuses it."""
+        raise NotImplementedError
+
+    def form_field(self, viewer: Viewer, handle: str) -> str:
+        """The hidden field a form about the result `handle` carries."""
+        raise NotImplementedError
+
+    def form_ok(self, viewer: Viewer, handle: str, value: str) -> bool:
+        """Whether a form about the result `handle` carries the right value."""
+        raise NotImplementedError
+
+    async def refused_post(self, request: Request) -> Response | None:
+        """The answer that refuses a form post before it is read (None: it may go on)."""
+        return None
+
+    def chrome(self, viewer: Viewer) -> str:
+        """What stands above the header of every page (the admin's navigation)."""
+        return ""
+
+    def form_refused(self, viewer: Viewer) -> Response:
+        """The answer to a form whose token is wrong."""
+        return _forbidden()
+
+    # --- routes ----------------------------------------------------------------------------------------
+
+    def result_routes(self, base: str) -> list[Route]:
         return [
-            Route(base, self.without_slash, methods=["GET"]),
-            Route(base + "/", self.index, methods=["GET"]),
             Route(base + "/{handle}", self.result, methods=["GET"]),
             Route(base + "/{handle}/file", self.file, methods=["GET"]),
             Route(base + "/{handle}/download", self.download, methods=["GET"]),
@@ -211,48 +342,14 @@ class Gallery:
             Route(base + "/{handle}/delete", self.confirm_delete, methods=["GET"]),
             Route(base + "/{handle}/delete", self.delete, methods=["POST"]),
             Route(base + "/{handle}/{action}", self.pin, methods=["POST"]),
-            # Anything else under the gallery, also another method, is answered here as a page.
-            Route(GALLERY_PATH + "/{rest:path}", self.unknown, methods=_EVERY_METHOD),
         ]
 
     # --- pages -----------------------------------------------------------------------------------------
 
-    async def unknown(self, request: Request) -> Response:
-        return _not_found()
-
-    async def without_slash(self, request: Request) -> Response:
-        if self._viewer(request) is None:
-            return _forbidden()
-        return _see_other(request.path_params["token"] + "/")
-
-    async def index(self, request: Request) -> Response:
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
-        params = request.query_params
-        kind = _kind_or_none(params.get("kind"))
-        before = _handle_or_none(params.get("before"))
-        after = None if before else _handle_or_none(params.get("after"))
-        try:
-            rows = await self._store.find(
-                viewer.owner, kind=kind, limit=PAGE_SIZE + 1, before=before, after=after
-            )
-        except DatabaseUnavailable:
-            return _unavailable()
-        if after:
-            newer, older = len(rows) > PAGE_SIZE, True
-            rows = rows[-PAGE_SIZE:]
-        else:
-            newer, older = before is not None, len(rows) > PAGE_SIZE
-            rows = rows[:PAGE_SIZE]
-        if not rows:
-            newer = older = False
-        return _page(self._index_html(viewer, rows, kind, newer=newer, older=older))
-
     async def result(self, request: Request) -> Response:
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
         handle = request.path_params["handle"]
         found = await self._row(viewer, handle)
         if isinstance(found, Response):
@@ -262,9 +359,9 @@ class Gallery:
         return _page(self._result_html(viewer, row, entry))
 
     async def confirm_delete(self, request: Request) -> Response:
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
         handle = request.path_params["handle"]
         found = await self._row(viewer, handle)
         if isinstance(found, Response):
@@ -275,14 +372,16 @@ class Gallery:
         what = "video" if entry.kind == "video" else "image"
         marker = PLAY_MARKER if entry.kind == "video" else ""
         preview = f'<div class="thumb"><img src="thumb" alt="">{marker}</div>'
+        whose = f" of {_e(found.user_id)}" if viewer.everyone else ""
         body = (
-            _header(f"Delete this {what}?", back=f"../{handle}", back_label="Back")
+            self.chrome(viewer)
+            + _header(f"Delete this {what}?", back=f"../{handle}", back_label="Back")
             + '<main><div class="notice confirm">'
             + preview
-            + f"<p>The {what} {handle} is deleted for good: its file is removed and its links stop working. "
-            "It stays listed in the gallery as deleted.</p>"
+            + f"<p>The {what} {handle}{whose} is deleted for good: its file is removed and its links stop "
+            "working. It stays listed in the gallery as deleted.</p>"
             + '<div class="actions">'
-            + f'<form method="post" action="delete">{self._form_field(viewer, handle)}'
+            + f'<form method="post" action="delete">{self.form_field(viewer, handle)}'
             + '<button class="danger solid" type="submit">Delete</button></form>'
             + f'<a class="button" href="../{handle}">Cancel</a></div></div></main>'
         )
@@ -297,9 +396,9 @@ class Gallery:
         return await self._serve(request, attachment=True)
 
     async def _serve(self, request: Request, *, attachment: bool) -> Response:
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
         entry = await self._entry(viewer, request.path_params["handle"])
         if isinstance(entry, Response):
             return entry
@@ -317,42 +416,25 @@ class Gallery:
         return ranged(request, file, media_type=entry.mime_type, headers=headers)
 
     async def thumb(self, request: Request) -> Response:
-        """A small copy of an image for the list, made on the server once and then kept in memory; for a video
-        its poster frame, or an icon when none can be taken."""
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
+        """A small copy of an image for the list; for a video its poster frame, or an icon when none can be
+        taken."""
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
         entry = await self._entry(viewer, request.path_params["handle"])
         if isinstance(entry, Response):
             return entry
-        if entry.kind == "video":
-            poster = await self._store.poster(entry)
-            if poster is None:
-                return Response(VIDEO_FALLBACK, media_type="image/svg+xml", headers=COMMON_HEADERS)
-            return Response(poster, media_type="image/jpeg", headers=THUMB_HEADERS)
-        cached = self._thumbs.get(entry.handle)
-        if cached is None:
-            try:
-                cached = await anyio.to_thread.run_sync(_thumbnail, entry, limiter=self._thumb_limiter)
-            except FileNotFoundError:
-                return _not_found()
-            except images.InvalidImageError:
-                logger.warning("result %s is not a readable image; no thumbnail", entry.handle)
-                return _not_found()
-            self._thumbs[entry.handle] = cached
-            while len(self._thumbs) > THUMB_CACHE_ENTRIES:
-                self._thumbs.popitem(last=False)
-        else:
-            self._thumbs.move_to_end(entry.handle)
-        data, mime_type = cached
-        return Response(data, media_type=mime_type, headers=THUMB_HEADERS)
+        return await self._thumbs.response(self._store, entry, self.thumb_headers)
 
     # --- actions ---------------------------------------------------------------------------------------
 
     async def pin(self, request: Request) -> Response:
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
+        refused = await self.refused_post(request)
+        if refused is not None:
+            return refused
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
         handle, action = request.path_params["handle"], request.path_params["action"]
         if action not in _ACTIONS:
             return _not_found()
@@ -369,9 +451,12 @@ class Gallery:
         return _see_other(f"../{handle}")
 
     async def delete(self, request: Request) -> Response:
-        viewer = self._viewer(request)
-        if viewer is None:
-            return _forbidden()
+        refused = await self.refused_post(request)
+        if refused is not None:
+            return refused
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
         handle = request.path_params["handle"]
         checked = await self._checked_form(request, viewer, handle)
         if checked is not None:
@@ -380,29 +465,22 @@ class Gallery:
             entry = await self._store.delete(viewer.owner, handle, by=viewer.user_id)
         except DatabaseUnavailable:
             return _unavailable()
-        self._thumbs.pop(handle, None)
+        self._thumbs.forget(handle)
         if entry is None:
             return _not_found()
         return _see_other("../")
 
     async def _checked_form(self, request: Request, viewer: Viewer, handle: str) -> Response | None:
-        """None when the form carries the right token for this link and result; else the refusal."""
+        """None when the form carries the right token for this viewer and result; else the refusal."""
         if not _HANDLE.fullmatch(handle):
             return _not_found()
-        body = await _form_body(request)
+        body = await form_body(request)
         value = (body or {}).get(FORM_FIELD, [""])[0]
-        if not value or not self._links.check_form_token(viewer.token, handle, value):
-            return _forbidden()
+        if not value or not self.form_ok(viewer, handle, value):
+            return self.form_refused(viewer)
         return None
 
     # --- lookups ---------------------------------------------------------------------------------------
-
-    def _viewer(self, request: Request) -> Viewer | None:
-        token = request.path_params["token"]
-        user_id = self._links.gallery_user(token)
-        if user_id is None:
-            return None
-        return Viewer(user_id=user_id, token=token, owner=user_id)
 
     async def _row(self, viewer: Viewer, handle: str) -> ResultRow | Response:
         if not _HANDLE.fullmatch(handle):
@@ -422,46 +500,12 @@ class Gallery:
 
     # --- HTML ------------------------------------------------------------------------------------------
 
-    def _form_field(self, viewer: Viewer, handle: str) -> str:
-        value = self._links.form_token(viewer.token, handle)
-        return f'<input type="hidden" name="{FORM_FIELD}" value="{_e(value)}">'
-
-    def _index_html(
-        self,
-        viewer: Viewer,
-        rows: list[ResultRow],
-        kind: str | None,
-        *,
-        newer: bool,
-        older: bool,
-    ) -> str:
+    def grid(self, viewer: Viewer, rows: list[ResultRow]) -> str:
+        """The results as a grid of cards, or a line that says there are none."""
+        if not rows:
+            return '<p class="empty">No results here yet.</p>'
         now = self._clock()
-        filters = "".join(
-            f'<a href="./{_query(kind=value)}"{" aria-current=page" if kind == value else ""}>{label}</a>'
-            for value, label in ((None, "All"), ("image", "Images"), ("video", "Videos"))
-        )
-        header = (
-            '<header><div class="bar"><h1>Your results</h1>'
-            f'<nav class="filters" aria-label="Kind">{filters}</nav></div></header>'
-        )
-        if rows:
-            content = '<ul class="grid">' + "".join(self._card(viewer, row, now) for row in rows) + "</ul>"
-        else:
-            content = '<p class="empty">No results here yet.</p>'
-        pager = ""
-        if newer or older:
-            newer_link = (
-                f'<a class="button" href="./{_query(kind=kind, after=rows[0].handle)}">Newer</a>'
-                if newer
-                else "<span></span>"
-            )
-            older_link = (
-                f'<a class="button" href="./{_query(kind=kind, before=rows[-1].handle)}">Older</a>'
-                if older
-                else "<span></span>"
-            )
-            pager = f'<nav class="pager" aria-label="Pages">{newer_link}{older_link}</nav>'
-        return _document("Your results", header + f"<main>{content}{pager}</main>")
+        return '<ul class="grid">' + "".join(self._card(viewer, row, now) for row in rows) + "</ul>"
 
     def _card(self, viewer: Viewer, row: ResultRow, now: float) -> str:
         entry = None if row.lapsed(now) else self._store.owned(viewer.owner, row.handle)
@@ -490,24 +534,33 @@ class Gallery:
             fate = f"Expires {_when(row.expires_at)}"
         else:
             fate = f"Expired {_when(row.expired_at or row.expires_at)}"
+        whose = ""
+        if viewer.everyone:
+            caller = f" via {_e(row.caller)}" if row.caller else ""
+            whose = (
+                f'<p class="small who">{_e(row.user_id)}{caller}</p>'
+                f'<p class="small">{_e(row.tool or "unknown tool")}</p>'
+            )
         inner = (
             f'{picture}<div class="meta">'
             + (f'<p class="badges">{"".join(badges)}</p>' if badges else "")
             + (f'<p class="prompt">{_e(prompt)}</p>' if prompt else "")
+            + whose
             + f'<p class="small">{_e(row.model)}</p><p class="small">Created {_when(row.created_at)}</p>'
             + f'<p class="small">{fate}</p></div>'
         )
-        if row.deleted:
+        if row.deleted and not viewer.everyone:
             return f'<li class="card">{inner}</li>'
         return f'<li class="card"><a href="{row.handle}">{inner}</a></li>'
 
     def _result_html(self, viewer: Viewer, row: ResultRow, entry: StoredMedia | None) -> str:
         what = "Video" if row.kind == "video" else "Image"
         if row.deleted:
-            media = f'<div class="media gone">Deleted {_when(row.expired_at)}. The file is gone.</div>'
+            deleted = _when(row.expired_at)
+            media = f'<div class="media gone"><span>Deleted {deleted}. The file is gone.</span></div>'
         elif entry is None:
             expired = _when(row.expired_at or row.expires_at)
-            media = f'<div class="media gone">Expired {expired}. The file is gone.</div>'
+            media = f'<div class="media gone"><span>Expired {expired}. The file is gone.</span></div>'
         elif row.kind == "video":
             media = (
                 f'<div class="media"><video src="{row.handle}/file" controls playsinline preload="metadata">'
@@ -523,7 +576,7 @@ class Gallery:
             actions = (
                 '<div class="actions">'
                 f'<a class="button primary" href="{row.handle}/download">Download</a>'
-                f'<form method="post" action="{row.handle}/{action}">{self._form_field(viewer, row.handle)}'
+                f'<form method="post" action="{row.handle}/{action}">{self.form_field(viewer, row.handle)}'
                 f'<button type="submit">{label}</button></form>'
                 f'<a class="button danger" href="{row.handle}/delete">Delete</a></div>'
             )
@@ -535,9 +588,18 @@ class Gallery:
         ]
         if row.cost is not None:
             details.append(("Cost", _e(_cost(row.cost))))
+        if viewer.everyone:
+            details.append(("User", _e(row.user_id)))
+            details.append(("Caller", _e(row.caller) if row.caller else "(not recorded)"))
+            details.append(("Tool", _e(row.tool) if row.tool else "(not recorded)"))
+            if row.chat_id:
+                details.append(("Chat", _e(row.chat_id)))
         details.append(("Created", _when(row.created_at)))
         if row.deleted:
-            details.append(("Deleted", _when(row.expired_at)))
+            deleted = _when(row.expired_at)
+            if viewer.everyone and row.deleted_by:
+                deleted += f" by {_e(row.deleted_by)}"
+            details.append(("Deleted", deleted))
         elif entry is None:
             details.append(("Expired", _when(row.expired_at or row.expires_at)))
         elif entry.pinned:
@@ -547,10 +609,99 @@ class Gallery:
         details.append(("Handle", row.handle))
         info = "<dl>" + "".join(f"<dt>{name}</dt><dd>{value}</dd>" for name, value in details) + "</dl>"
         body = (
-            _header(f"{what} {row.handle}", back="./", back_label="All results")
+            self.chrome(viewer)
+            + _header(f"{what} {row.handle}", back="./", back_label="All results")
             + f"<main>{media}{actions}{info}</main>"
         )
         return _document(f"{what} {row.handle}", body)
+
+
+class Gallery(ResultPages):
+    """One user's results, behind the personal signed link in the address."""
+
+    def __init__(
+        self,
+        store: MediaStore,
+        links: LinkSigner,
+        *,
+        thumbs: Thumbnails | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        super().__init__(store, thumbs=thumbs, clock=clock)
+        self._links = links
+
+    def routes(self) -> list[Route]:
+        base = GALLERY_PATH + "/{token}"
+        return [
+            Route(base, self.without_slash, methods=["GET"]),
+            Route(base + "/", self.index, methods=["GET"]),
+            *self.result_routes(base),
+            # Anything else under the gallery, also another method, is answered here as a page.
+            Route(GALLERY_PATH + "/{rest:path}", self.unknown, methods=_EVERY_METHOD),
+        ]
+
+    async def viewer(self, request: Request) -> Viewer | Response:
+        token = request.path_params["token"]
+        user_id = self._links.gallery_user(token)
+        if user_id is None:
+            return _forbidden()
+        return Viewer(user_id=user_id, token=token, owner=user_id)
+
+    def form_field(self, viewer: Viewer, handle: str) -> str:
+        value = self._links.form_token(viewer.token, handle)
+        return f'<input type="hidden" name="{FORM_FIELD}" value="{_e(value)}">'
+
+    def form_ok(self, viewer: Viewer, handle: str, value: str) -> bool:
+        return self._links.check_form_token(viewer.token, handle, value)
+
+    async def unknown(self, request: Request) -> Response:
+        return _not_found()
+
+    async def without_slash(self, request: Request) -> Response:
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
+        return _see_other(request.path_params["token"] + "/")
+
+    async def index(self, request: Request) -> Response:
+        viewer = await self.viewer(request)
+        if isinstance(viewer, Response):
+            return viewer
+        params = request.query_params
+        kind = _kind_or_none(params.get("kind"))
+        before = _handle_or_none(params.get("before"))
+        after = None if before else _handle_or_none(params.get("after"))
+        try:
+            rows = await self._store.find(
+                viewer.owner, kind=kind, limit=PAGE_SIZE + 1, before=before, after=after
+            )
+        except DatabaseUnavailable:
+            return _unavailable()
+        rows, newer, older = page_of(rows, before=before, after=after)
+        return _page(self._index_html(viewer, rows, kind, newer=newer, older=older))
+
+    def _index_html(
+        self,
+        viewer: Viewer,
+        rows: list[ResultRow],
+        kind: str | None,
+        *,
+        newer: bool,
+        older: bool,
+    ) -> str:
+        filters = "".join(
+            f'<a href="./{_query(kind=value)}"{" aria-current=page" if kind == value else ""}>{label}</a>'
+            for value, label in ((None, "All"), ("image", "Images"), ("video", "Videos"))
+        )
+        header = (
+            '<header><div class="bar"><h1>Your results</h1>'
+            f'<nav class="filters" aria-label="Kind">{filters}</nav></div></header>'
+        )
+        pager = pager_html(
+            newer=_query(kind=kind, after=rows[0].handle) if newer else None,
+            older=_query(kind=kind, before=rows[-1].handle) if older else None,
+        )
+        return _document("Your results", header + f"<main>{self.grid(viewer, rows)}{pager}</main>")
 
 
 # --- helpers ---------------------------------------------------------------------------------------------
@@ -562,7 +713,30 @@ def _thumbnail(entry: StoredMedia) -> tuple[bytes, str]:
     return (data, entry.mime_type) if small is None else (small.data, small.mime_type)
 
 
-async def _form_body(request: Request) -> dict[str, list[str]] | None:
+def page_of[T](rows: list[T], *, before: object, after: object) -> tuple[list[T], bool, bool]:
+    """One page of a list fetched with PAGE_SIZE + 1 rows: the rows, and whether there are newer and older
+    ones. `after` (the page before) fetches oldest first; the rows come back newest first either way."""
+    if after:
+        newer, older = len(rows) > PAGE_SIZE, True
+        rows = rows[-PAGE_SIZE:]
+    else:
+        newer, older = before is not None, len(rows) > PAGE_SIZE
+        rows = rows[:PAGE_SIZE]
+    if not rows:
+        newer = older = False
+    return rows, newer, older
+
+
+def pager_html(*, newer: str | None, older: str | None) -> str:
+    """The links to the newer and the older page (their queries), when there are such pages."""
+    if newer is None and older is None:
+        return ""
+    newer_link = f'<a class="button" href="./{_e(newer)}">Newer</a>' if newer is not None else "<span></span>"
+    older_link = f'<a class="button" href="./{_e(older)}">Older</a>' if older is not None else "<span></span>"
+    return f'<nav class="pager" aria-label="Pages">{newer_link}{older_link}</nav>'
+
+
+async def form_body(request: Request) -> dict[str, list[str]] | None:
     """The fields of an urlencoded form body, or None when it is too large or not a form."""
     if request.headers.get("content-type", "").split(";")[0].strip() != "application/x-www-form-urlencoded":
         return None
