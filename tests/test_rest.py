@@ -221,19 +221,21 @@ def test_a_missing_or_unknown_token_is_refused(rest, authorization):
 
 
 @pytest.mark.parametrize(
-    ("jwt", "reason"),
+    ("mint", "reason"),
     [
-        (forwarded_jwt(ALICE_ID, expires_in=-5), "expired"),
-        (forwarded_jwt(ALICE_ID, secret="another-secret-of-another-server"), "invalid"),
-        (forwarded_jwt(ALICE_ID, expires_in=None), "invalid"),
-        (forwarded_jwt(ALICE_ID, algorithm="none"), "invalid"),
-        (forwarded_jwt(ALICE_ID, sub="", id=""), "no valid user"),
-        (forwarded_jwt(ALICE_ID, role="pending"), "not active"),
-        ("not.a.jwt", "invalid"),
+        # Minted when the test runs: one minted at collection could expire before a long run reaches it.
+        (lambda: forwarded_jwt(ALICE_ID, expires_in=-5), "expired"),
+        (lambda: forwarded_jwt(ALICE_ID, secret="another-secret-of-another-server"), "invalid"),
+        (lambda: forwarded_jwt(ALICE_ID, expires_in=None), "invalid"),
+        (lambda: forwarded_jwt(ALICE_ID, algorithm="none"), "invalid"),
+        (lambda: forwarded_jwt(ALICE_ID, sub="", id=""), "no valid user"),
+        (lambda: forwarded_jwt(ALICE_ID, role="pending"), "not active"),
+        (lambda: "not.a.jwt", "invalid"),
     ],
 )
-def test_an_invalid_forwarded_jwt_is_refused(rest, jwt, reason):
+def test_an_invalid_forwarded_jwt_is_refused(rest, mint, reason):
     started, client = rest
+    jwt = mint()
     for token in (SERVICE_TOKEN, ADMIN_TOKEN):
         response = client(token, jwt=jwt).call("list_results")
         assert response.status_code == 401
