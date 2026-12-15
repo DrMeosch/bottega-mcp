@@ -184,19 +184,18 @@ class MediaStore:
         self._index(entry)
         return entry
 
-    def make_room(self, size: int) -> bool:
+    def make_room(self, size: int) -> int:
         """Delete the oldest results until the volume has room for a file of `size` bytes, to write it.
 
-        False only when there was nothing left to delete and it still does not fit.
+        Returns how many results were deleted.
         """
+        before = len(self._entries)
         self.expire()
         shortfall = size + WRITE_MARGIN_BYTES - shutil.disk_usage(self._dir).free
-        deleted = False
         while shortfall > 0 and self._entries:
             shortfall -= self._entries[next(iter(self._entries))].size
             self._evict_oldest("the volume has no room for a new result")
-            deleted = True
-        return shortfall <= 0 or deleted
+        return before - len(self._entries)
 
     def _keep_reserve(self) -> None:
         """Delete the oldest results to bring free space (it already counts the new file) up to the reserve.

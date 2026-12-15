@@ -201,7 +201,7 @@ even if they have not expired; a warning naming each one is logged. A new result
 cannot be restored even by deleting every kept result, the result is kept and a warning is logged. To write a
 result, the server first deletes the oldest results only as far as the volume needs room for it (an image
 before it is written; a video before the download when the gateway reports its length, and otherwise when
-the disk fills up, after which the download is fetched again, never generated again). A result is refused
+the disk fills up while it is written, one result at a time, and the download goes on from the chunk that failed). A result is refused
 only when nothing more can be deleted and it still cannot be written. `0` turns the reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit cap to
 match the disk.
 

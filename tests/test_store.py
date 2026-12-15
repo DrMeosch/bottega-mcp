@@ -224,7 +224,7 @@ def test_make_room_deletes_the_oldest_results_only_as_far_as_needed(directory, m
     store = new_store(directory, max_bytes=0)
     first, second = put(store, ALICE, 5000), put(store, ALICE, 5000)
     stub_free(monkeypatch, store, lambda s: 10_000)
-    assert store.make_room(10_000) is True
+    assert store.make_room(10_000) == 1
     assert store.get(ALICE, first.handle) is None
     assert store.get(ALICE, second.handle) == second
 
@@ -233,17 +233,17 @@ def test_make_room_deletes_nothing_when_the_file_fits(directory, monkeypatch):
     store = new_store(directory, max_bytes=0)
     kept = put(store, ALICE, 5000)
     stub_free(monkeypatch, store, lambda s: 1_000_000)
-    assert store.make_room(10_000) is True
+    assert store.make_room(10_000) == 0
     assert store.get(ALICE, kept.handle) == kept
 
 
-def test_make_room_reports_failure_only_when_there_was_nothing_to_delete(directory, monkeypatch):
+def test_make_room_deletes_everything_and_then_reports_nothing_left(directory, monkeypatch):
     store = new_store(directory, max_bytes=0)
     put(store, ALICE, 5000)
     stub_free(monkeypatch, store, lambda s: 0)
-    assert store.make_room(1_000_000) is True
+    assert store.make_room(1_000_000) == 1
     assert len(store) == 0
-    assert store.make_room(1_000_000) is False
+    assert store.make_room(1_000_000) == 0
 
 
 def test_free_space_reserve_of_zero_is_off(directory, monkeypatch):

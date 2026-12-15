@@ -281,7 +281,7 @@ class FullDisk:
             async def write(self, chunk: bytes) -> None:
                 if disk.free() < len(chunk):
                     raise OSError(errno.ENOSPC, "No space left on device")
-                await self.file.write(chunk)
+                return await self.file.write(chunk)
 
         async def guarded_open(path, mode="r", *args, **kwargs):
             return Guard(await real_open(path, mode, *args, **kwargs))
@@ -336,31 +336,53 @@ def test_an_image_that_does_not_fit_deletes_only_the_oldest_results_it_needs(sta
     assert set(files(stack)) == {second.handle, third.handle}
 
 
-def test_a_video_much_larger_than_the_free_space_is_kept_by_deleting_old_results(stack, monkeypatch):
+def test_a_video_much_larger_than_the_free_space_deletes_only_the_old_results_it_needs(stack, monkeypatch):
     stack.start(public_url=PUBLIC_URL)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=3 * MIB, chunked=True)
     alice = stack.client(ALICE_TOKEN)
-    for n in range(4):
-        alice.call("generate_video", prompt=str(n))
+    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(4)]
     used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
     FullDisk(stack, monkeypatch, used + MIB)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=9 * MIB, chunked=True)
     result = alice.call("generate_video", prompt="big")
     assert not result.is_error, result.text
-    assert video_handle(result) in files(stack)
+    assert set(files(stack)) == {old[3], video_handle(result)}
 
 
-def test_a_video_far_larger_than_the_free_space_keeps_what_it_does_not_need_deleted(stack, monkeypatch):
+def test_a_video_far_larger_than_the_free_space_deletes_only_the_old_results_it_needs(stack, monkeypatch):
     stack.start(public_url=PUBLIC_URL)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=2 * MIB, chunked=True)
     alice = stack.client(ALICE_TOKEN)
-    old = {video_handle(alice.call("generate_video", prompt=str(n))) for n in range(12)}
+    old = [video_handle(alice.call("generate_video", prompt=str(n))) for n in range(12)]
     used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
     FullDisk(stack, monkeypatch, used + MIB // 2)
     stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=10 * MIB, chunked=True)
     result = alice.call("generate_video", prompt="big")
     assert not result.is_error, result.text
-    kept = set(files(stack))
-    assert video_handle(result) in kept
-    assert kept & old
-    assert len(kept & old) < len(old)
+    assert set(files(stack)) == {*old[5:], video_handle(result)}
+
+
+def test_a_full_disk_in_the_middle_of_a_video_download_does_not_download_it_again(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=2 * MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    alice.call("generate_video", prompt="old")
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    FullDisk(stack, monkeypatch, used + MIB)
+    before = len(stack.gateway.video_calls("content"))
+    result = alice.call("generate_video", prompt="new")
+    assert not result.is_error, result.text
+    assert len(stack.gateway.video_calls("content")) - before == 1
+    assert len(stack.gateway.video_calls("create")) == 2
+
+
+def test_the_video_kept_after_a_full_disk_in_the_middle_is_complete(stack, monkeypatch):
+    stack.start(public_url=PUBLIC_URL)
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=2 * MIB, chunked=True)
+    alice = stack.client(ALICE_TOKEN)
+    alice.call("generate_video", prompt="old")
+    used = sum(path.stat().st_size for path in stack.store_dir.iterdir())
+    FullDisk(stack, monkeypatch, used + MIB)
+    result = alice.call("generate_video", prompt="new")
+    assert not result.is_error, result.text
+    assert files(stack)[video_handle(result)] == mp4(2 * MIB, "video-default")
