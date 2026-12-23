@@ -34,7 +34,7 @@ from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import Metrics
 from .openwebui import AuthError, OpenWebUI
 from .rest import CHAT_ID_HEADER, RestApi
-from .service import Caller, LinkSigner, MediaService
+from .service import Caller, GalleryGenerations, LinkSigner, MediaService
 from .serving import ranged
 from .stats import Statistics
 from .store import MediaStore
@@ -110,13 +110,19 @@ def create_app(settings: Settings) -> Starlette:
     )
     links = None
     gallery = None
+    generations = GalleryGenerations(db)
     # The thumbnails the gallery and the admin pages show, made once for both.
     thumbs = Thumbnails()
     # A key that outlives the process, so that links and forms keep working after a restart.
     key = settings.link_signing_key.encode() if settings.link_signing_key else None
     if settings.public_url:
         key = key or store.link_key()
-        links = LinkSigner(settings.public_url, key, gallery_seconds=settings.gallery_link_days * 86400)
+        links = LinkSigner(
+            settings.public_url,
+            key,
+            gallery_seconds=settings.gallery_link_days * 86400,
+            generations=generations,
+        )
         gallery = Gallery(store, links, thumbs=thumbs)
     service = MediaService(
         settings,
@@ -124,6 +130,7 @@ def create_app(settings: Settings) -> Starlette:
         openwebui=openwebui,
         gateway=gateway,
         links=links,
+        generations=generations,
     )
 
     if not settings.public_url and settings.makes_videos:
@@ -283,6 +290,7 @@ def create_app(settings: Settings) -> Starlette:
         await db.open()
         try:
             await store.load()
+            await generations.load()
             if admin is not None:
                 # The sessions of an earlier username or password hash end at once.
                 await admin.account.purge()

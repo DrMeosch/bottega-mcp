@@ -710,15 +710,26 @@ def build_registry(
         return item
 
     if service.links is not None:
-        signer = service.links
 
-        @tools.tool(title="Gallery link", description=GALLERY_LINK_DESCRIPTION, read_only=True)
-        async def gallery_link(caller: Caller) -> Answer:
-            url, expires = signer.gallery_url(caller.user_id, fresh=True)
+        @tools.tool(title="Gallery link", description=GALLERY_LINK_DESCRIPTION, destructive=True)
+        async def gallery_link(
+            caller: Caller,
+            end_earlier_links: Annotated[
+                bool,
+                Field(
+                    description="true: every gallery link the user got before stops working. Only when the user "
+                    "asks for that, for example because a link got into the wrong hands"
+                ),
+            ] = False,
+        ) -> Answer:
+            url, expires = await _database(
+                service.gallery_link(caller.user_id, end_earlier=end_earlier_links)
+            )
+            earlier = "no longer work" if end_earlier_links else "keep working until they expire"
             return _text_answer(
                 f"Gallery link for the user (all their results from every chat), valid until {iso(expires)}: "
-                f"{url} It is personal: anyone with it sees the user's results. Earlier gallery links keep "
-                "working until they expire.",
+                f"{url} It is personal: anyone with it sees the user's results. Earlier gallery links "
+                f"{earlier}.",
                 data={"gallery": url, "expires_at": iso(expires)},
             )
 

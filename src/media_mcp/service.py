@@ -23,7 +23,7 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 
 from . import images
 from .config import Settings
-from .db import DatabaseUnavailable
+from .db import Database, DatabaseUnavailable
 from .errors import Kind, ToolFailure, kind_named, kind_of
 from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Trouble, Video
 from .jobs import INPUT_ROLE, Done, GatewayStart, Job, JobFailed, Progress, Work
@@ -255,8 +255,8 @@ class LinkSigner:
     for the other.
 
     A gallery token is `<user id, base64url>.<expiry, Unix seconds>.<HMAC-SHA256, base64url>`. It names one
-    user and needs no state on the server: it works until its expiry, also after a restart, as long as the
-    key is kept.
+    user and works until its expiry, also after a restart, as long as the key is kept, unless the user ended
+    all earlier links: `generations` says how often each user did (kept by `GalleryGenerations`).
     """
 
     def __init__(
@@ -265,8 +265,10 @@ class LinkSigner:
         secret: bytes,
         *,
         gallery_seconds: float = GALLERY_LINK_SECONDS,
+        generations: Mapping[str, int] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
+        self._generations: Mapping[str, int] = {} if generations is None else generations
         self._public_url = public_url.rstrip("/")
         self._secret = secret
         self._gallery_seconds = max(2, int(gallery_seconds))
@@ -335,8 +337,47 @@ class LinkSigner:
         return (int(self._clock()) // half + 2) * half
 
     def _gallery_mac(self, user_id: str, expires: int) -> str:
-        message = f"gallery\0{user_id}\0{expires}".encode()
-        return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
+        message = f"gallery\0{user_id}\0{expires}"
+        if generation := self._generations.get(user_id, 0):
+            message += f"\0{generation}"
+        return _base64url(hmac.new(self._secret, message.encode(), hashlib.sha256).digest())
+
+
+class GalleryGenerations(Mapping[str, int]):
+    """How often each user has ended all their earlier gallery links: the table `gallery_generation`, held in
+    memory too (one server works on a database at a time)."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+        self._generations: dict[str, int] = {}
+
+    def __getitem__(self, user_id: str) -> int:
+        return self._generations[user_id]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._generations)
+
+    def __len__(self) -> int:
+        return len(self._generations)
+
+    async def load(self) -> None:
+        async with self._db.connection() as connection:
+            cursor = await connection.execute("SELECT user_id, generation FROM gallery_generation")
+            self._generations = dict(await cursor.fetchall())
+
+    async def end_links(self, user_id: str) -> None:
+        """End every gallery link of the user made until now. DatabaseUnavailable when that cannot be written,
+        and then nothing changed."""
+        async with self._db.connection() as connection:
+            cursor = await connection.execute(
+                "INSERT INTO gallery_generation (user_id, generation, changed_at) VALUES (%s, 1, now()) "
+                "ON CONFLICT (user_id) DO UPDATE SET generation = gallery_generation.generation + 1, "
+                "changed_at = now() RETURNING generation",
+                (user_id,),
+            )
+            row = await cursor.fetchone()
+        if row is not None:
+            self._generations[user_id] = row[0]
 
 
 def _same(expected: str, given: str) -> bool:
@@ -448,12 +489,14 @@ class MediaService:
         openwebui: OpenWebUI,
         gateway: Gateway,
         links: LinkSigner | None = None,
+        generations: GalleryGenerations | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._openwebui = openwebui
         self._gateway = gateway
         self._links = links
+        self._generations = generations
 
     @property
     def store(self) -> MediaStore:
@@ -462,6 +505,15 @@ class MediaService:
     @property
     def links(self) -> LinkSigner | None:
         return self._links
+
+    async def gallery_link(self, user_id: str, *, end_earlier: bool = False) -> tuple[str, float]:
+        """A new gallery link of the user and its expiry; with `end_earlier`, all links made before stop
+        working. DatabaseUnavailable when that cannot be written."""
+        if self._links is None:
+            raise ToolFailure("The gallery is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
+        if end_earlier and self._generations is not None:
+            await self._generations.end_links(user_id)
+        return self._links.gallery_url(user_id, fresh=True)
 
     async def generate(
         self,

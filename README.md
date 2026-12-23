@@ -125,7 +125,7 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 | `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
-| `gallery_link()` | A link to the caller's gallery, for a user who asks for it (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
+| `gallery_link(end_earlier_links?)` | A link to the caller's gallery, for a user who asks for it. With `end_earlier_links: true`, every link the user got before stops working (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
 admin client token of the REST routes reaches every user's, or one user's with `user` (see "Client tokens
@@ -229,7 +229,8 @@ key (`MEDIA_MCP_LINK_SIGNING_KEY` or the key kept in the store directory). It is
 `MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Only the tool `gallery_link` gives one, when the user asks for it:
 no other answer carries it, so that it is not sent to the chat model with every turn and is not in a chat
 that the user shares. Earlier links keep working until they expire, also across a restart or a new container
-on the same database and volume; changing the signing key ends them all. An expired or altered link shows a
+on the same database and volume; `gallery_link` with `end_earlier_links: true` ends all of the user's at once,
+and changing the signing key ends everyone's. An expired or altered link shows a
 short page saying the link does not work (HTTP 403); ask the chat model for a new one. **A gallery link is personal**: whoever has it sees, downloads, pins and deletes
 that user's results (and only theirs) until it expires, so do not share or forward it.
 
@@ -688,7 +689,7 @@ own numbered migrations that are not applied yet (each in one transaction, recor
 `schema_migrations`), and releases the lock; only then is it ready. Without `MEDIA_MCP_DATABASE_URL`, or
 when the database cannot be reached or migrated, it refuses to start with a one-line message. Its tables
 are `result` (one row per result), `job` (one row per tool call), `unkept_spend` (what calls without a result
-cost) and `admin_session`. Back the database up like any other.
+cost), `gallery_generation` (who ended their earlier gallery links) and `admin_session`. Back the database up like any other.
 
 While the database is away at runtime, tool calls fail with a clear message, `/readyz` answers 503, and the
 pool reconnects by itself once the database is back. A result made while it was away is kept: its record
@@ -842,7 +843,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   model, which sees them, passes them on to the user.
 - **Gallery links are personal bearer links.** Anyone with a user's gallery link can see, download, pin
   and delete that user's results, and no one else's, until the link expires (`MEDIA_MCP_GALLERY_LINK_DAYS`).
-  Tell users not to share them. A link cannot be revoked on its own before it expires; changing
+  Tell users not to share them. A user whose link got into the wrong hands ends all of their earlier links by
+  asking the chat model for it (`gallery_link` with `end_earlier_links`); changing
   `MEDIA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
 - **The admin account sees everything.** Its pages show, download, pin and delete every user's results,
   cancel and delete every user's jobs, and show every prompt. Its studio runs every media tool, so it

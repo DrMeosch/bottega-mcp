@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import html
 import io
 import itertools
@@ -20,6 +21,7 @@ import psycopg
 import pytest
 from PIL import Image
 
+from media_mcp import db as database
 from media_mcp import gallery
 from media_mcp.service import LinkSigner
 from media_mcp.store import PinUsage, pin_refusal
@@ -891,3 +893,47 @@ def test_the_stub_streams_a_large_video_with_byte_ranges(stack):
     tail = get(started, path + video + "/file", headers={"Range": f"bytes={size - 1000}-"})
     assert tail.status_code == 206
     assert tail.content == mp4_part(size, "video-default", size - 1000, size)
+
+
+# --- ending the earlier links -------------------------------------------------------------------------------
+
+
+def test_a_user_ends_all_their_earlier_links_and_nobody_elses(started, alice, bob):
+    image = ok(alice.call("generate_image", prompt="a lighthouse"))
+    old, bobs = gallery_path(alice), gallery_path(bob)
+    old_page = get(started, old + image.handle)
+    download = listed(alice)["results"][0]["link"].removeprefix(PUBLIC_URL)
+    answer = ok(alice.call("gallery_link", end_earlier_links=True))
+    assert "Earlier gallery links no longer work." in answer.text
+    new = GALLERY_LINK.search(answer.text).group(1)  # type: ignore[union-attr]
+    assert get(started, old).status_code == 403
+    # nor does a form of a page that was open
+    old_form = {"form": form(old_page, f"{image.handle}/pin")}
+    assert post(started, f"{old}{image.handle}/pin", old_form).status_code == 403
+    for path in (new, bobs, download):
+        assert get(started, path).status_code == 200
+    # also after a restart, and again
+    started.stop()
+    started.start(public_url=PUBLIC_URL)
+    assert get(started, old).status_code == 403
+    assert get(started, new).status_code == 200
+    ok(connect(started, ALICE_TOKEN).call("gallery_link", end_earlier_links=True))
+    assert get(started, new).status_code == 403
+
+
+def test_a_link_from_before_the_generations_is_signed_as_it_was():
+    expires = int(time.time()) + DAY
+    mac = hmac.new(KEY, f"gallery\0{ALICE_ID}\0{expires}".encode(), hashlib.sha256).digest()
+    token = LinkSigner(PUBLIC_URL, KEY).gallery_token(ALICE_ID, expires)
+    assert token.split(".")[2] == base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+
+
+def test_links_are_not_ended_while_the_database_is_away(stack, proxy, monkeypatch):
+    monkeypatch.setattr(database, "POOL_TIMEOUT_SECONDS", 0.5)
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    path = gallery_path(alice)
+    proxy.cut()
+    assert alice.call("gallery_link", end_earlier_links=True).is_error
+    # the page needs the database, but the link is still good (403 when it is not)
+    assert get(started, path).status_code == 503
