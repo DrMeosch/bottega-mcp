@@ -145,13 +145,13 @@ reported it cost (null when it did not say), whether it is pinned, and a link wh
 Expired and deleted results stay listed, without a link. Pass `before` (the last handle of a page) for \
 the next page."""
 
-GALLERY_LINK_DESCRIPTION = """Get a fresh link to the user's personal gallery of results.
+GALLERY_LINK_DESCRIPTION = """Get a link to the user's personal gallery of results.
 
-The gallery is a web page with all of the user's images and videos from every chat, newest first, \
-where the user can watch, download, pin and delete them, also when the chat is not available. Use this \
-when the user asks for their gallery, for all their results, or says their gallery link expired. Give \
-the link to the user as a markdown link. It is personal: whoever has it sees and can delete the \
-user's results, so it should not be shared."""
+The gallery is a web page with all of the user's images and videos from every chat, newest first, where \
+the user can watch, download, pin and delete them, also when the chat is not available. Use this only when \
+the user asks for their gallery, for all their results, or says their gallery link expired; no other \
+answer carries the link. Give it to the user as a markdown link. It is personal: whoever has it sees and \
+can delete the user's results, so it should not be shared."""
 
 PIN_DESCRIPTION = """Pin a result so that it is kept until it is unpinned or deleted.
 
@@ -599,10 +599,7 @@ def build_registry(
         if not job.finished:
             return _text_answer(f"{status} Check again in a minute.", job=info)
         if job.state == "succeeded" and job.result_handle:
-            own = caller.user is not None and caller.user.id == job.user_id
-            rendered = await service.render(
-                job.user_id, job.tool, Done(job.result_handle, job.result_note), gallery=own
-            )
+            rendered = await service.render(job.user_id, job.tool, Done(job.result_handle, job.result_note))
             return _result_answer([TextContent(type="text", text=status), *rendered.content], rendered, info)
         if job.state == "cancelled":
             return _text_answer(status, job=info)
@@ -687,9 +684,6 @@ def build_registry(
             "results": items,
             "next_before": items[-1]["handle"] if len(items) == limit else None,
         }
-        links = service.links
-        if links is not None and caller.user is not None and owner == caller.user.id:
-            page["gallery"] = links.gallery_url(caller.user.id)[0]
         return _data_answer(page)
 
     def result_item(row: ResultRow, *, with_user: bool) -> dict[str, Any]:
@@ -738,7 +732,7 @@ def build_registry(
         if entry is None:
             raise _no_result(handle)
         return _text_answer(
-            f"Pinned {handle}: it is kept until it is unpinned or deleted." + _gallery_field(caller, entry),
+            f"Pinned {handle}: it is kept until it is unpinned or deleted.",
             data={"handle": handle, "pinned": True},
         )
 
@@ -753,15 +747,9 @@ def build_registry(
         else:
             when = f"It expires at {iso(entry.expires_at)}."
         return _text_answer(
-            f"Unpinned {handle}. {when}" + _gallery_field(caller, entry),
+            f"Unpinned {handle}. {when}",
             data={"handle": handle, "pinned": False, "expires_at": iso(entry.expires_at)},
         )
-
-    def _gallery_field(caller: Caller, entry: StoredMedia) -> str:
-        """The gallery link of the result's owner, only for a call that acts for that user."""
-        if caller.user is None or caller.user.id != entry.scope.user_id:
-            return ""
-        return service.gallery_field(caller.user.id)
 
     return tools
 

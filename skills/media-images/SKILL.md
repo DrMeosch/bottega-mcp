@@ -57,7 +57,7 @@ Edited image img_8d01e47a2c with model-b (fallback after model-a failed: HTTP 40
 
 - The handle names the new image: use it (or `last`) for later edits. The user already sees the image; do not repeat it as a markdown image.
 - The model that answered is named. A note in parentheses means the first model failed and the fallback model made the image; the result is still good to use, so do not call again because of it.
-- When the line ends with "Gallery of all your results:" and a link, that is the user's personal gallery of every result; give it when they ask for their images. To keep an image past its expiry, use `pin_result` (the `media-jobs` skill).
+- To keep an image past its expiry, use `pin_result`; when the user asks for all their images, use `gallery_link` (both in the `media-jobs` skill).
 - A large result is shown as a smaller preview, and the line says so: "Showing a 1024x576 preview of the 2048x1152 image; edits use the full image." Handles and edits always use the full image. When the line goes on with "Full image:" and a link, that link is a signed download of the full image that expires with the result: give it to the user, copied exactly, when they want the full resolution or a download.
 
 ## Errors

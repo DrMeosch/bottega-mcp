@@ -224,8 +224,7 @@ PLAY_MARKER = (
 
 FORBIDDEN = (
     "This gallery link does not work",
-    "It may have expired. Ask the assistant in the chat for a new gallery link "
-    "(any answer that names a result carries one).",
+    "It may have expired. Ask the assistant in the chat for a new link to your gallery.",
 )
 
 

@@ -160,9 +160,6 @@ def test_an_admin_sees_and_manages_every_users_results_and_jobs(rest):
 
     checked = admin.ok("check_job", job_id=bob_job, wait_seconds=0)
     assert checked["result"]["handle"] == bob_handle
-    assert "/images/gallery/" not in text_of(checked)
-    own_check = bob.ok("check_job", job_id=bob_job, wait_seconds=0)
-    assert REST_SETTINGS["public_url"] + "/images/gallery/" in text_of(own_check)
     deleted = admin.ok("delete_jobs", job_ids=[bob_job])
     assert deleted["data"] == {"deleted": [bob_job], "kept": []}
     assert bob.ok("list_jobs")["data"]["jobs"] == []
@@ -203,18 +200,13 @@ def test_pins_over_rest_reach_only_the_callers_own_results_except_for_an_admin(r
 
     pinned = alice.ok("pin_result", handle=handle)
     assert pinned["data"] == {"handle": handle, "pinned": True}
-    gallery = alice.ok("list_results")["data"]["gallery"]
-    assert gallery.startswith(REST_SETTINGS["public_url"] + "/images/gallery/")
-    assert gallery in text_of(pinned)
     [item] = alice.ok("list_results")["data"]["results"]
     assert item["pinned"] is True
 
-    # An admin acts on any user's result, and gets no gallery link of a user it does not act for.
+    # An admin acts on any user's result.
     admin = client(ADMIN_TOKEN)
     unpinned = admin.ok("unpin_result", handle=handle)
     assert unpinned["data"]["pinned"] is False
-    assert "/images/gallery/" not in text_of(unpinned)
-    assert "gallery" not in admin.ok("list_results")["data"]
     [item] = alice.ok("list_results")["data"]["results"]
     assert item["pinned"] is False
     assert rows(started.database_url, "SELECT pinned_at, pinned_by FROM result") == [(None, None)]

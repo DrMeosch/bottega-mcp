@@ -53,8 +53,8 @@ INSTRUCTIONS = (
 )
 
 GALLERY_INSTRUCTIONS = (
-    " Answers that name a result end with the user's personal gallery link (all their results as web "
-    "pages, also when the chat is not available); gallery_link gives a fresh one."
+    " gallery_link gives the link to the user's personal gallery (all their results as web pages, also when "
+    "the chat is not available); call it only when the user asks for it."
 )
 
 VIDEO_INSTRUCTIONS = (

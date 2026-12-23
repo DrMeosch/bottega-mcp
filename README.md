@@ -26,7 +26,7 @@ mask-capable model, and fall back to a second model when the first one fails.
   their download links and running videos survive a restart of the server; the history of results and
   jobs outlives the files.
 - Gallery: with `MEDIA_MCP_PUBLIC_URL` set, each user has a personal gallery, plain web pages with all of
-  their results, reached through a signed link that the tool answers carry (see "Gallery"). Results can be
+  their results, reached through a signed link that a tool gives on request (see "Gallery"). Results can be
   pinned there, or with `pin_result`, to keep them past their expiry, and deleted.
 
 ## Tools
@@ -122,10 +122,10 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `cancel_job(job_id)` | Stops a running job and marks it cancelled. Says so when the gateway had already started a video, which it may bill. |
 | `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
 | `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
-| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set; with a public URL also the caller's `gallery` link. `before` takes the last handle of a page. |
+| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 | `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
-| `gallery_link()` | A fresh link to the caller's gallery (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
+| `gallery_link()` | A link to the caller's gallery, for a user who asks for it (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
 admin client token of the REST routes reaches every user's, or one user's with `user` (see "Client tokens
@@ -190,10 +190,6 @@ logs a warning at startup.
 Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
 ```
 
-When `MEDIA_MCP_PUBLIC_URL` is set, every answer that names a result (the tools above, `check_job`,
-`pin_result` and `unpin_result`) ends with the caller's gallery link:
-`Gallery of all your results: https://media.example.org/images/gallery/<token>/`.
-
 ## Gallery
 
 With `MEDIA_MCP_PUBLIC_URL` set, every user has a personal gallery: web pages with all of their images and
@@ -230,12 +226,11 @@ is gone. The gallery has no accounts and no cookies: the link is the key (the ad
 
 **Links.** A gallery link names the user and its expiry, signed with HMAC-SHA256 under the link signing
 key (`MEDIA_MCP_LINK_SIGNING_KEY` or the key kept in the store directory). It is valid for
-`MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Answers keep giving the same link while it has more than half
-of that time left, and then a new one; `gallery_link` always gives a new one. Earlier links keep working
-until they expire, also across a restart or a new container on the same database and volume; changing the
-signing key ends them all. An expired or altered link shows a short page saying the link does not work
-(HTTP 403); a new link comes with the next answer that names a result, or ask the chat model for the
-gallery (`gallery_link`). **A gallery link is personal**: whoever has it sees, downloads, pins and deletes
+`MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Only the tool `gallery_link` gives one, when the user asks for it:
+no other answer carries it, so that it is not sent to the chat model with every turn and is not in a chat
+that the user shares. Earlier links keep working until they expire, also across a restart or a new container
+on the same database and volume; changing the signing key ends them all. An expired or altered link shows a
+short page saying the link does not work (HTTP 403); ask the chat model for a new one. **A gallery link is personal**: whoever has it sees, downloads, pins and deletes
 that user's results (and only theirs) until it expires, so do not share or forward it.
 
 ### Pins
@@ -803,7 +798,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos, and the gallery; required for the video tools. |
-| `MEDIA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Answers reuse the current link while more than half of this is left. |
+| `MEDIA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Every `gallery_link` answer starts it anew. |
 | `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download and gallery links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
 | `MEDIA_MCP_TOKENS` | none | Service client tokens for the REST routes, `name:token,...` (see "Client tokens and roles"). |
 | `MEDIA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |

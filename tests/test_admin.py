@@ -1277,9 +1277,8 @@ def test_an_admin_session_opens_nothing_but_the_admin_pages(stack):
     assert location(httpx2.get(stack.url + ADMIN + "results/", headers=bearer)) == ADMIN + "sign-in"
     # nor does a gallery link
     service = RestClient(stack.url, SERVICE_TOKEN, jwt=forwarded_jwt(ALICE_ID))
-    made = service.ok("generate_image", prompt="alice's")
-    gallery_link = re.search(r"/images/gallery/[A-Za-z0-9_.-]+/", json.dumps(made)).group(0)  # type: ignore[union-attr]
-    token = gallery_link.split("/")[3]
+    service.ok("generate_image", prompt="alice's")
+    token = service.ok("gallery_link")["data"]["gallery"].rstrip("/").rsplit("/", 1)[1]
     for path in (f"{token}/", f"results/?token={token}", f"{token}/results/"):
         response = httpx2.get(stack.url + ADMIN + path)
         assert response.status_code in (303, 404), path
