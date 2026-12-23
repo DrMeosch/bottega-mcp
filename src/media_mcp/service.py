@@ -149,6 +149,7 @@ class _Resumed:
     started_at: float
     primary_error: str | None
     primary_model: str | None
+    cost: Decimal | None
 
 
 @dataclass(frozen=True)
@@ -761,6 +762,7 @@ class MediaService:
             job.gateway_started_at or job.created_at,
             job.primary_error if attempt == 2 else None,
             job.primary_model if attempt == 2 else None,
+            job.gateway_cost,
         )
         tool = job.tool
 
@@ -836,7 +838,7 @@ class MediaService:
             gateway = resumed if resumed and model == route.primary else None
             resumed = None
             if gateway is not None:
-                video_id, cost = gateway.video_id, None
+                video_id, cost = gateway.video_id, gateway.cost
                 limit = max(
                     self._settings.video_timeout - (time.time() - gateway.started_at), MIN_RESUME_SECONDS
                 )
@@ -856,6 +858,7 @@ class MediaService:
                             time.time(),
                             None if primary_error is None else primary_error.reason,
                             None if primary_error is None else route.primary,
+                            cost,
                         )
                     )
                 video = await self._gateway.finish_video(

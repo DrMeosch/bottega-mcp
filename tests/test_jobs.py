@@ -837,3 +837,17 @@ def test_a_job_records_the_image_that_last_stood_for_when_the_call_came(started,
         assert not editing.result().is_error
     recorded = query(started, "SELECT arguments->>'image' FROM job WHERE tool = 'edit_image'")
     assert recorded == [(first.handle,)]
+
+
+def test_the_cost_of_a_video_is_kept_across_a_restart(started, alice):
+    started.gateway.behaviours["video-default"] = Behaviour(seconds=1.5, cost="1.25")
+    job_id = job_of(alice.call("generate_video", prompt="waves", background=True))
+    video_started(started, job_id)
+    started.stop()
+    assert job_row(started, job_id)["gateway_cost"] == Decimal("1.25")
+    started.start(public_url=PUBLIC_URL)
+    checked = connect(started, ALICE_TOKEN, chat_id="chat-1").call(
+        "check_job", job_id=job_id, wait_seconds=30
+    )
+    assert "Cost reported by the gateway: 1.25." in checked.text
+    assert query(started, "SELECT cost FROM result") == [(Decimal("1.25"),)]

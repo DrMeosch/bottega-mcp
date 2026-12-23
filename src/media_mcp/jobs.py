@@ -26,6 +26,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -114,6 +115,8 @@ class Job:
     error_kind: str | None = None
     # The client the call came through (see migration 0003).
     caller: str | None = None
+    # What the gateway said the video costs when it started it.
+    gateway_cost: Decimal | None = None
 
     @property
     def finished(self) -> bool:
@@ -123,7 +126,8 @@ class Job:
 _COLUMNS = (
     "id, user_id, chat_id, tool, arguments, state, result_handle, result_note, error, created_at, "
     "started_at, finished_at, heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, "
-    "gateway_started_at, primary_error, primary_model, frame_file, error_kind, caller"
+    "gateway_started_at, primary_error, primary_model, frame_file, error_kind, caller, "
+    "gateway_cost"
 )
 
 
@@ -151,6 +155,7 @@ def _job_of(row: Sequence[Any]) -> Job:
         frame_file,
         error_kind,
         caller,
+        gateway_cost,
     ) = row
     return Job(
         id=job_id,
@@ -175,12 +180,14 @@ def _job_of(row: Sequence[Any]) -> Job:
         frame_file=frame_file,
         error_kind=error_kind,
         caller=caller,
+        gateway_cost=gateway_cost,
     )
 
 
 @dataclass(frozen=True)
 class GatewayStart:
-    """A video job the gateway accepted for a job: its id, the model, the try (1 primary, 2 fallback)."""
+    """A video job the gateway accepted for a job: its id, the model, the try (1 primary, 2 fallback), and
+    what the gateway said it costs."""
 
     video_id: str
     model: str
@@ -188,6 +195,7 @@ class GatewayStart:
     started_at: float
     primary_error: str | None = None
     primary_model: str | None = None
+    cost: Decimal | None = None
 
 
 @dataclass
@@ -608,7 +616,8 @@ class JobRunner:
         async with self._db.connection() as connection:
             await connection.execute(
                 "UPDATE job SET gateway_video_id = %s, gateway_model = %s, gateway_attempt = %s, "
-                "gateway_started_at = %s, primary_error = %s, primary_model = %s, heartbeat_at = now() "
+                "gateway_started_at = %s, primary_error = %s, primary_model = %s, gateway_cost = %s, "
+                "heartbeat_at = now() "
                 "WHERE id = %s",
                 (
                     start.video_id,
@@ -617,6 +626,7 @@ class JobRunner:
                     utc(start.started_at),
                     None if start.primary_error is None else _clip(start.primary_error),
                     start.primary_model,
+                    start.cost,
                     job_id,
                 ),
             )
@@ -710,6 +720,7 @@ class JobRunner:
                         job.gateway_started_at or job.created_at,
                         job.primary_error,
                         job.primary_model,
+                        job.gateway_cost,
                     )
                 self.launch(job.id, job.user_id, work, gateway=gateway)
                 resumed += 1
