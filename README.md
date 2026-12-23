@@ -769,7 +769,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 |---|---|---|
 | `MEDIA_MCP_GATEWAY_URL` | required | OpenAI-compatible base URL, including the version path, e.g. `http://litellm:4000/v1`. |
 | `MEDIA_MCP_GATEWAY_API_KEY` | none | Key for the gateway, sent as `Authorization: Bearer`. |
-| `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` | `180` | Timeout of one model call. |
+| `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` | `180` | Longest time one model call may take, from the request to the whole answer. (A video's start and each status check are such calls; `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` limits its download.) |
 | `MEDIA_MCP_DEFAULT_MODEL` | required | Model for requests without a mask. |
 | `MEDIA_MCP_QUALITY_MODEL` | default model | Model for `quality: high`. |
 | `MEDIA_MCP_MASK_MODEL` | none | Mask-capable model for masked edits. Without it, masked edits are refused. |

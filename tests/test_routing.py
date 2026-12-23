@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
+import time
 
+import anyio
+import anyio.abc
+import httpx2
 import pytest
 from PIL import Image
 
+from media_mcp.gateway import Gateway, GatewayError
 from tests.stubs import ALICE_FILE, ALICE_MASK_FILE, ALICE_TEXT_FILE, ALICE_TOKEN, Behaviour
 
 FAILURES = [
@@ -170,3 +176,28 @@ def test_invalid_mask_is_explained(started, alice):
     assert result.is_error
     assert "mask" in result.text
     assert started.gateway.requests == []
+
+
+@pytest.mark.anyio
+async def test_the_timeout_limits_the_whole_call_not_each_wait():
+    async def trickle(stream: anyio.abc.SocketStream) -> None:
+        async with stream:
+            await stream.receive()
+            with contextlib.suppress(anyio.BrokenResourceError):
+                await stream.send(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n")
+                for _ in range(100):
+                    await stream.send(b" ")
+                    await anyio.sleep(0.1)
+
+    listener = await anyio.create_tcp_listener(local_host="127.0.0.1")
+    port = listener.extra(anyio.abc.SocketAttribute.local_port)  # noqa: S610 - not Django's
+    async with listener, anyio.create_task_group() as tasks:
+        tasks.start_soon(listener.serve, trickle)
+        async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{port}/v1/", timeout=5) as client:
+            gateway = Gateway(client, timeout_seconds=0.5, max_image_bytes=1, max_video_bytes=1)
+            begun = time.monotonic()
+            with pytest.raises(GatewayError, match="the gateway timed out") as error:
+                await gateway.generate(model="m", prompt="x", size=None, user="u")
+        assert time.monotonic() - begun < 2
+        assert error.value.timed_out
+        tasks.cancel_scope.cancel()

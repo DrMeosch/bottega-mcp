@@ -89,8 +89,18 @@ class Trouble:
 
 
 class Gateway:
-    def __init__(self, client: httpx2.AsyncClient, *, max_image_bytes: int, max_video_bytes: int) -> None:
+    def __init__(
+        self,
+        client: httpx2.AsyncClient,
+        *,
+        timeout_seconds: float,
+        max_image_bytes: int,
+        max_video_bytes: int,
+    ) -> None:
+        """`timeout_seconds` limits a whole call but the download of a video (the client's own timeout limits
+        only each wait for data, so an answer that trickles in would never end)."""
         self._client = client
+        self._timeout_seconds = timeout_seconds
         self._max_image_bytes = max_image_bytes
         self._max_video_bytes = max_video_bytes
 
@@ -300,7 +310,10 @@ class Gateway:
 
     async def _request(self, method: str, path: str, **kwargs: object) -> httpx2.Response:
         try:
-            response = await self._client.request(method, path, **kwargs)  # type: ignore[arg-type]
+            with anyio.fail_after(self._timeout_seconds):
+                response = await self._client.request(method, path, **kwargs)  # type: ignore[arg-type]
+        except TimeoutError:
+            raise _timed_out() from None
         except httpx2.HTTPError as exc:
             raise _transport_error(exc) from None
         if not response.is_success:
@@ -384,9 +397,13 @@ def _failure_text(job: dict[str, object]) -> str:
     return "the video failed" + (f": {detail}" if detail else "")
 
 
+def _timed_out() -> GatewayError:
+    return GatewayError("the gateway timed out", retryable=True, timed_out=True)
+
+
 def _transport_error(exc: httpx2.HTTPError) -> GatewayError:
     if isinstance(exc, httpx2.TimeoutException):
-        return GatewayError("the gateway timed out", retryable=True, timed_out=True)
+        return _timed_out()
     return GatewayError(f"the gateway could not be reached ({type(exc).__name__})", retryable=True)
 
 

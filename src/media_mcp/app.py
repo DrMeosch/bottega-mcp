@@ -103,7 +103,10 @@ def create_app(settings: Settings) -> Starlette:
     )
     openwebui = OpenWebUI(openwebui_client, max_file_bytes=settings.max_image_bytes)
     gateway = Gateway(
-        gateway_client, max_image_bytes=settings.max_image_bytes, max_video_bytes=settings.max_video_bytes
+        gateway_client,
+        timeout_seconds=settings.gateway_timeout,
+        max_image_bytes=settings.max_image_bytes,
+        max_video_bytes=settings.max_video_bytes,
     )
     links = None
     gallery = None
