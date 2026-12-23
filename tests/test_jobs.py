@@ -769,7 +769,7 @@ def test_a_result_made_while_the_database_is_away_is_kept(stack, proxy):
 def test_a_second_server_leaves_the_running_jobs_of_the_first_alone(stack, monkeypatch):
     monkeypatch.setattr(db, "INSTANCE_WAIT_SECONDS", 0.2)
     started = stack.start()
-    started.gateway.behaviours["model-default"] = Behaviour(delay=1.5)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=5.0)
     alice = connect(started, ALICE_TOKEN)
     job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
     eventually(lambda: started.gateway.calls("/v1/images/generations"))
