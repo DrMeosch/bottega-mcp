@@ -385,7 +385,7 @@ class SessionAuth:
             # A token that could not be checked is not a bad token: the client may try again with it.
             await (_unavailable if exc.unavailable else _unauthorized)(send, str(exc))
             return
-        chat_id = headers.get(CHAT_ID_HEADER, "").strip()
+        chat_id: str | None = headers.get(CHAT_ID_HEADER, "").strip()
         if not chat_id or len(chat_id) > 200 or not chat_id.isprintable():
             chat_id = None
         scope.setdefault("state", {})[CALLER_KEY] = Caller(user=user, token=token, chat_id=chat_id)

@@ -29,6 +29,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import ClassVar
 from urllib.parse import parse_qs, urlencode
 
 import anyio
@@ -295,7 +296,7 @@ class ResultPages:
     """
 
     # The headers of a thumbnail: the gallery lets the browser keep it (it never changes for its handle).
-    thumb_headers: dict[str, str] = THUMB_HEADERS
+    thumb_headers: ClassVar[dict[str, str]] = THUMB_HEADERS
 
     def __init__(
         self,
@@ -825,9 +826,9 @@ async def form_body(request: Request) -> dict[str, list[str]] | None:
 
 
 def _kind_or_none(value: str | None) -> Kind | None:
-    if value == "image" or value == "video":
-        return value
-    return None
+    if value == "image":
+        return "image"
+    return "video" if value == "video" else None
 
 
 def _handle_or_none(value: str | None) -> str | None:

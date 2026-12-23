@@ -111,7 +111,7 @@ async def read_form(
     reader = _Reader(limits, token_field, token_ok)
     parser = MultipartParser(
         boundary,
-        reader.callbacks(),
+        reader.callbacks(),  # type: ignore[arg-type]  # a plain dict of the callbacks it names
         max_header_count=8,
         max_header_size=MAX_PART_HEADER_BYTES,
     )

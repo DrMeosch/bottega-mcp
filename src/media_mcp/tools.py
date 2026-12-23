@@ -438,7 +438,9 @@ def build_registry(
                 )
             ),
         ]
-        HiddenReferencesArg = list[ImageRef] | None
+        # Which of the two each argument is depends on the settings, which no type checker can follow.
+        LastFrame = LastFrameArg if offers_last_frame else SkipJsonSchema[LastFrameArg]  # type: ignore[misc]
+        References = ReferencesArg if offers_references else SkipJsonSchema[list[ImageRef] | None]  # type: ignore[misc]
 
         @tools.tool(title="Generate video", description=video_description(settings), open_world=True)
         async def generate_video(
@@ -453,10 +455,8 @@ def build_registry(
                     )
                 ),
             ] = None,
-            last_frame: LastFrameArg if offers_last_frame else SkipJsonSchema[LastFrameArg] = None,
-            reference_images: ReferencesArg
-            if offers_references
-            else SkipJsonSchema[HiddenReferencesArg] = None,
+            last_frame: LastFrame = None,  # type: ignore[valid-type]
+            reference_images: References = None,  # type: ignore[valid-type]
             aspect: Annotated[
                 VideoAspect | None,
                 Field(description="Aspect ratio, width:height. Default: the model's default (usually 16:9)"),

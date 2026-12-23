@@ -59,4 +59,4 @@ def kind_of(exc: BaseException) -> Kind:
 
 def kind_named(name: str | None, default: Kind = "internal") -> Kind:
     """A kind as stored in a row, or `default` when it is unknown (an older row has none)."""
-    return name if name in STATUS else default  # type: ignore[return-value]
+    return name if name in STATUS else default

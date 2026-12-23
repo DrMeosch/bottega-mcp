@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal, get_args, overload
 
 import psycopg
 from argon2 import extract_parameters
@@ -37,7 +38,7 @@ MIN_LINK_KEY_CHARS = 32
 MIN_JWT_SECRET_CHARS = 16
 # A route is a model and at most one fallback.
 MAX_ROUTE_MODELS = 2
-LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 # Read by the tests, not by the server.
 OTHER_VARIABLES = frozenset({"TEST_DATABASE_URL"})
 # The admin account's username: printable, without spaces, at most this long.
@@ -138,7 +139,7 @@ class Settings:
 
     # Server
     port: int = 8000
-    log_level: str = "INFO"
+    log_level: LogLevel = "INFO"
 
     def __post_init__(self) -> None:
         if self.preview_max_bytes > MAX_PREVIEW_BYTES:
@@ -226,11 +227,9 @@ class Settings:
             admin_password_hash=reader.text("ADMIN_PASSWORD_HASH"),
             admin_session_hours=reader.number("ADMIN_SESSION_HOURS", 12.0, minimum=0.1, maximum=8760),
             port=int(reader.number("PORT", 8000, minimum=1, maximum=65535)),
-            log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
+            log_level=reader.log_level("LOG_LEVEL"),
         )
         reader.warn_unknown()
-        if settings.log_level not in LOG_LEVELS:
-            raise ConfigError(f"{PREFIX}LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}")
         if settings.link_signing_key is not None and len(settings.link_signing_key) < MIN_LINK_KEY_CHARS:
             raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
         if (
@@ -320,6 +319,12 @@ class _Reader:
             hint = f" (did you mean {PREFIX}{close[0]}?)" if close else ""
             logger.warning("%s is not a setting of this server%s", variable, hint)
 
+    @overload
+    def text(self, name: str, *, required: Literal[True]) -> str: ...
+
+    @overload
+    def text(self, name: str, *, required: bool = False) -> str | None: ...
+
     def text(self, name: str, *, required: bool = False) -> str | None:
         self._known.add(name)
         value = self._env.get(PREFIX + name, "").strip()
@@ -338,6 +343,20 @@ class _Reader:
         if limit is not None and len(models) > limit:
             raise ConfigError(f"{PREFIX}{name} names a model and at most one fallback, separated by a comma")
         return models
+
+    def log_level(self, name: str) -> LogLevel:
+        value = (self.text(name) or "INFO").upper()
+        levels: tuple[LogLevel, ...] = get_args(LogLevel)
+        for level in levels:
+            if value == level:
+                return level
+        raise ConfigError(f"{PREFIX}{name} must be one of {', '.join(levels)}")
+
+    @overload
+    def url(self, name: str, *, required: Literal[True]) -> str: ...
+
+    @overload
+    def url(self, name: str, *, required: bool = False) -> str | None: ...
 
     def url(self, name: str, *, required: bool = False) -> str | None:
         value = self.text(name, required=required)

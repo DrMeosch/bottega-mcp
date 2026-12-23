@@ -79,28 +79,28 @@ class Breakdown:
         return sorted(self.lines.items(), key=lambda item: (-item[1].spend, -item[1].calls, item[0]))
 
 
+def _begun(now: datetime) -> dict[Unit, datetime]:
+    """When this day, week (Monday) and month began, in UTC."""
+    day = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    return {"day": day, "week": day - timedelta(days=day.weekday()), "month": day.replace(day=1)}
+
+
 def starts(now: datetime) -> dict[str, datetime | None]:
     """When today, this week (Monday) and this month began, in UTC (`all`: no start)."""
-    day = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    return {
-        "today": day,
-        "week": day - timedelta(days=day.weekday()),
-        "month": day.replace(day=1),
-        "all": None,
-    }
+    begun = _begun(now)
+    return {"today": begun["day"], "week": begun["week"], "month": begun["month"], "all": None}
 
 
 def series_start(now: datetime, unit: Unit) -> datetime:
     """The start of the first day, week or month the series of `unit` shows."""
-    begin = starts(now)
+    begun = _begun(now)[unit]
     count = SERIES_LENGTH[unit] - 1
     if unit == "day":
-        return begin["today"] - timedelta(days=count)  # type: ignore[operator]
+        return begun - timedelta(days=count)
     if unit == "week":
-        return begin["week"] - timedelta(weeks=count)  # type: ignore[operator]
-    month = begin["month"] or now
-    index = month.year * 12 + month.month - 1 - count
-    return month.replace(year=index // 12, month=index % 12 + 1)
+        return begun - timedelta(weeks=count)
+    index = begun.year * 12 + begun.month - 1 - count
+    return begun.replace(year=index // 12, month=index % 12 + 1)
 
 
 def buckets(now: datetime, unit: Unit) -> list[date]:

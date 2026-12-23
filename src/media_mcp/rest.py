@@ -162,7 +162,7 @@ class RestApi:
                 except InvalidJwt as exc:
                     return _error(401, str(exc))
                 user = User(forwarded.id, forwarded.role)
-        chat_id = request.headers.get(CHAT_ID_HEADER, "").strip()
+        chat_id: str | None = request.headers.get(CHAT_ID_HEADER, "").strip()
         if not chat_id or len(chat_id) > 200 or not chat_id.isprintable():
             chat_id = None
         return Caller(user=user, chat_id=chat_id, client=client.label, admin=client.role == "admin")

@@ -408,7 +408,8 @@ class JobRunner:
                     await files.write_input(input_file(frame_file, role), data)
             except BaseException as exc:
                 unwritten = isinstance(exc, StoreWriteError)
-                error, kind = (str(exc), "storage") if unwritten else (NOT_STARTED, "unavailable")
+                error = str(exc) if unwritten else NOT_STARTED
+                kind: Kind = "storage" if unwritten else "unavailable"
                 # Also when the call was cancelled: the job must not stay running until it goes stale.
                 with anyio.CancelScope(shield=True), anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
                     await self._finish(job_id, Outcome("failed", self._clock(), error=error, error_kind=kind))

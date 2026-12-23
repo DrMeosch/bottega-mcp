@@ -689,9 +689,9 @@ class AdminPages(ResultPages):
             return viewer
         params = request.query_params
         by_value = params.get("by")
-        by: Dimension | None = by_value if by_value in DIMENSIONS else None  # type: ignore[assignment]
+        by: Dimension | None = by_value if by_value in DIMENSIONS else None
         every_value = params.get("every")
-        every: Unit = every_value if every_value in UNITS else "day"  # type: ignore[assignment]
+        every: Unit = every_value if every_value in UNITS else "day"
         now = datetime.fromtimestamp(self._clock(), UTC)
         try:
             totals = await self._statistics.totals(now, by)

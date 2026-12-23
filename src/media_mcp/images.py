@@ -150,7 +150,10 @@ def _has_alpha(image: Image.Image) -> bool:
 
 
 def _is_transparent(image: Image.Image) -> bool:
-    return _has_alpha(image) and image.convert("RGBA").getchannel("A").getextrema()[0] < 255
+    if not _has_alpha(image):
+        return False
+    lowest, _ = image.convert("RGBA").getchannel("A").getextrema()
+    return isinstance(lowest, int | float) and lowest < 255
 
 
 def _encode(image: Image.Image, fmt: str, **options: object) -> bytes:

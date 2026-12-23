@@ -718,11 +718,12 @@ class MediaService:
             )
         if RETRY_OF in arguments:
             raise ToolFailure(f"The other model refused the request too (job {job.id}).", "conflict")
-        make = {
+        tools: dict[str, Callable[..., Awaitable[Plan]]] = {
             "generate_image": self.generate,
             "edit_image": self.edit,
             GENERATE_VIDEO: self.generate_video,
-        }.get(job.tool)
+        }
+        make = tools.get(job.tool)
         if make is None:
             raise ToolFailure("No other model can do this: only the model that made a video changes it.")
         if not arguments.get("prompt"):
