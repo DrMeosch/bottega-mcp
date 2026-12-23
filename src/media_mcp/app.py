@@ -359,7 +359,8 @@ class SessionAuth:
         try:
             user = await self._openwebui.validate(token)
         except AuthError as exc:
-            await _unauthorized(send, str(exc))
+            # A token that could not be checked is not a bad token: the client may try again with it.
+            await (_unavailable if exc.unavailable else _unauthorized)(send, str(exc))
             return
         chat_id = headers.get(CHAT_ID_HEADER, "").strip()
         if not chat_id or len(chat_id) > 200 or not chat_id.isprintable():
@@ -369,15 +370,23 @@ class SessionAuth:
 
 
 async def _unauthorized(send: Send, message: str) -> None:
+    await _refuse(send, 401, message, (b"www-authenticate", b"Bearer"))
+
+
+async def _unavailable(send: Send, message: str) -> None:
+    await _refuse(send, 503, message, (b"retry-after", b"5"))
+
+
+async def _refuse(send: Send, status: int, message: str, header: tuple[bytes, bytes]) -> None:
     body = json.dumps({"error": message}).encode()
     await send(
         {
             "type": "http.response.start",
-            "status": 401,
+            "status": status,
             "headers": [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode()),
-                (b"www-authenticate", b"Bearer"),
+                header,
             ],
         }
     )

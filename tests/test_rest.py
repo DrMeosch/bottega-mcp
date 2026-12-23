@@ -3,6 +3,7 @@ carries (its cost, its link, never the file itself)."""
 
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx2
@@ -476,3 +477,16 @@ def test_a_call_over_mcp_records_open_webui_as_its_caller(rest):
     [(user, tool, caller)] = rows(started.database_url, "SELECT user_id, tool, caller FROM result")
     assert (user, tool, caller) == (ALICE_ID, "generate_image", "openwebui")
     assert rows(started.database_url, "SELECT caller FROM job") == [("openwebui",)]
+
+
+@pytest.mark.parametrize("text", ["a\0b", "a\ud83d"])
+@pytest.mark.parametrize(
+    ("tool", "argument"),
+    [("generate_image", "prompt"), ("list_jobs", "before"), ("list_results", "before")],
+)
+def test_text_the_database_cannot_take_is_refused(rest, tool, argument, text):
+    _, client = rest
+    alice = client(ALICE_PERSONAL_TOKEN)
+    response = alice.http.post(f"/api/v1/tools/{tool}", content=json.dumps({argument: text}))
+    assert response.status_code == 400, response.text
+    assert "not valid text" in response.json()["error"]

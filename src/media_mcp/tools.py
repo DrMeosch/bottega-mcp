@@ -287,6 +287,7 @@ class Registry:
         started = time.monotonic()
         outcome = "internal"
         try:
+            _check_text(arguments)
             answer = await tool.fn(caller, **arguments)
             outcome = "ok"
             return answer
@@ -753,6 +754,25 @@ def build_registry(
         return service.gallery_field(caller.user.id)
 
     return tools
+
+
+# What PostgreSQL and the gateway cannot take in a text: NUL, and half of a surrogate pair.
+_NOT_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def _check_text(value: Any) -> None:
+    """Refuse arguments with a character that is not valid text, also inside lists."""
+    if isinstance(value, str):
+        if _NOT_TEXT.search(value):
+            raise ToolFailure(
+                "The arguments hold a character that is not valid text (NUL or a lone surrogate)."
+            )
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_text(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _check_text(item)
 
 
 def _text_answer(

@@ -822,7 +822,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   `GET /api/v1/users/{id}/info` (guarded by Open WebUI's `get_verified_user`). Open WebUI verifies the
   signature, expiry, token type and revocation, and refuses accounts that are still pending; the server
   then requires the answer to name the same user. Requests without a valid token, with a token of a
-  pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). The token is used
+  pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). While Open WebUI cannot be
+  asked, a request is answered with HTTP 503. The token is used
   only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
   anywhere else, never logs it and keeps no copy of it.
 - **REST client tokens are bearer secrets.** Keep `MEDIA_MCP_TOKENS`, `MEDIA_MCP_USER_TOKENS`,

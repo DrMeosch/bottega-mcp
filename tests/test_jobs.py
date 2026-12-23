@@ -616,6 +616,8 @@ async def test_a_job_whose_inputs_cannot_be_written_ends_failed_at_once(database
                 cursor = await connection.execute("SELECT id FROM job")
                 [(job_id,)] = await cursor.fetchall()
             assert await stored_job(db, job_id) == ("failed", str(StoreWriteError()))
+            # so that check_job answers it like the call did (REST: 507)
+            assert (await runner.get("u", job_id)).error_kind == "storage"
         assert list(tmp_path.iterdir()) == []
     finally:
         await db.close()

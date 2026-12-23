@@ -50,7 +50,10 @@ def inspect(data: bytes) -> ImageInfo:
             fmt = image.format or ""
             width, height = image.size
             image.load()
-    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    except InvalidImageError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        # Pillow also refuses damaged or oversized parts of a file with a plain ValueError.
         raise InvalidImageError("not a readable image") from exc
     mime_type = MIME_TYPES.get(fmt)
     if mime_type is None:

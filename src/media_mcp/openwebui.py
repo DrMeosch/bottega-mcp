@@ -33,7 +33,11 @@ class User:
 
 
 class AuthError(Exception):
-    """The token is missing, invalid or not allowed."""
+    """The token is missing, invalid or not allowed; or, with `unavailable`, Open WebUI could not check it."""
+
+    def __init__(self, message: str, *, unavailable: bool = False) -> None:
+        super().__init__(message)
+        self.unavailable = unavailable
 
 
 class FileFetchError(Exception):
@@ -71,12 +75,12 @@ class OpenWebUI:
             response = await self._client.get(f"/api/v1/users/{claimed_id}/info", headers=_bearer(token))
         except httpx2.HTTPError as exc:
             logger.warning("Open WebUI token check failed: %s", type(exc).__name__)
-            raise AuthError("Open WebUI is not reachable to check the token") from None
+            raise AuthError("Open WebUI is not reachable to check the token", unavailable=True) from None
         if response.status_code in (401, 403):
             raise AuthError("invalid or expired token, or the account is not active")
         if response.status_code != 200:
             logger.warning("Open WebUI token check answered HTTP %d", response.status_code)
-            raise AuthError("the token could not be checked")
+            raise AuthError("the token could not be checked", unavailable=response.status_code >= 500)
         try:
             body = response.json()
             user = User(id=str(body["id"]), role=str(body["role"]))
