@@ -1,12 +1,13 @@
 """Spend statistics for the admin pages, from the stored rows (never from the process's counters).
 
 Two figures come from the jobs (one per tool call that makes a result): the calls, and of them the failed
-ones. Two come from the results: how many were made, and what the gateway reported they cost (the spend, in
-the gateway's currency). A job a user deleted is no longer counted; a result is counted for good (its row
-stays, also after its file is gone), so the spend always adds up. Each figure is counted by the time its row
-was made, in UTC: today, this week (ISO, from Monday), this month and all time, and per day, week or month
-for recent periods; each can be broken down by user, tool or model. The model of a call is that of its
-result, else the video model the gateway ran it on, else `unknown`.
+ones. One comes from the results: how many were made. The spend is what the gateway reported the calls cost,
+in its currency: those of the results, and those that gave no result to keep (`unkept_spend`: a failed or
+cancelled video, an answer that was no image). A job a user deleted is no longer counted; a result and a cost
+are counted for good (their rows stay, also after a file is gone), so the spend always adds up. Each figure is
+counted by the time its row was made, in UTC: today, this week (ISO, from Monday), this month and all time,
+and per day, week or month for recent periods; each can be broken down by user, tool or model. The model of a
+call is that of its result, else the video model the gateway ran it on, else `unknown`.
 """
 
 from __future__ import annotations
@@ -40,6 +41,12 @@ _RESULT_KEYS: dict[Dimension | None, str] = {
     "user": "r.user_id",
     "tool": f"coalesce(r.tool, '{UNKNOWN}')",
     "model": "r.model",
+}
+_UNKEPT_KEYS: dict[Dimension | None, str] = {
+    None: "''",
+    "user": "u.user_id",
+    "tool": "u.tool",
+    "model": "u.model",
 }
 
 
@@ -155,6 +162,16 @@ class Statistics:
                 for index, name in enumerate(PERIODS):
                     figures = Figures(results=numbers[2 * index], spend=numbers[2 * index + 1])
                     _add(result[name], by, key, figures)
+            unkept = ", ".join(
+                f"coalesce(sum(u.cost) FILTER (WHERE u.created_at >= %({name})s), 0)" for name in periods
+            )
+            cursor = await connection.execute(
+                f"SELECT {_UNKEPT_KEYS[by]}, {unkept}, sum(u.cost) FROM unkept_spend u GROUP BY 1",  # noqa: S608
+                periods,
+            )
+            for key, *spends in await cursor.fetchall():
+                for name, spend in zip(PERIODS, spends, strict=True):
+                    _add(result[name], by, key, Figures(spend=spend))
         return result
 
     async def series(self, now: datetime, unit: Unit, by: Dimension | None) -> list[tuple[date, Breakdown]]:
@@ -182,6 +199,14 @@ class Statistics:
             for bucket, key, results, spend in await cursor.fetchall():
                 if bucket in found:
                     _add(found[bucket], by, key, Figures(results=results, spend=spend))
+            cursor = await connection.execute(
+                f"SELECT date_trunc(%(unit)s, u.created_at AT TIME ZONE 'UTC')::date, {_UNKEPT_KEYS[by]}, "  # noqa: S608
+                "sum(u.cost) FROM unkept_spend u WHERE u.created_at >= %(since)s GROUP BY 1, 2",
+                values,
+            )
+            for bucket, key, spend in await cursor.fetchall():
+                if bucket in found:
+                    _add(found[bucket], by, key, Figures(spend=spend))
         return list(found.items())
 
 

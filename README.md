@@ -338,7 +338,7 @@ elsewhere, and without scripts except the studio's own (see [Studio](#studio)).
   image bytes (a data URL or base64 text) are replaced by their size. A running job can be cancelled, a
   finished one deleted (after a confirmation page).
 - **Statistics** (`/images/admin/stats`): the tool calls (jobs), the failed ones, the results and the spend
-  (what the gateway reported the results cost, in its currency) today, this week, this month and all time,
+  (what the gateway reported the calls cost, in its currency, also those that failed or were cancelled) today, this week, this month and all time,
   and per day for the last 31 days, per week for 12 weeks or per month for 12 months, each also broken down
   by user, tool or model. Days, ISO weeks (from Monday) and months are in UTC. The figures come from the
   database's rows, never from the process's counters, so they survive a restart; a job a user deleted is no
@@ -642,8 +642,8 @@ Each call then carries the user, and the results are theirs, the same as over MC
   and outcome (`ok` or the error kind: `invalid`, `forbidden`, `not_found`, `gateway`, ...);
 - `media_mcp_tool_call_duration_seconds{tool}`: a histogram of how long calls took;
 - `media_mcp_jobs{state}`: the jobs in the database by state;
-- `media_mcp_spend_total{tool, model}`: what the gateway reported the results cost, summed over every
-  result in the database (in the gateway's currency; LiteLLM reports US dollars);
+- `media_mcp_spend_total{tool, model}`: what the gateway reported the calls cost: every result in the
+  database, and the calls that failed or were cancelled after the model was paid (in the gateway's currency; LiteLLM reports US dollars);
 - `media_mcp_database_up`: whether the database answered this scrape;
 - `media_mcp_admin_sign_ins_total{outcome}`: sign-ins of the admin pages since the start: `ok`, `failed`
   (wrong username or password), `limited` (too many failures of the client), `busy` (too many password
@@ -692,7 +692,8 @@ That is all. The server never creates or changes roles, databases, users or gran
 own numbered migrations that are not applied yet (each in one transaction, recorded in the table
 `schema_migrations`), and releases the lock; only then is it ready. Without `MEDIA_MCP_DATABASE_URL`, or
 when the database cannot be reached or migrated, it refuses to start with a one-line message. Its tables
-are `result` (one row per result) and `job` (one row per tool call). Back the database up like any other.
+are `result` (one row per result), `job` (one row per tool call), `unkept_spend` (what calls without a result
+cost) and `admin_session`. Back the database up like any other.
 
 While the database is away at runtime, tool calls fail with a clear message, `/readyz` answers 503, and the
 pool reconnects by itself once the database is back. A result made while it was away is kept: its record

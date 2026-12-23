@@ -723,8 +723,9 @@ class AdminPages(ResultPages):
             + f'<nav class="filters" aria-label="Break down by"><span>By</span>{by_links}</nav>'
             + f'<nav class="filters" aria-label="Over time"><span>Every</span>{every_links}</nav></div>'
             + '<p class="small">From the stored rows, in UTC (weeks from Monday). Calls and failed: the '
-            "tool calls that make a result (jobs; deleted jobs are not counted). Results and spend: what the "
-            "calls made and what the gateway reported it cost, in its currency.</p>"
+            "tool calls that make a result (jobs; deleted jobs are not counted). Results: what the "
+            "calls made. Spend: what the gateway reported the calls cost, in its currency, also those that "
+            "failed or were cancelled.</p>"
             + f"<h2>Totals</h2>{totals_table}"
             + f"<h2>The last {lengths[every]}</h2>{series_table}</main>"
         )

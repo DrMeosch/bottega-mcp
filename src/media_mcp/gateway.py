@@ -72,13 +72,21 @@ class GatewayError(Exception):
     """One model call failed. The message is short and safe to show to the chat."""
 
     def __init__(
-        self, reason: str, *, status: int | None = None, retryable: bool = False, timed_out: bool = False
+        self,
+        reason: str,
+        *,
+        status: int | None = None,
+        retryable: bool = False,
+        timed_out: bool = False,
+        cost: Decimal | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
         self.retryable = retryable
         self.timed_out = timed_out
+        # What the call cost although it failed: an answer that is not usable is billed like any other.
+        self.cost = cost
 
 
 @dataclass
@@ -321,23 +329,27 @@ class Gateway:
         return response
 
     def _first_image(self, response: httpx2.Response) -> Image:
+        cost = _cost(response, None)
         try:
             body = response.json()
             items = body.get("data") or []
             item = items[0] if items else {}
         except ValueError, AttributeError, TypeError:
-            raise GatewayError("the gateway answered with something that is not JSON") from None
+            raise GatewayError("the gateway answered with something that is not JSON", cost=cost) from None
+        cost = _cost(response, body)
         b64 = item.get("b64_json") if isinstance(item, dict) else None
         url = item.get("url") if isinstance(item, dict) else None
-        if isinstance(b64, str) and b64:
-            data = _decode_b64(b64)
-        elif isinstance(url, str) and url.startswith("data:") and "," in url:
-            data = _decode_b64(url.split(",", 1)[1])
-        else:
-            raise GatewayError("the model returned no image")
+        if isinstance(url, str) and url.startswith("data:") and "," in url and not b64:
+            b64 = url.split(",", 1)[1]
+        if not isinstance(b64, str) or not b64:
+            raise GatewayError("the model returned no image", cost=cost)
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except binascii.Error, ValueError:
+            raise GatewayError("the model returned an image that is not valid base64", cost=cost) from None
         if len(data) > self._max_image_bytes:
-            raise GatewayError("the model returned an image that is too large")
-        return Image(data, _cost(response, body))
+            raise GatewayError("the model returned an image that is too large", cost=cost)
+        return Image(data, cost)
 
 
 def _started(response: httpx2.Response) -> StartedVideo:
@@ -417,13 +429,6 @@ def _status_error(response: httpx2.Response) -> GatewayError:
 
 def _ext(mime_type: str) -> str:
     return images.EXTENSIONS.get(mime_type, "png")
-
-
-def _decode_b64(value: str) -> bytes:
-    try:
-        return base64.b64decode(value, validate=True)
-    except binascii.Error, ValueError:
-        raise GatewayError("the model returned an image that is not valid base64") from None
 
 
 def _error_text(response: httpx2.Response) -> str:

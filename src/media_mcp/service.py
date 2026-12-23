@@ -503,10 +503,8 @@ class MediaService:
                 def call(model: str) -> Awaitable[Image]:
                     return self._gateway.generate(model=model, prompt=prompt, size=size, user=user_id)
 
-            result = await self._run_image("generate_image", route, call)
-            return await self._keep_image(
-                caller, result, prompt=prompt, job_id=progress.job_id, tool="generate_image"
-            )
+            result = await self._run_image("generate_image", route, call, progress)
+            return await self._keep_image(caller, result, progress, prompt=prompt, tool="generate_image")
 
         return Plan("generate_image", arguments, _job_work("generate_image", work))
 
@@ -557,10 +555,8 @@ class MediaService:
                     model=model, prompt=prompt, images=inputs, mask=mask_png, size=None, user=user_id
                 )
 
-            result = await self._run_image("edit_image", route, call)
-            return await self._keep_image(
-                caller, result, prompt=prompt, job_id=progress.job_id, tool="edit_image"
-            )
+            result = await self._run_image("edit_image", route, call, progress)
+            return await self._keep_image(caller, result, progress, prompt=prompt, tool="edit_image")
 
         return Plan("edit_image", arguments, _job_work("edit_image", work))
 
@@ -888,9 +884,10 @@ class MediaService:
             if resumed and resumed.primary_error and resumed.primary_model:
                 held_note = f"fallback after {resumed.primary_model} failed: {resumed.primary_error}"
             (video, video_id), model, note = await self._run(tool, "Video", route, attempt)
-            return await self._keep_video(
-                scope, video, model, note or held_note, prompt, progress.job_id, video_id, tool, client
-            )
+            with progress.keeping():
+                return await self._keep_video(
+                    scope, video, model, note or held_note, prompt, progress.job_id, video_id, tool, client
+                )
 
     @staticmethod
     @contextlib.contextmanager
@@ -937,12 +934,15 @@ class MediaService:
         return Done(stored.handle, note)
 
     async def _keep_image(
-        self, caller: Caller, result: ModelResult, *, prompt: str, job_id: str, tool: str
+        self, caller: Caller, result: ModelResult, progress: Progress, *, prompt: str, tool: str
     ) -> Done:
-        with self._store.temp_file() as temp:
-            self._store.make_room(len(result.data))
-            await anyio.to_thread.run_sync(temp.write_bytes, result.data)
-            try:
+        provenance = Provenance(
+            prompt=prompt, job_id=progress.job_id, cost=result.cost, tool=tool, caller=caller.client
+        )
+        try:
+            with self._store.temp_file() as temp:
+                self._store.make_room(len(result.data))
+                await anyio.to_thread.run_sync(temp.write_bytes, result.data)
                 stored = await self._store.add(
                     caller.scope,
                     temp,
@@ -950,12 +950,13 @@ class MediaService:
                     width=result.info.width,
                     height=result.info.height,
                     model=result.model,
-                    provenance=Provenance(
-                        prompt=prompt, job_id=job_id, cost=result.cost, tool=tool, caller=caller.client
-                    ),
+                    provenance=provenance,
                 )
-            except StoreFullError:
+        except Exception as exc:
+            await progress.spent(result.model, result.cost)
+            if isinstance(exc, StoreFullError):
                 raise ToolFailure("The result image is too large to keep.", "storage") from None
+            raise
         return Done(stored.handle, result.note)
 
     def link(self, stored: StoredMedia) -> str | None:
@@ -1078,11 +1079,16 @@ class MediaService:
             ) from None
 
     async def _run_image(
-        self, tool: str, route: Route, call: Callable[[str], Awaitable[Image]]
+        self, tool: str, route: Route, call: Callable[[str], Awaitable[Image]], progress: Progress
     ) -> ModelResult:
-        (image, info), model, note = await self._run(
-            tool, "Image", route, lambda model: self._attempt(model, call)
-        )
+        async def attempt(model: str) -> tuple[Image, images.ImageInfo]:
+            try:
+                return await self._attempt(model, call)
+            except GatewayError as exc:
+                await progress.spent(model, exc.cost)
+                raise
+
+        (image, info), model, note = await self._run(tool, "Image", route, attempt)
         return ModelResult(image.data, info, model, note, image.cost)
 
     async def _run[T](
@@ -1119,7 +1125,9 @@ class MediaService:
         try:
             info = await anyio.to_thread.run_sync(images.inspect, image.data)
         except images.InvalidImageError:
-            raise GatewayError("the model returned data that is not a readable image") from None
+            raise GatewayError(
+                "the model returned data that is not a readable image", cost=image.cost
+            ) from None
         return image, info
 
     async def _respond(

@@ -562,9 +562,12 @@ class GatewayStub:
         if behaviour.mode == "http":
             return _failure(model, behaviour.status)
         if behaviour.mode == "empty":
-            return JSONResponse({"created": 0, "data": []})
+            return JSONResponse({"created": 0, "data": []}, headers=_cost_header(behaviour))
         if behaviour.mode == "garbage":
-            return JSONResponse({"created": 0, "data": [{"b64_json": base64.b64encode(b"nope").decode()}]})
+            return JSONResponse(
+                {"created": 0, "data": [{"b64_json": base64.b64encode(b"nope").decode()}]},
+                headers=_cost_header(behaviour),
+            )
         width, height = behaviour.size or default_size
         if behaviour.as_url:
             return JSONResponse({"created": 0, "data": [{"url": "https://images.example.org/result.png"}]})

@@ -835,11 +835,14 @@ class MediaStore:
             return {handle: cost for handle, cost in await cursor.fetchall()}
 
     async def spend(self) -> list[tuple[str, str, Decimal]]:
-        """What the gateway reported all results cost together, per tool and model: (tool, model, total).
-        A result whose tool is not known counts under `unknown`. DatabaseUnavailable when it is away."""
+        """What the gateway reported all calls cost together, per tool and model: (tool, model, total): those
+        of the results, and those that gave no result to keep. A result whose tool is not known counts under
+        `unknown`. DatabaseUnavailable when it is away."""
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                "SELECT coalesce(tool, 'unknown'), model, sum(cost) FROM result WHERE cost IS NOT NULL "
+                "SELECT coalesce(tool, 'unknown'), model, sum(cost) FROM ("
+                "SELECT tool, model, cost FROM result WHERE cost IS NOT NULL "
+                "UNION ALL SELECT tool, model, cost FROM unkept_spend) AS spent "
                 "GROUP BY 1, 2 ORDER BY 1, 2"
             )
             return [(tool, model, total) for tool, model, total in await cursor.fetchall()]

@@ -54,8 +54,9 @@ class _DatabaseCollector(Collector):
         if self.snapshot.spend is not None:
             spend = CounterMetricFamily(
                 "media_mcp_spend",
-                "What the gateway reported the results cost, summed over every result in the database, by "
-                "tool and model, in the gateway's currency (LiteLLM: US dollars).",
+                "What the gateway reported the calls cost, of the results in the database and of the "
+                "failed and cancelled calls, by tool and model, in the gateway's currency (LiteLLM: "
+                "US dollars).",
                 labels=["tool", "model"],
             )
             for tool, model, total in self.snapshot.spend:
