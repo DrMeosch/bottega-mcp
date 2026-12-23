@@ -393,7 +393,9 @@ class MediaStore:
             raise
         self._index(entry)
         self._unrecorded[handle] = (entry, provenance)
-        await self.flush()
+        # A cancel must not end a call whose result is already kept: the caller would count its cost twice.
+        with anyio.CancelScope(shield=True):
+            await self.flush()
         return entry
 
     async def write_input(self, name: str, data: bytes) -> None:
@@ -796,8 +798,8 @@ class MediaStore:
     async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
         """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark its
         row deleted by `by`; the row stays for the history, without its prompt (nor has the job that
-        made it one any more). None when it is not kept. DatabaseUnavailable when the row cannot be
-        written, and then nothing is deleted."""
+        made it one any more, or the refused job that one repeated). None when it is not kept.
+        DatabaseUnavailable when the row cannot be written, and then nothing is deleted."""
         entry = self.owned(owner, handle)
         if entry is None:
             return None
@@ -813,7 +815,10 @@ class MediaStore:
             written = row is not None
             if row is not None and row[0] is not None:
                 await connection.execute(
-                    "UPDATE job SET arguments = arguments - 'prompt' WHERE id = %s", (row[0],)
+                    "UPDATE job SET arguments = arguments - 'prompt' WHERE id = %(job)s "
+                    "OR (user_id = %(user)s "
+                    "AND id = (SELECT arguments->>'retry_of' FROM job WHERE id = %(job)s))",
+                    {"job": row[0], "user": entry.scope.user_id},
                 )
         if handle in self._entries:
             self._forget(handle)

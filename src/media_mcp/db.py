@@ -38,6 +38,7 @@ POOL_TIMEOUT_SECONDS = 10.0
 # an error instead of holding the call.
 STATEMENT_TIMEOUT_MS = 30_000
 LOCK_TIMEOUT_MS = 15_000
+TIMEOUT_OPTIONS = f"-c statement_timeout={STATEMENT_TIMEOUT_MS} -c lock_timeout={LOCK_TIMEOUT_MS}"
 # A connection that the network has silently lost fails after about a minute instead of hanging.
 CONNECTION_OPTIONS: dict[str, Any] = {
     "autocommit": True,
@@ -48,6 +49,10 @@ CONNECTION_OPTIONS: dict[str, Any] = {
     "keepalives_interval": 10,
     "keepalives_count": 3,
 }
+
+# Has the database drop the lock's connection, and with it the lock, about two minutes after its server's host
+# is gone. The host's kernel answers these probes, so a busy server keeps the lock.
+INSTANCE_OPTIONS = "-c tcp_keepalives_idle=60 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=6"
 
 # The advisory lock a server holds while it runs, on a connection of its own: two 32-bit keys, the second made
 # from the schema, so that servers on different schemas of one database do not exclude each other.
@@ -153,7 +158,7 @@ class Database:
             min_size=1,
             max_size=max_size,
             open=False,
-            kwargs={**CONNECTION_OPTIONS, "options": _with_timeouts(url)},
+            kwargs={**CONNECTION_OPTIONS, "options": _with_options(url, TIMEOUT_OPTIONS)},
             check=AsyncConnectionPool.check_connection,
             name="media-mcp",
         )
@@ -205,7 +210,9 @@ class Database:
 
     async def _try_lock(self) -> bool:
         if self._instance is None:
-            self._instance = await psycopg.AsyncConnection.connect(self._url, **CONNECTION_OPTIONS)
+            self._instance = await psycopg.AsyncConnection.connect(
+                self._url, **CONNECTION_OPTIONS, options=_with_options(self._url, INSTANCE_OPTIONS)
+            )
         cursor = await self._instance.execute(
             "SELECT pg_try_advisory_lock(%s, hashtext(current_schema()))", (INSTANCE_LOCK_ID,)
         )
@@ -263,14 +270,13 @@ class Database:
         return True
 
 
-def _with_timeouts(url: str) -> str:
-    """The URL's `options` (if it has any), plus the statement and lock timeouts of the pool."""
+def _with_options(url: str, extra: str) -> str:
+    """The URL's `options` (if it has any), plus `extra`."""
     try:
         options = conninfo_to_dict(url).get("options") or ""
     except psycopg.ProgrammingError:
         options = ""
-    timeouts = f"-c statement_timeout={STATEMENT_TIMEOUT_MS} -c lock_timeout={LOCK_TIMEOUT_MS}"
-    return f"{options} {timeouts}".strip()
+    return f"{options} {extra}".strip()
 
 
 def _reason(exc: BaseException) -> str:

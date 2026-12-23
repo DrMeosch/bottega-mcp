@@ -19,7 +19,7 @@ import pytest
 from starlette.responses import JSONResponse
 
 from media_mcp import app as app_module
-from media_mcp import db, jobs
+from media_mcp import db, images, jobs
 from media_mcp.app import create_app
 from media_mcp.db import UNAVAILABLE, Database, StartupError
 from media_mcp.jobs import JobRunner
@@ -863,6 +863,46 @@ def test_the_cost_of_a_video_is_kept_across_a_restart(started, alice):
     )
     assert "Cost reported by the gateway: 1.25." in checked.text
     assert query(started, "SELECT cost FROM result") == [(Decimal("1.25"),)]
+
+
+@pytest.mark.parametrize(
+    ("tool", "model", "behaviour"),
+    [
+        ("generate_image", "model-default", Behaviour(mode="http", cost="0.25")),
+        ("generate_video", "video-default", Behaviour(mode="http", cost="0.25")),
+        ("generate_video", "video-default", Behaviour(mode="failed", poll_cost="0.25")),
+        ("generate_video", "video-default", Behaviour(content_errors=10**6, poll_cost="0.25")),
+    ],
+    ids=["image-error", "start-error", "failed-video", "lost-download"],
+)
+def test_a_cost_reported_for_a_call_without_a_result_is_counted_once(stack, tool, model, behaviour):
+    started = stack.start(
+        public_url=PUBLIC_URL, fallback_model=None, video_fallback_model=None, video_timeout=2
+    )
+    started.gateway.behaviours[model] = behaviour
+    assert connect(started, ALICE_TOKEN).call(tool, prompt="x").is_error
+    eventually(lambda: query(started, "SELECT state FROM job") == [("failed",)])
+    assert query(started, "SELECT model, cost FROM unkept_spend") == [(model, Decimal("0.25"))]
+
+
+def test_a_cancel_while_an_image_is_read_keeps_its_cost(stack, monkeypatch):
+    inspect = images.inspect
+
+    def slow(data: bytes) -> images.ImageInfo:
+        time.sleep(1)
+        return inspect(data)
+
+    started = stack.start()
+    started.gateway.behaviours["model-default"] = Behaviour(cost="0.25")
+    monkeypatch.setattr(images, "inspect", slow)
+    alice = connect(started, ALICE_TOKEN)
+    job_id = job_of(alice.call("generate_image", prompt="x", background=True))
+    eventually(lambda: started.gateway.requests)
+    time.sleep(0.3)
+    alice.call("cancel_job", job_id=job_id)
+    assert ended_row(started, job_id)["state"] == "cancelled"
+    assert query(started, "SELECT cost FROM unkept_spend") == [(Decimal("0.25"),)]
+    assert query(started, "SELECT cost FROM result") == []
 
 
 # --- how many jobs a user may run ---------------------------------------------------------------------------

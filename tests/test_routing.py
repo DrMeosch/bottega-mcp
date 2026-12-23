@@ -16,6 +16,7 @@ from PIL import Image
 
 from media_mcp.gateway import Gateway, GatewayError
 from tests.stubs import ALICE_FILE, ALICE_MASK_FILE, ALICE_TEXT_FILE, ALICE_TOKEN, BOB_TOKEN, Behaviour
+from tests.test_jobs import eventually
 
 FAILURES = [
     pytest.param(Behaviour(mode="http", status=402), "HTTP 402", id="402"),
@@ -304,6 +305,54 @@ def test_without_a_fallback_a_refusal_offers_nothing(stack):
     assert "do not send the same request again" in refused.text
     assert "retry_with_fallback" not in refused.text
     assert "retry_with_fallback" not in {tool["name"] for tool in alice.list_tools()}
+
+
+LITELLM = "litellm.ContentPolicyViolationError: the request was blocked"
+
+
+@pytest.mark.parametrize(
+    ("tool", "model", "mode"),
+    [
+        ("generate_image", "model-default", "http"),
+        ("generate_video", "video-default", "http"),
+        ("generate_video", "video-default", "failed"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("message", "refused"),
+    [(LITELLM, True), (f"upstream said {LITELLM}", False), ("bad request", False)],
+    ids=["litellm-name", "name-later", "plain-400"],
+)
+def test_a_refusal_through_litellm_is_known_by_the_name_of_its_exception(
+    stack, tool, model, mode, message, refused
+):
+    started = stack.start(public_url="https://media.example.org")
+    started.gateway.behaviours[model] = Behaviour(mode=mode, status=400, code="400", message=message)
+    answer = started.client(ALICE_TOKEN).call(tool, prompt="x")
+    assert answer.is_error is refused, answer.text
+    assert ("refused it for its content policy" in answer.text) is refused
+    calls = models(started) if tool == "generate_image" else started.gateway.video_calls("create")
+    assert len(calls) == (1 if refused else 2)
+
+
+def test_a_job_whose_second_attempt_was_refused_is_not_sent_again(started, alice):
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours["model-default"] = refusal
+    [job_id] = JOB_ID.findall(alice.call("generate_image", prompt="x").text)
+    eventually(lambda: _query(started, "SELECT state FROM job") == [("failed",)])
+    _query(started, "UPDATE job SET gateway_attempt = 2 RETURNING id")
+    answer = alice.call("retry_with_fallback", job_id=job_id)
+    assert "The other model refused the request too" in answer.text
+    assert models(started) == ["model-default"]
+
+
+def test_deleting_a_retried_result_deletes_the_prompt_of_the_refused_job(started, alice):
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours["model-default"] = refusal
+    [job_id] = JOB_ID.findall(alice.call("generate_image", prompt="a private thing").text)
+    result = alice.call("retry_with_fallback", job_id=job_id)
+    assert not alice.call("delete_result", handle=result.handle).is_error
+    assert _query(started, "SELECT id FROM job WHERE arguments ? 'prompt'") == []
 
 
 def _query(stack, sql: str) -> list[tuple]:

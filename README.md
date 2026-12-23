@@ -482,8 +482,9 @@ All model names come from configuration:
 A request that a model refuses for its content policy is **not** sent to the fallback by itself. The answer says
 so, names the other model, and asks the chat model to ask the user; when the user says yes,
 `retry_with_fallback` sends that one request to the fallback model. A refusal is recognised by the error's code or
-type (`content_policy_violation`, `moderation_blocked` or `content_filter`, as in the OpenAI API), never by its
-text; an error without such a code counts like any other.
+type (`content_policy_violation`, `moderation_blocked` or `content_filter`, as in the OpenAI API), or by a message
+that starts with `litellm.ContentPolicyViolationError:`, the name LiteLLM gives its own exception. No other words
+in a message count; any other error counts like any failure.
 
 Any other request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
 result, or a result that is not a readable image (for videos: a failed job, no video after

@@ -955,3 +955,18 @@ def test_a_position_that_names_no_result_shows_the_newest(started, alice, signed
     assert page.status_code == 200
     assert picks_of(page, "image") == handles[:1]
     assert "image_page" not in page.text
+
+
+def test_the_retry_button_is_shown_only_when_the_request_can_be_sent_on(stack):
+    started = stack.start(**admin_settings(**CAPABILITIES, mask_fallback_model=None))
+    browser = Browser(started)
+    browser.sign_in()
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours.update({"model-default": refusal, "model-mask": refusal})
+    can = finished(browser, job_of(send(browser, "generate_image", {"prompt": "x"})))
+    assert "Send to the other model" in can.text
+    image = [("image_file", png(64, 64, (1, 2, 3)))]
+    cannot = finished(browser, job_of(send(browser, "edit_image", {"prompt": "x"}, image)))
+    assert "content policy" in cannot.text
+    assert "Send to the other model" not in cannot.text
+    browser.close()

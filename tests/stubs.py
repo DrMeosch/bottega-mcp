@@ -240,6 +240,8 @@ class Behaviour:
     status: int = 500
     # The code of the error of a failed request or video job (None: no code, or the stub's own for a job).
     code: str | None = None
+    # Its message (None: the stub's own).
+    message: str | None = None
     size: tuple[int, int] | None = None
     as_url: bool = False
     noise: bool = False
@@ -261,6 +263,8 @@ class Behaviour:
     seconds: float = 0.0
     # What the call cost, sent in LiteLLM's cost header (None: no header).
     cost: str | None = None
+    # Video jobs: what the status checks report it cost (None: nothing).
+    poll_cost: str | None = None
     # Video models: the endpoints that make a new video from one of this model (others answer HTTP 500, as
     # LiteLLM does for a provider without them).
     endpoints: tuple[str, ...] = ("edits", "remix")
@@ -454,7 +458,10 @@ class GatewayStub:
             elif job.behaviour.mode != "stuck":
                 due = time.monotonic() - job.started >= job.behaviour.seconds
                 job.status = "completed" if job.polls > job.behaviour.polls and due else "in_progress"
-            return JSONResponse(self._video_object(video_id))
+            headers = (
+                {"x-litellm-response-cost": job.behaviour.poll_cost} if job.behaviour.poll_cost else None
+            )
+            return JSONResponse(self._video_object(video_id), headers=headers)
 
         async def video_content(request: Request) -> Response:
             video_id = request.path_params["video_id"]
@@ -523,7 +530,7 @@ class GatewayStub:
     def _start(self, model: str) -> Response:
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return _failure(model, behaviour.status, behaviour.code)
+            return _failure(model, behaviour.status, behaviour.code, behaviour)
         # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
         video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
         self.jobs[video_id] = VideoJob(model, behaviour)
@@ -543,7 +550,8 @@ class GatewayStub:
 
     def _video_object(self, video_id: str) -> dict[str, object]:
         job = self.jobs[video_id]
-        error = {"code": job.behaviour.code or "stub_failed", "message": f"stub failure for {job.model}"}
+        message = job.behaviour.message or f"stub failure for {job.model}"
+        error = {"code": job.behaviour.code or "stub_failed", "message": message}
         return {
             "id": video_id,
             "object": "video",
@@ -562,7 +570,7 @@ class GatewayStub:
         model = str(record["model"])
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return _failure(model, behaviour.status, behaviour.code)
+            return _failure(model, behaviour.status, behaviour.code, behaviour)
         if behaviour.mode == "empty":
             return JSONResponse({"created": 0, "data": []}, headers=_cost_header(behaviour))
         if behaviour.mode == "garbage":
@@ -601,9 +609,13 @@ def _cost_header(behaviour: Behaviour) -> dict[str, str]:
     return {} if behaviour.cost is None else {"x-litellm-response-cost": behaviour.cost}
 
 
-def _failure(model: str, status: int, code: str | None = None) -> Response:
-    error = {"message": f"stub failure for {model}", **({"code": code} if code else {})}
-    return JSONResponse({"error": error}, status_code=status)
+def _failure(
+    model: str, status: int, code: str | None = None, behaviour: Behaviour | None = None
+) -> Response:
+    message = (behaviour and behaviour.message) or f"stub failure for {model}"
+    error = {"message": message, **({"code": code} if code else {})}
+    headers = _cost_header(behaviour) if behaviour else None
+    return JSONResponse({"error": error}, status_code=status, headers=headers)
 
 
 def _parse_size(value: object) -> tuple[int, int] | None:

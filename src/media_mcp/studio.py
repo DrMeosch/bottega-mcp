@@ -58,7 +58,7 @@ from .pages import (
     unavailable_page,
 )
 from .routing import EXTEND_VIDEO, REMIX_VIDEO, capability_models
-from .service import HANDLE, MAX_PROMPT_CHARS, RETRY_OF, UPLOAD_PREFIX, VIDEO_HANDLE, Caller
+from .service import HANDLE, MAX_PROMPT_CHARS, UPLOAD_PREFIX, VIDEO_HANDLE, Caller, retry_arguments
 from .store import ResultRow
 from .tools import Registry, Tool
 from .uploads import Form, FormLimits, UploadRefused, read_form
@@ -183,7 +183,7 @@ FILE_FIELDS = {
 }
 # The lists of kept results each form offers to pick from (each an argument). A list's Newer and Older buttons
 # send the form with SHOW_FIELD (`<list>:before:<handle>` or `<list>:after:<handle>`) to show it again with
-# other results, and no job; the field `<list>page_response` keeps where each list stands.
+# other results, and no job; the field `<list>_page` keeps where each list stands.
 PICK_LISTS = {
     "generate_image": ("reference_images",),
     "edit_image": ("image", "reference_images"),
@@ -513,8 +513,11 @@ class Studio:
     def _retry_form(self, viewer: AdminViewer, job: Job) -> str:
         """For a request of the admin that a model refused for its content policy: the button that sends it to
         the other model, which only the admin decides."""
-        offered = self._registry.get(RETRY_TOOL) is not None and RETRY_OF not in job.arguments
-        if job.error_kind != "refused" or job.user_id != viewer.user_id or not offered:
+        if job.user_id != viewer.user_id or self._registry.get(RETRY_TOOL) is None:
+            return ""
+        try:
+            retry_arguments(self._settings, job)
+        except ToolError:
             return ""
         return (
             f'<form method="post" action="{job.id}/retry">{self._admin.form_field(viewer, "")}'

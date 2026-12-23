@@ -266,6 +266,12 @@ class Progress:
         """Record the gateway's video id at once, so that a restart resumes the video instead of losing it."""
         await self._runner._gateway_started(self.job_id, start)
 
+    def video_cost(self, model: str, cost: Decimal) -> None:
+        """What the running gateway video costs, as the gateway reports it after its start."""
+        active = self._runner._active.get(self.job_id)
+        if active is not None and cost:
+            active.owed = (model, cost)
+
     async def spent(self, model: str, cost: Decimal | None) -> None:
         """Count what a model call cost that gave no result to keep (None: the gateway did not say). A video's
         cost is counted without this, from its start, when it fails or is cancelled."""
@@ -274,14 +280,15 @@ class Progress:
 
     @contextlib.contextmanager
     def keeping(self) -> Iterator[None]:
-        """While the result is kept: from here on its own row counts what it cost, unless keeping it fails."""
+        """While the result is stored: from here on its own row counts what it cost, unless storing it fails
+        or is cancelled."""
         active = self._runner._active.get(self.job_id)
         owed = None if active is None else active.owed
         if active is not None:
             active.owed = None
         try:
             yield
-        except Exception:
+        except BaseException:
             if active is not None:
                 active.owed = owed
             raise

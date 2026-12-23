@@ -62,8 +62,10 @@ RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 # Bytes at the start of a video that are enough to recognise its type.
 VIDEO_HEAD_BYTES = 12
 # The codes (or types) of an error that says the model refused the request for its content policy, as the
-# OpenAI API has them. Only codes count, never words in a message.
+# OpenAI API has them. LiteLLM sends the HTTP status as the code, and names its own exception at the very
+# start of the message: that name counts too. No other words in a message do.
 REFUSAL_CODES = frozenset({"content_policy_violation", "moderation_blocked", "content_filter"})
+LITELLM_REFUSAL = "litellm.ContentPolicyViolationError:"
 # The header in which LiteLLM reports what a call cost, in US dollars.
 COST_HEADER = "x-litellm-response-cost"
 MAX_VIDEO_ID_CHARS = 4096
@@ -235,6 +237,7 @@ class Gateway:
         poll_interval: float,
         destination: Path,
         make_room: Callable[[int], int],
+        on_cost: Callable[[Decimal], None],
         trouble: Trouble | None = None,
     ) -> Video:
         """Wait for the video job `video_id` to complete, and download the video.
@@ -245,7 +248,7 @@ class Gateway:
         Also after a restart: the job is only looked at, never started again. The video is streamed into
         the file `destination`, which the caller creates and deletes. When the disk is full,
         `make_room(bytes)` deletes old results (returning how many) and the write goes on from the byte
-        where it stopped.
+        where it stopped. `on_cost` gets each cost a status check reports, at once: the job may still fail.
         """
         # The id is opaque (LiteLLM's are base64), so it is escaped as one path segment.
         path = "videos/" + quote(video_id, safe="")
@@ -258,7 +261,9 @@ class Gateway:
 
         while True:
             response, job = await self._retrying(check, poll_interval, trouble)
-            cost = _cost(response, job) or cost
+            if (reported := _cost(response, job)) is not None:
+                cost = reported
+                on_cost(cost)
             status = job.get("status")
             if status == VIDEO_DONE:
                 break
@@ -361,6 +366,7 @@ class Gateway:
 def _started(response: httpx2.Response) -> StartedVideo:
     """The id of a video job the gateway answered a start with, and its cost."""
     job = _json_object(response)
+    cost = _cost(response, job)
     video_id = job.get("id")
     if (
         not isinstance(video_id, str)
@@ -368,10 +374,10 @@ def _started(response: httpx2.Response) -> StartedVideo:
         or len(video_id) > MAX_VIDEO_ID_CHARS
         or not video_id.isprintable()
     ):
-        raise GatewayError("the gateway answered without a video id")
+        raise GatewayError("the gateway answered without a video id", cost=cost)
     if job.get("status") in VIDEO_FAILED:
-        raise GatewayError(_failure_text(job), refused=_is_refusal(job.get("error")))
-    return StartedVideo(video_id, _cost(response, job))
+        raise GatewayError(_failure_text(job), refused=_is_refusal(job.get("error")), cost=cost)
+    return StartedVideo(video_id, cost)
 
 
 def _veo_image(image: InputImage) -> dict[str, str]:
@@ -386,7 +392,9 @@ def _json_object(response: httpx2.Response) -> dict[str, object]:
         body = None
     if not isinstance(body, dict):
         # Such as a proxy's error page, which may pass (a start is never tried again, whatever this says).
-        raise GatewayError("the gateway answered with something that is not JSON", retryable=True)
+        raise GatewayError(
+            "the gateway answered with something that is not JSON", retryable=True, cost=_cost(response, None)
+        )
     return body
 
 
@@ -426,26 +434,27 @@ def _transport_error(exc: httpx2.HTTPError) -> GatewayError:
 
 
 def _status_error(response: httpx2.Response) -> GatewayError:
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
     return GatewayError(
         _error_text(response),
         status=response.status_code,
         retryable=response.status_code in RETRYABLE_STATUSES,
-        refused=_is_refusal(_error_of(response)),
+        refused=_is_refusal(body.get("error") if isinstance(body, dict) else None),
+        cost=_cost(response, body),
     )
-
-
-def _error_of(response: httpx2.Response) -> object:
-    """The `error` of an error answer, when it has one."""
-    try:
-        body = response.json()
-    except ValueError:
-        return None
-    return body.get("error") if isinstance(body, dict) else None
 
 
 def _is_refusal(error: object) -> bool:
     """Whether an error of the gateway says that the model refused the request for its content policy."""
-    return isinstance(error, dict) and any(
+    if not isinstance(error, dict):
+        return False
+    message = error.get("message")
+    if isinstance(message, str) and message.startswith(LITELLM_REFUSAL):
+        return True
+    return any(
         isinstance(value, str) and value.lower() in REFUSAL_CODES
         for value in (error.get("code"), error.get("type"))
     )

@@ -244,6 +244,39 @@ def _job_work(tool: str, work: Callable[[Progress], Awaitable[Done]]) -> Work:
     return run
 
 
+def retry_arguments(settings: Settings, job: Job) -> dict[str, Any]:
+    """The arguments that send the refused request of `job` to the fallback model; ToolFailure when that
+    cannot be done."""
+    arguments = dict(job.arguments)
+    if job.state != "failed" or job.error_kind != "refused":
+        raise ToolFailure(
+            f"Job {job.id} was not refused for a content policy, so it cannot be sent to another model.",
+            "conflict",
+        )
+    # A second attempt already went to the fallback model.
+    if RETRY_OF in arguments or job.gateway_attempt == 2:
+        raise ToolFailure(f"The other model refused the request too (job {job.id}).", "conflict")
+    if job.tool not in ("generate_image", "edit_image", GENERATE_VIDEO):
+        raise ToolFailure("No other model can do this: only the model that made a video changes it.")
+    if not arguments.get("prompt"):
+        raise ToolFailure(f"The request of job {job.id} is no longer kept. Make it again.", "not_found")
+    if job.tool == GENERATE_VIDEO:
+        route = generation_route(
+            settings,
+            last_frame=bool(arguments.get(INPUT_LAST_FRAME)),
+            references=bool(arguments.get(REFERENCE_IMAGES)),
+        )
+    else:
+        route = route_for(settings, quality=arguments.get("quality"), masked=bool(arguments.get("mask")))
+    to_fallback(route)
+    for name, value in arguments.items():
+        if name in ("image", "mask", INPUT_LAST_FRAME):
+            arguments[name] = _reference_of(value)
+        elif name == REFERENCE_IMAGES:
+            arguments[name] = [_reference_of(ref) for ref in value]
+    return arguments
+
+
 async def _not_started(model: str) -> StartedVideo:
     raise GatewayError(f"{model} cannot be started again after a restart")
 
@@ -467,29 +500,13 @@ class MediaService:
     async def retry_refused(self, caller: Caller, job: Job) -> Plan:
         """The request of a job that a model refused for its content policy, once more, for the fallback model
         alone. The user asked for that: nothing sends a refused request on by itself."""
-        arguments = dict(job.arguments)
-        if job.state != "failed" or job.error_kind != "refused":
-            raise ToolFailure(
-                f"Job {job.id} was not refused for a content policy, so it cannot be sent to another model.",
-                "conflict",
-            )
-        if RETRY_OF in arguments:
-            raise ToolFailure(f"The other model refused the request too (job {job.id}).", "conflict")
+        arguments = retry_arguments(self._settings, job)
         tools: dict[str, Callable[..., Awaitable[Plan]]] = {
             "generate_image": self.generate,
             "edit_image": self.edit,
             GENERATE_VIDEO: self.generate_video,
         }
-        make = tools.get(job.tool)
-        if make is None:
-            raise ToolFailure("No other model can do this: only the model that made a video changes it.")
-        if not arguments.get("prompt"):
-            raise ToolFailure(f"The request of job {job.id} is no longer kept. Make it again.", "not_found")
-        for name, value in arguments.items():
-            if name in ("image", "mask", INPUT_LAST_FRAME):
-                arguments[name] = _reference_of(value)
-            elif name == REFERENCE_IMAGES:
-                arguments[name] = [_reference_of(ref) for ref in value]
+        make = tools[job.tool]
         plan = await make(caller, **arguments, only_fallback=True)
         return replace(plan, arguments={**plan.arguments, RETRY_OF: job.id})
 
@@ -707,7 +724,11 @@ class MediaService:
             trouble = Trouble()
             with self._time_limit(limit, trouble):
                 if gateway is None:
-                    started = await start(model)
+                    try:
+                        started = await start(model)
+                    except GatewayError as exc:
+                        await progress.spent(model, exc.cost)
+                        raise
                     video_id, cost = started.video_id, started.cost
                     await progress.gateway_started(
                         GatewayStart(
@@ -720,13 +741,19 @@ class MediaService:
                             cost,
                         )
                     )
-                video = await self._gateway.finish_video(
-                    video_id,
-                    poll_interval=self._settings.video_poll_interval,
-                    destination=destination,
-                    make_room=self._store.make_room,
-                    trouble=trouble,
-                )
+                try:
+                    video = await self._gateway.finish_video(
+                        video_id,
+                        poll_interval=self._settings.video_poll_interval,
+                        destination=destination,
+                        make_room=self._store.make_room,
+                        on_cost=functools.partial(progress.video_cost, model),
+                        trouble=trouble,
+                    )
+                except GatewayError as exc:
+                    if exc.cost:
+                        progress.video_cost(model, exc.cost)
+                    raise
             return Video(video.path, video.size, video.mime_type, video.cost or cost), video_id
 
         with self._store.temp_file() as destination:
@@ -747,10 +774,9 @@ class MediaService:
             if resumed and resumed.primary_error and resumed.primary_model:
                 held_note = f"fallback after {resumed.primary_model} failed: {resumed.primary_error}"
             (video, video_id), model, note = await self._run(tool, "Video", route, attempt, progress.job_id)
-            with progress.keeping():
-                return await self._keep_video(
-                    scope, video, model, note or held_note, prompt, progress.job_id, video_id, tool, client
-                )
+            return await self._keep_video(
+                scope, video, model, note or held_note, prompt, progress, video_id, tool, client
+            )
 
     @staticmethod
     @contextlib.contextmanager
@@ -770,27 +796,28 @@ class MediaService:
         model: str,
         note: str | None,
         prompt: str | None,
-        job_id: str,
+        progress: Progress,
         video_id: str,
         tool: str,
         client: str | None,
     ) -> Done:
         try:
-            stored = await self._store.add(
-                scope,
-                video.path,
-                kind="video",
-                mime_type=video.mime_type,
-                model=model,
-                provenance=Provenance(
-                    prompt=prompt,
-                    job_id=job_id,
-                    cost=video.cost,
-                    gateway_video_id=video_id,
-                    tool=tool,
-                    caller=client,
-                ),
-            )
+            with progress.keeping():
+                stored = await self._store.add(
+                    scope,
+                    video.path,
+                    kind="video",
+                    mime_type=video.mime_type,
+                    model=model,
+                    provenance=Provenance(
+                        prompt=prompt,
+                        job_id=progress.job_id,
+                        cost=video.cost,
+                        gateway_video_id=video_id,
+                        tool=tool,
+                        caller=client,
+                    ),
+                )
         except StoreFullError:
             raise ToolFailure("The result video is too large to keep.", "storage") from None
         await self._store.poster(stored)
@@ -815,7 +842,7 @@ class MediaService:
                     model=result.model,
                     provenance=provenance,
                 )
-        except Exception as exc:
+        except BaseException as exc:
             await progress.spent(result.model, result.cost)
             if isinstance(exc, StoreFullError):
                 raise ToolFailure("The result image is too large to keep.", "storage") from None
@@ -944,7 +971,7 @@ class MediaService:
     ) -> ModelResult:
         async def attempt(model: str) -> tuple[Image, images.ImageInfo]:
             try:
-                return await self._attempt(model, call)
+                return await self._attempt(model, call, progress)
             except GatewayError as exc:
                 await progress.spent(model, exc.cost)
                 raise
@@ -984,7 +1011,7 @@ class MediaService:
         return result, route.primary, None
 
     async def _attempt(
-        self, model: str, call: Callable[[str], Awaitable[Image]]
+        self, model: str, call: Callable[[str], Awaitable[Image]], progress: Progress
     ) -> tuple[Image, images.ImageInfo]:
         image = await call(model)
         try:
@@ -993,6 +1020,9 @@ class MediaService:
             raise GatewayError(
                 "the model returned data that is not a readable image", cost=image.cost
             ) from None
+        except anyio.get_cancelled_exc_class():
+            await progress.spent(model, image.cost)
+            raise
         return image, info
 
     async def _respond(

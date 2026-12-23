@@ -217,6 +217,22 @@ async def test_a_second_server_starts_once_the_first_stopped(database_url):
 
 
 @pytest.mark.anyio
+async def test_the_database_probes_the_connection_that_holds_the_lock(database_url):
+    db = Database(database_url)
+    await db.open()
+    try:
+        assert db._instance is not None
+        cursor = await db._instance.execute(
+            "SELECT current_setting('tcp_keepalives_idle')::int "
+            "+ current_setting('tcp_keepalives_count')::int * current_setting('tcp_keepalives_interval')::int"
+        )
+        [(seconds,)] = await cursor.fetchall()
+        assert 0 < seconds <= 300
+    finally:
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_the_lock_is_taken_again_after_the_connection_is_lost(database_url):
     db = Database(database_url)
     await db.open()

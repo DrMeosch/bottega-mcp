@@ -6,7 +6,7 @@ address under /images/admin/ answers 404, as an unknown download link does.
 
 The pages are rendered on the server like the gallery's, and share its result pages (`gallery.ResultPages`,
 with every user's results in scope): no script, nothing from another origin, a strict
-Content-Security-Policy, never cached, every stored text esc. Every page but the sign-in form needs the
+Content-Security-Policy, never cached, every stored text escaped. Every page but the sign-in form needs the
 session of a sign-in (`admin_auth`); every post needs the form token of the session (or of the sign-in form)
 and is refused when it comes from another site. An admin session grants nothing on REST or MCP, and the admin
 routes take no gallery link.
