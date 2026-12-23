@@ -13,7 +13,7 @@ import httpx2
 import pytest
 from PIL import Image
 
-from media_mcp import gallery, studio
+from media_mcp import pages, studio
 from media_mcp.admin_auth import SESSION_COOKIE
 from media_mcp.images import mask_for
 from tests.stubs import ALICE_TOKEN, GROUND, MARK, Behaviour, mask_png, noisy_png, png, turned_photo
@@ -178,7 +178,7 @@ def test_the_studio_policy_is_the_admin_policy_with_its_own_script_only():
     for word in ("unsafe-inline", "unsafe-eval", "nonce-", "strict-dynamic", "http:", "https:", "data:", "*"):
         assert word not in policy
     assert "connect-src" not in policy  # default-src 'none' forbids every request of a script
-    admin = gallery.CONTENT_SECURITY_POLICY
+    admin = pages.CONTENT_SECURITY_POLICY
     assert "script-src" not in admin
     # the same policy, plus the studio's style, images of a chosen file and the script
     assert (
@@ -706,14 +706,13 @@ def test_only_the_studio_pages_allow_a_script_and_every_other_admin_page_keeps_i
     _, handle = made(signed_in, started, "generate_image", {"prompt": "x"})
     for path in ("", "results/", f"results/{handle}", f"results/{handle}/thumb", "jobs/", "stats", "nothing"):
         response = signed_in.get(ADMIN + path)
-        assert response.headers["content-security-policy"] == gallery.CONTENT_SECURITY_POLICY, path
+        assert response.headers["content-security-policy"] == pages.CONTENT_SECURITY_POLICY, path
         assert "<script" not in response.text
     for path in ("", "generate_image", "edit_image", "generate_video", "jobs/job_" + "c" * 22):
         assert_studio_headers(signed_in.get(STUDIO + path))
     signed_out = Browser(started)
     assert (
-        signed_out.get(ADMIN + "sign-in").headers["content-security-policy"]
-        == gallery.CONTENT_SECURITY_POLICY
+        signed_out.get(ADMIN + "sign-in").headers["content-security-policy"] == pages.CONTENT_SECURITY_POLICY
     )
     signed_out.close()
 

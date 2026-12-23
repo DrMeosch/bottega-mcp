@@ -34,46 +34,31 @@ from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
 from . import images
-from .admin import (
-    ADMIN_HEADERS,
-    ADMIN_PATH,
-    AdminPages,
-    AdminViewer,
-    _duration,
-    _job_line,
-    _job_not_found,
-    _redirect,
-    _state_badge,
-    secured,
-)
+from .admin import ADMIN_HEADERS, ADMIN_PATH, AdminPages, AdminViewer, secured
 from .config import Settings
 from .db import DatabaseUnavailable
 from .errors import STATUS, kind_of
-from .gallery import (
+from .jobs import ID_PATTERN, Job
+from .links import LinkSigner
+from .openwebui import User
+from .pages import (
     CONTENT_SECURITY_POLICY,
     FORM_FIELD,
     STYLE,
     STYLE_HASH,
-    _e,
-    _notice,
-    _prompt_start,
-    _unavailable,
+    esc,
+    job_duration,
+    job_line,
+    job_not_found,
+    notice_page,
     page_of,
+    prompt_start,
+    redirect,
+    state_badge,
+    unavailable_page,
 )
-from .jobs import ID_PATTERN, Job
-from .openwebui import User
-from .service import (
-    EXTEND_VIDEO,
-    HANDLE,
-    MAX_PROMPT_CHARS,
-    REMIX_VIDEO,
-    RETRY_OF,
-    UPLOAD_PREFIX,
-    VIDEO_HANDLE,
-    Caller,
-    LinkSigner,
-    capability_models,
-)
+from .routing import EXTEND_VIDEO, REMIX_VIDEO, capability_models
+from .service import HANDLE, MAX_PROMPT_CHARS, RETRY_OF, UPLOAD_PREFIX, VIDEO_HANDLE, Caller
 from .store import ResultRow
 from .tools import Registry, Tool
 from .uploads import Form, FormLimits, UploadRefused, read_form
@@ -198,7 +183,7 @@ FILE_FIELDS = {
 }
 # The lists of kept results each form offers to pick from (each an argument). A list's Newer and Older buttons
 # send the form with SHOW_FIELD (`<list>:before:<handle>` or `<list>:after:<handle>`) to show it again with
-# other results, and no job; the field `<list>_page` keeps where each list stands.
+# other results, and no job; the field `<list>page_response` keeps where each list stands.
 PICK_LISTS = {
     "generate_image": ("reference_images",),
     "edit_image": ("image", "reference_images"),
@@ -341,7 +326,7 @@ class Studio:
 
     async def to_home(self, request: Request) -> Response:
         viewer = await self._viewer(request)
-        return viewer if isinstance(viewer, Response) else _redirect("studio/")
+        return viewer if isinstance(viewer, Response) else redirect("studio/")
 
     async def home(self, request: Request) -> Response:
         viewer = await self._viewer(request)
@@ -350,32 +335,32 @@ class Studio:
         try:
             jobs = await self._runner.find(viewer.user_id, limit=RECENT_JOBS)
         except DatabaseUnavailable:
-            return _unavailable()
+            return unavailable_page()
         tiles = "".join(
-            f'<li><a href="{tool.name}"><strong>{_e(TITLES[tool.name][0])}</strong>'
-            f'<span class="small">{_e(TITLES[tool.name][1])}</span></a></li>'
+            f'<li><a href="{tool.name}"><strong>{esc(TITLES[tool.name][0])}</strong>'
+            f'<span class="small">{esc(TITLES[tool.name][1])}</span></a></li>'
             for tool in self.tools()
         )
         now = time.time()
         if jobs:
             listing = (
-                '<ul class="rows">' + "".join(_job_line(job, now, prefix="jobs/") for job in jobs) + "</ul>"
+                '<ul class="rows">' + "".join(job_line(job, now, prefix="jobs/") for job in jobs) + "</ul>"
             )
         else:
             listing = '<p class="empty">Nothing made in the studio yet.</p>'
         mine = [
-            f'<a href="{viewer.root}results/?user={_e(quote(viewer.user_id, safe=""))}">'
+            f'<a href="{viewer.root}results/?user={esc(quote(viewer.user_id, safe=""))}">'
             "in the results list</a>"
         ]
         if self._links is not None:
             token = self._links.gallery_url(viewer.user_id)[0].rstrip("/").rsplit("/", 1)[1]
-            mine.append(f'<a href="{viewer.root}../gallery/{_e(token)}/">in your gallery</a>')
+            mine.append(f'<a href="{viewer.root}../gallery/{esc(token)}/">in your gallery</a>')
         body = (
             self._admin.chrome(viewer)
             + '<header><div class="bar"><h1>Studio</h1></div></header><main>'
             + f'<ul class="tools">{tiles}</ul>'
             + '<p class="small">Each request runs as a job of the admin account '
-            + f"({_e(viewer.user_id)}); its result is kept like any other: find it "
+            + f"({esc(viewer.user_id)}); its result is kept like any other: find it "
             + " and ".join(mine)
             + ".</p>"
             + f"<h2>Your latest requests</h2>{listing}</main>"
@@ -388,7 +373,7 @@ class Studio:
             return viewer
         tool = self._tool(request.path_params["tool"])
         if tool is None:
-            return _notice(404, "Not found", "There is no such page.")
+            return notice_page(404, "Not found", "There is no such page.")
         values: Values = {
             name: [value] for name, value in request.query_params.items() if name in ("image", "video")
         }
@@ -403,7 +388,7 @@ class Studio:
             return viewer
         tool = self._tool(request.path_params["tool"])
         if tool is None:
-            return _notice(404, "Not found", "There is no such page.")
+            return notice_page(404, "Not found", "There is no such page.")
         limits = FormLimits(
             text=(
                 *TEXT_FIELDS[tool.name],
@@ -462,7 +447,7 @@ class Studio:
                 viewer, tool, values, Problem(500, "The request failed unexpectedly.")
             )
         logger.info("studio tool=%s job=%s started", tool.name, job_id[:12])
-        return _redirect(f"jobs/{job_id}")
+        return redirect(f"jobs/{job_id}")
 
     async def job(self, request: Request) -> Response:
         viewer = await self._viewer(request)
@@ -470,24 +455,24 @@ class Studio:
             return viewer
         job_id = request.path_params["job_id"]
         if not ID_PATTERN.fullmatch(job_id):
-            return _job_not_found()
+            return job_not_found()
         try:
             job = await self._runner.get(None, job_id)
             row = await self._store.row(None, job.result_handle) if job and job.result_handle else None
         except DatabaseUnavailable:
-            return _unavailable()
+            return unavailable_page()
         if job is None:
-            return _job_not_found()
+            return job_not_found()
         title = TITLES.get(job.tool, (job.tool, ""))[0]
         prompt = job.arguments.get("prompt") if isinstance(job.arguments.get("prompt"), str) else None
         state = (
-            f'<div class="state">{_state_badge(job.state)}<span class="small">{_e(job.tool)}</span>'
-            f'<span class="small">{_duration(job, time.time())}</span>'
+            f'<div class="state">{state_badge(job.state)}<span class="small">{esc(job.tool)}</span>'
+            f'<span class="small">{job_duration(job, time.time())}</span>'
             f'<a class="small" href="../../jobs/{job.id}">Job details</a></div>'
         )
         parts = [state]
         if prompt:
-            parts.append(f'<p class="prompt">{_e(_prompt_start(prompt))}</p>')
+            parts.append(f'<p class="prompt">{esc(prompt_start(prompt))}</p>')
         refresh = None
         if job.state == "running":
             refresh = (
@@ -502,9 +487,9 @@ class Studio:
                 "</form></div>"
             )
         elif job.state == "failed":
-            parts.append(f'<p class="alert" role="alert">{_e(job.error or "The request failed.")}</p>')
+            parts.append(f'<p class="alert" role="alert">{esc(job.error or "The request failed.")}</p>')
             parts.append(
-                f'<div class="actions"><a class="button primary" href="../{_e(job.tool)}">Try again</a>'
+                f'<div class="actions"><a class="button primary" href="../{esc(job.tool)}">Try again</a>'
                 f"{self._retry_form(viewer, job)}</div>"
             )
         elif job.state == "cancelled":
@@ -517,7 +502,7 @@ class Studio:
             parts.append('<p class="hint">The result is no longer kept.</p>')
         body = (
             self._admin.chrome(viewer)
-            + f'<header><div class="bar"><a class="back" href="../">&larr; Studio</a><h1>{_e(title)}</h1>'
+            + f'<header><div class="bar"><a class="back" href="../">&larr; Studio</a><h1>{esc(title)}</h1>'
             + "</div></header>"
             + "<main>"
             + "".join(parts)
@@ -543,16 +528,16 @@ class Studio:
         job_id = request.path_params["job_id"]
         tool = self._registry.get(RETRY_TOOL)
         if tool is None or not ID_PATTERN.fullmatch(job_id):
-            return _job_not_found()
+            return job_not_found()
         caller = Caller(user=User(viewer.user_id, "admin"), client=STUDIO_CLIENT, any_result=True)
         try:
             answer = await self._registry.call(
                 tool, caller, {"job_id": job_id, "background": True}, STUDIO_CLIENT
             )
         except ToolError as exc:
-            return _notice(STATUS[kind_of(exc)], "Not sent to the other model", str(exc))
+            return notice_page(STATUS[kind_of(exc)], "Not sent to the other model", str(exc))
         new_id = (answer.job or {}).get("job_id")
-        return _redirect(f"../{new_id}")
+        return redirect(f"../{new_id}")
 
     async def script(self, request: Request) -> Response:
         viewer = await self._viewer(request)
@@ -560,7 +545,7 @@ class Studio:
             viewer.headers.update(STUDIO_HEADERS)
             return viewer
         if request.path_params["name"] != SCRIPT_NAME:
-            response = _notice(404, "Not found", "There is no such file.")
+            response = notice_page(404, "Not found", "There is no such file.")
             response.headers.update(STUDIO_HEADERS)
             return response
         return Response(SCRIPT, media_type="text/javascript; charset=utf-8", headers=SCRIPT_HEADERS)
@@ -646,7 +631,7 @@ class Studio:
                 for name in lists
             }
         except DatabaseUnavailable:
-            return _unavailable()
+            return unavailable_page()
         root = viewer.root
         fields: list[str] = []
         if tool.name == "generate_image":
@@ -720,7 +705,7 @@ class Studio:
                 )
             )
         title, blurb = TITLES[tool.name]
-        alert = f'<p class="alert" role="alert">{_e(problem.message)}</p>' if problem else ""
+        alert = f'<p class="alert" role="alert">{esc(problem.message)}</p>' if problem else ""
         if not kept_files:
             alert += (
                 '<p class="note" role="status">Files are not kept while other results are shown: '
@@ -744,8 +729,8 @@ class Studio:
         body = (
             self._admin.chrome(viewer)
             + '<header><div class="bar"><a class="back" href="./">&larr; Studio</a>'
-            + f"<h1>{_e(title)}</h1></div></header>"
-            + f'<main>{alert}<p class="small lead">{_e(blurb)}</p>{form}</main>'
+            + f"<h1>{esc(title)}</h1></div></header>"
+            + f'<main>{alert}<p class="small lead">{esc(blurb)}</p>{form}</main>'
         )
         return _studio_page(
             f"{title} - media-mcp studio",
@@ -821,14 +806,14 @@ def _first(values: Values, name: str) -> str:
 def _prompt_field(values: Values, hint: str) -> str:
     return (
         f'<label>Prompt<textarea name="prompt" required maxlength="{MAX_PROMPT_CHARS}" rows="4" '
-        f'placeholder="{_e(hint)}">{_e(_first(values, "prompt"))}</textarea></label>'
+        f'placeholder="{esc(hint)}">{esc(_first(values, "prompt"))}</textarea></label>'
     )
 
 
 def _choice(label: str, name: str, values: Values, options: list[str], default: str) -> str:
     current = _first(values, name)
-    choices = f'<option value="">{_e(default)}</option>' + "".join(
-        f'<option value="{_e(option)}"{" selected" if option == current else ""}>{_e(option)}</option>'
+    choices = f'<option value="">{esc(default)}</option>' + "".join(
+        f'<option value="{esc(option)}"{" selected" if option == current else ""}>{esc(option)}</option>'
         for option in options
     )
     return f'<label>{label}<select name="{name}">{choices}</select></label>'
@@ -840,10 +825,10 @@ def _number(
     low, high = bounds
     limits = (f' min="{low}"' if low is not None else "") + (f' max="{high}"' if high is not None else "")
     current = _first(values, name)
-    shown = f' value="{_e(current)}"' if current else ""
+    shown = f' value="{esc(current)}"' if current else ""
     return (
         f'<label>{label}<input type="number" name="{name}" inputmode="numeric"{limits}{shown} '
-        f'placeholder="{_e(placeholder)}"></label>'
+        f'placeholder="{esc(placeholder)}"></label>'
     )
 
 
@@ -852,12 +837,12 @@ def _thumb(root: str, row: ResultRow) -> str:
 
 
 def _pick(root: str, row: ResultRow, name: str, kind: str, checked: bool, *, source: bool = False) -> str:
-    caption = _prompt_start(row.prompt) or row.handle
+    caption = prompt_start(row.prompt) or row.handle
     full = f' data-source="{root}results/{row.handle}/file"' if source else ""
     return (
-        f'<li><label class="pick" title="{_e(caption)}"><input type="{kind}" name="{name}" '
+        f'<li><label class="pick" title="{esc(caption)}"><input type="{kind}" name="{name}" '
         f'value="{row.handle}"{full}{" checked" if checked else ""}>{_thumb(root, row)}'
-        f'<span class="cap">{_e(caption)}</span></label></li>'
+        f'<span class="cap">{esc(caption)}</span></label></li>'
     )
 
 
@@ -865,7 +850,7 @@ def _pager(tool: str, picks: Picks) -> str:
     """Where a pick list stands (kept by the form), and its buttons to the newer and the older results: they
     send the form to show it again, back at this list (`#<list>-picks`)."""
     spec = picks.at.spec()
-    kept = f'<input type="hidden" name="{PAGE_FIELD.format(picks.name)}" value="{_e(spec)}">' if spec else ""
+    kept = f'<input type="hidden" name="{PAGE_FIELD.format(picks.name)}" value="{esc(spec)}">' if spec else ""
     if picks.newer is None and picks.older is None:
         return kept
 
@@ -873,7 +858,7 @@ def _pager(tool: str, picks: Picks) -> str:
         if position is None:
             return "<span></span>"
         return (
-            f'<button type="submit" name="{SHOW_FIELD}" value="{picks.name}:{_e(position.spec())}" '
+            f'<button type="submit" name="{SHOW_FIELD}" value="{picks.name}:{esc(position.spec())}" '
             f'formaction="{tool}#{picks.name}-picks" formnovalidate>{label}</button>'
         )
 
@@ -909,14 +894,15 @@ def _image_input(
     listing = f'<ul class="picks">{shown}</ul>' if rows or none else ""
     empty = "" if rows or picks.at.spec() else '<p class="hint">No kept images to pick: upload one.</p>'
     fieldset = (
-        f'<fieldset id="{name}-picks" data-image-input="{name}"><legend>{_e(legend)}</legend>{listing}{empty}'
+        f'<fieldset id="{name}-picks" data-image-input="{name}"><legend>{esc(legend)}</legend>'
+        f"{listing}{empty}"
         f"{_pager(tool, picks)}"
         f'<label>Or upload an image<input type="file" name="{name}_file" accept="{ACCEPT}"></label>'
         '<p class="hint">An uploaded image is used instead of a picked one.</p></fieldset>'
     )
     if required or current or picks.at.spec():
         return fieldset
-    return f"<details><summary>{_e(legend)}</summary>{fieldset}</details>"
+    return f"<details><summary>{esc(legend)}</summary>{fieldset}</details>"
 
 
 def _references(root: str, tool: str, picks: Picks, hint: str) -> str:
@@ -926,7 +912,7 @@ def _references(root: str, tool: str, picks: Picks, hint: str) -> str:
     opened = " open" if chosen or picks.at.spec() else ""
     return (
         f"<details{opened}><summary>Reference images</summary>"
-        f'<fieldset id="{picks.name}-picks"><legend>Reference images</legend><p class="hint">{_e(hint)}</p>'
+        f'<fieldset id="{picks.name}-picks"><legend>Reference images</legend><p class="hint">{esc(hint)}</p>'
         f"{listing}{_pager(tool, picks)}"
         '<label>Or upload images<input type="file" name="reference_files" '
         f'accept="{ACCEPT}" multiple></label>'
@@ -977,12 +963,12 @@ def _studio_document(title: str, body: str, *, refresh: int | None = None, scrip
     if refresh is not None:
         head += f'<meta http-equiv="refresh" content="{refresh}">'
     if script is not None:
-        head += f'<script src="{_e(script)}" defer></script>'
+        head += f'<script src="{esc(script)}" defer></script>'
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex, nofollow">'
-        f"<title>{_e(title)}</title><style>{STYLE}</style><style>{STUDIO_STYLE}</style>{head}</head>"
+        f"<title>{esc(title)}</title><style>{STYLE}</style><style>{STUDIO_STYLE}</style>{head}</head>"
         f"<body>{body}</body></html>\n"
     )
 

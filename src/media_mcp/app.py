@@ -30,11 +30,12 @@ from .db import Database, DatabaseUnavailable
 from .gallery import Gallery, Thumbnails
 from .gateway import Gateway
 from .jobs import JobRunner
+from .links import GalleryGenerations, LinkSigner
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import Metrics
 from .openwebui import AuthError, OpenWebUI
 from .rest import CHAT_ID_HEADER, RestApi
-from .service import Caller, GalleryGenerations, LinkSigner, MediaService
+from .service import Caller, MediaService
 from .serving import ranged
 from .stats import Statistics
 from .store import MediaStore

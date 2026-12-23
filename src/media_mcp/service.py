@@ -5,10 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import functools
-import hashlib
-import hmac
 import logging
-import math
 import os
 import re
 import time
@@ -23,11 +20,26 @@ from mcp.types import ContentBlock, ImageContent, TextContent
 
 from . import images
 from .config import Settings
-from .db import Database, DatabaseUnavailable
+from .db import DatabaseUnavailable
 from .errors import Kind, ToolFailure, kind_named, kind_of
 from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Trouble, Video
 from .jobs import INPUT_ROLE, Done, GatewayStart, Job, JobFailed, Progress, Work
+from .links import GalleryGenerations, LinkSigner
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
+from .routing import (
+    EXTEND_VIDEO,
+    GENERATE_VIDEO,
+    INPUT_LAST_FRAME,
+    REFERENCE_IMAGES,
+    REMIX_VIDEO,
+    Route,
+    capability_models,
+    generation_route,
+    not_offered,
+    route_for,
+    source_route,
+    to_fallback,
+)
 from .store import MediaStore, Provenance, Scope, StoreDirectoryError, StoredMedia, StoreFullError
 
 logger = logging.getLogger(__name__)
@@ -59,14 +71,6 @@ VIDEO_SIZES: dict[str, str] = {"16:9": "1280x720", "9:16": "720x1280"}
 HANDLE = re.compile(r"^img_[0-9a-f]{10}$")
 VIDEO_HANDLE = re.compile(r"^vid_[0-9a-f]{10}$")
 MAX_PROMPT_CHARS = 32_000
-
-# Where the gallery pages are served: under the route of the download links, so that a reverse proxy that
-# forwards /images/ serves them too.
-GALLERY_PATH = "/images/gallery"
-GALLERY_LINK_SECONDS = 30 * 86400
-# An expiry is ASCII digits only, at most 12 (Unix seconds), so that parsing one stays cheap.
-_EXPIRY = re.compile(r"[0-9]{1,12}")
-_BASE64URL = re.compile(r"[A-Za-z0-9_-]{1,400}")
 
 
 # How rows name the client of a call through the MCP endpoint (the user's Open WebUI session).
@@ -134,12 +138,6 @@ class Rendered:
 
 
 @dataclass(frozen=True)
-class Route:
-    primary: str
-    fallback: str | None
-
-
-@dataclass(frozen=True)
 class _Resumed:
     """A gateway video job that ran before a restart."""
 
@@ -173,9 +171,6 @@ class Plan:
     inputs: dict[str, bytes] | None = None
 
 
-GENERATE_VIDEO = "generate_video"
-EXTEND_VIDEO = "extend_video"
-REMIX_VIDEO = "remix_video"
 VIDEO_TOOLS = frozenset({GENERATE_VIDEO, EXTEND_VIDEO, REMIX_VIDEO})
 # The verb of an answer, by tool.
 VERBS = {
@@ -191,9 +186,7 @@ ACTIONS = {EXTEND_VIDEO: "extended", REMIX_VIDEO: "remixed"}
 LAST_VIDEO = "last_video"
 # The roles of a video job's input images, as its input files name them (see jobs.input_file).
 INPUT_IMAGE = INPUT_ROLE
-INPUT_LAST_FRAME = "last_frame"
 INPUT_REFERENCE = "reference-"
-REFERENCE_IMAGES = "reference_images"
 # In the arguments of a job that retry_with_fallback started: the refused job it repeats.
 RETRY_OF = "retry_of"
 
@@ -251,238 +244,6 @@ def _job_work(tool: str, work: Callable[[Progress], Awaitable[Done]]) -> Work:
     return run
 
 
-class LinkSigner:
-    """Signed, expiring links (only when a public URL is configured): download links to stored results,
-    and each user's gallery link. One key signs both, each with its own message, so that neither can stand
-    for the other.
-
-    A gallery token is `<user id, base64url>.<expiry, Unix seconds>.<HMAC-SHA256, base64url>`. It names one
-    user and works until its expiry, also after a restart, as long as the key is kept, unless the user ended
-    all earlier links: `generations` says how often each user did (kept by `GalleryGenerations`).
-    """
-
-    def __init__(
-        self,
-        public_url: str,
-        secret: bytes,
-        *,
-        gallery_seconds: float = GALLERY_LINK_SECONDS,
-        generations: Mapping[str, int] | None = None,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        self._generations: Mapping[str, int] = {} if generations is None else generations
-        self._public_url = public_url.rstrip("/")
-        self._secret = secret
-        self._gallery_seconds = max(2, int(gallery_seconds))
-        self._clock = clock
-
-    def url(self, entry: StoredMedia) -> str:
-        expires = int(entry.expires_at)
-        if entry.pinned:
-            # A pinned result outlives its expiry: its link lasts as long as a gallery link.
-            expires = max(expires, self._current_expiry())
-        return (
-            f"{self._public_url}/images/{entry.handle}?exp={expires}&sig={self._sign(entry.handle, expires)}"
-        )
-
-    def verify(self, handle: str, expires: str, signature: str) -> bool:
-        if not _EXPIRY.fullmatch(expires) or int(expires) < self._clock():
-            return False
-        return _same(self._sign(handle, int(expires)), signature)
-
-    def _sign(self, handle: str, expires: int) -> str:
-        return hmac.new(self._secret, f"{handle}:{expires}".encode(), hashlib.sha256).hexdigest()
-
-    # --- gallery links ---------------------------------------------------------------------------------
-
-    def gallery_url(self, user_id: str, *, fresh: bool = False) -> tuple[str, float]:
-        """The gallery link of `user_id` and its expiry.
-
-        The current link is the same for every answer of a period of half the link's lifetime, so that
-        answers do not change it each time, and always has more than half of its lifetime left. A `fresh`
-        link has the whole lifetime from now. Links made before keep working until their own expiry.
-        """
-        now = self._clock()
-        expires = math.ceil(now + self._gallery_seconds) if fresh else self._current_expiry()
-        return f"{self._public_url}{GALLERY_PATH}/{self.gallery_token(user_id, expires)}/", expires
-
-    def gallery_token(self, user_id: str, expires: int) -> str:
-        user = base64.urlsafe_b64encode(user_id.encode()).rstrip(b"=").decode()
-        return f"{user}.{expires}.{self._gallery_mac(user_id, expires)}"
-
-    def gallery_user(self, token: str) -> str | None:
-        """The user a gallery token names, when it is genuine and not expired; else None."""
-        parts = token.split(".")
-        if len(parts) != 3:
-            return None
-        user, expires, mac = parts
-        if not (_BASE64URL.fullmatch(user) and _EXPIRY.fullmatch(expires)):
-            return None
-        try:
-            user_id = base64.urlsafe_b64decode(user + "=" * (-len(user) % 4)).decode()
-        except ValueError:
-            return None
-        if not _same(self._gallery_mac(user_id, int(expires)), mac):
-            return None
-        return user_id if int(expires) >= self._clock() else None
-
-    def form_token(self, gallery_token: str, handle: str) -> str:
-        """The token a form of a gallery page carries, bound to the gallery link and to one result."""
-        message = f"gallery-form\0{gallery_token}\0{handle}".encode()
-        return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
-
-    def check_form_token(self, gallery_token: str, handle: str, value: str) -> bool:
-        return _same(self.form_token(gallery_token, handle), value)
-
-    def _current_expiry(self) -> int:
-        half = self._gallery_seconds // 2
-        return (int(self._clock()) // half + 2) * half
-
-    def _gallery_mac(self, user_id: str, expires: int) -> str:
-        message = f"gallery\0{user_id}\0{expires}"
-        if generation := self._generations.get(user_id, 0):
-            message += f"\0{generation}"
-        return _base64url(hmac.new(self._secret, message.encode(), hashlib.sha256).digest())
-
-
-class GalleryGenerations(Mapping[str, int]):
-    """How often each user has ended all their earlier gallery links: the table `gallery_generation`, held in
-    memory too (one server works on a database at a time)."""
-
-    def __init__(self, db: Database) -> None:
-        self._db = db
-        self._generations: dict[str, int] = {}
-
-    def __getitem__(self, user_id: str) -> int:
-        return self._generations[user_id]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._generations)
-
-    def __len__(self) -> int:
-        return len(self._generations)
-
-    async def load(self) -> None:
-        async with self._db.connection() as connection:
-            cursor = await connection.execute("SELECT user_id, generation FROM gallery_generation")
-            self._generations = dict(await cursor.fetchall())
-
-    async def end_links(self, user_id: str) -> None:
-        """End every gallery link of the user made until now. DatabaseUnavailable when that cannot be written,
-        and then nothing changed."""
-        async with self._db.connection() as connection:
-            cursor = await connection.execute(
-                "INSERT INTO gallery_generation (user_id, generation, changed_at) VALUES (%s, 1, now()) "
-                "ON CONFLICT (user_id) DO UPDATE SET generation = gallery_generation.generation + 1, "
-                "changed_at = now() RETURNING generation",
-                (user_id,),
-            )
-            row = await cursor.fetchone()
-        if row is not None:
-            self._generations[user_id] = row[0]
-
-
-def _same(expected: str, given: str) -> bool:
-    return hmac.compare_digest(expected.encode(), given.encode())
-
-
-def _base64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route:
-    if masked:
-        if not settings.mask_model:
-            raise ToolFailure("Masked edits are not enabled on this server. Edit without a mask instead.")
-        return Route(settings.mask_model, _other(settings.mask_fallback_model, settings.mask_model))
-    primary = settings.high_quality_model if quality == "high" else settings.default_model
-    return Route(primary, _other(settings.fallback_model, primary))
-
-
-def has_fallback(settings: Settings) -> bool:
-    """Whether any request has a fallback model, so that a refused one can be sent to it."""
-    return any(
-        (
-            settings.fallback_model,
-            settings.mask_model and settings.mask_fallback_model,
-            settings.video_model and settings.video_fallback_model,
-            len(settings.video_last_frame_models) > 1,
-            len(settings.video_reference_models) > 1,
-        )
-    )
-
-
-def _only_fallback(route: Route) -> Route:
-    """The route of a request that the first model refused: its fallback alone."""
-    if route.fallback is None:
-        raise ToolFailure("No other model is configured for this request.")
-    return Route(route.fallback, None)
-
-
-def video_route(settings: Settings) -> Route:
-    if not settings.video_model:
-        raise ToolFailure("Video generation is not enabled on this server.")
-    return Route(settings.video_model, _other(settings.video_fallback_model, settings.video_model))
-
-
-# What each video capability is called in an error, and the setting that names its models.
-CAPABILITIES: dict[str, tuple[str, str]] = {
-    INPUT_LAST_FRAME: ("a last frame (last_frame)", "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS"),
-    REFERENCE_IMAGES: ("reference images (reference_images)", "MEDIA_MCP_VIDEO_REFERENCE_MODELS"),
-    EXTEND_VIDEO: ("extending a video (extend_video)", "MEDIA_MCP_VIDEO_EXTEND_MODELS"),
-    REMIX_VIDEO: ("remixing a video (remix_video)", "MEDIA_MCP_VIDEO_REMIX_MODELS"),
-}
-
-
-def capability_models(settings: Settings, capability: str) -> tuple[str, ...]:
-    return {
-        INPUT_LAST_FRAME: settings.video_last_frame_models,
-        REFERENCE_IMAGES: settings.video_reference_models,
-        EXTEND_VIDEO: settings.video_extend_models,
-        REMIX_VIDEO: settings.video_remix_models,
-    }[capability]
-
-
-def not_offered(capability: str) -> ToolFailure:
-    what, setting = CAPABILITIES[capability]
-    return ToolFailure(f"This server does not offer {what}: no video model for it is configured ({setting}).")
-
-
-def capability_route(settings: Settings, capability: str) -> Route:
-    """The models a request that needs `capability` goes to: the first, then the second as its fallback.
-
-    Never a model without the capability: without one, the request fails with an error naming it.
-    """
-    models = capability_models(settings, capability)
-    if not models:
-        raise not_offered(capability)
-    return Route(models[0], models[1] if len(models) > 1 else None)
-
-
-def generation_route(settings: Settings, *, last_frame: bool, references: bool) -> Route:
-    """The route of a generate_video call: the video model, or the models of the capability it uses."""
-    if last_frame:
-        return capability_route(settings, INPUT_LAST_FRAME)
-    if references:
-        return capability_route(settings, REFERENCE_IMAGES)
-    return video_route(settings)
-
-
-def source_route(settings: Settings, capability: str, source: StoredMedia) -> Route:
-    """The route of a call that extends or remixes the video `source`: the gateway does it with the model
-    that made the video, so it has no fallback, and it is refused when that model lacks the capability."""
-    models = capability_models(settings, capability)
-    if not models:
-        raise not_offered(capability)
-    if source.model not in models:
-        what, setting = CAPABILITIES[capability]
-        raise ToolFailure(
-            f"Video {source.handle} was made with {source.model}, and this server does not offer {what} "
-            f"for videos of that model ({setting})."
-        )
-    return Route(source.model, None)
-
-
 async def _not_started(model: str) -> StartedVideo:
     raise GatewayError(f"{model} cannot be started again after a restart")
 
@@ -496,10 +257,6 @@ async def _video_frame(data: bytes, what: str) -> InputImage:
     except images.InvalidImageError as exc:
         raise ToolFailure(f"{what}: {exc}") from None
     return InputImage(frame.data, frame.mime_type)
-
-
-def _other(fallback: str | None, primary: str) -> str | None:
-    return fallback if fallback and fallback != primary else None
 
 
 class MediaService:
@@ -557,7 +314,7 @@ class MediaService:
         references = await self._load_all(caller, [(ref, "reference_images") for ref in refs])
         route = route_for(self._settings, quality=quality, masked=False)
         if only_fallback:
-            route = _only_fallback(route)
+            route = to_fallback(route)
         arguments = _arguments(prompt=prompt, aspect=aspect, quality=quality, reference_images=refs)
         user_id = caller.user_id
 
@@ -596,7 +353,7 @@ class MediaService:
         self._check_count(1 + len(refs))
         route = route_for(self._settings, quality=None, masked=bool(mask))
         if only_fallback:
-            route = _only_fallback(route)
+            route = to_fallback(route)
         image = self._named(caller, image)
         refs = [self._named(caller, ref) for ref in refs]
         mask = self._named(caller, mask) if mask else None
@@ -657,7 +414,7 @@ class MediaService:
         refs = [ref for ref in reference_images or [] if ref and ref.strip()]
         route = generation_route(self._settings, last_frame=bool(last_frame), references=bool(refs))
         if only_fallback:
-            route = _only_fallback(route)
+            route = to_fallback(route)
         if last_frame and not image:
             raise ToolFailure("last_frame needs image too: the clip goes from the first frame to the last.")
         if refs and (image or last_frame):

@@ -22,8 +22,8 @@ import pytest
 from PIL import Image
 
 from media_mcp import db as database
-from media_mcp import gallery
-from media_mcp.service import LinkSigner
+from media_mcp import gallery, pages
+from media_mcp.links import LinkSigner
 from media_mcp.store import PinUsage, pin_refusal
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import (
@@ -385,7 +385,7 @@ def test_the_gallery_lists_the_users_results_newest_first(started, alice, bob):
 
 
 def test_the_gallery_pages_its_results(started, alice, monkeypatch):
-    monkeypatch.setattr(gallery, "PAGE_SIZE", 2)
+    monkeypatch.setattr(pages, "PAGE_SIZE", 2)
     made = [ok(alice.call("generate_image", prompt=f"picture {number}")).handle for number in range(5)]
     newest_first = made[::-1]
     ok(alice.call("pin_result", handle=made[0]))
@@ -676,10 +676,10 @@ def test_a_pin_over_the_limit_is_refused_on_the_result_page_and_the_usage_is_sho
     started.start(public_url=PUBLIC_URL, pin_max_bytes=pinned)
     usage = PinUsage(pinned=pinned, limit=pinned, own=pinned)
     index = get(started, path)
-    assert html.unescape(index.text).count(html.unescape(gallery.pins_html(usage))) == 1
+    assert html.unescape(index.text).count(html.unescape(pages.pins_html(usage))) == 1
     assert "Over the limit" not in index.text
     page = get(started, path + other.handle)
-    assert gallery.pins_html(usage) in page.text
+    assert pages.pins_html(usage) in page.text
     refused = post(started, f"{path}{other.handle}/pin", {"form": form(page, f"{other.handle}/pin")})
     assert refused.status_code == 303
     assert refused.headers["location"] == f"../{other.handle}?refused=pin"

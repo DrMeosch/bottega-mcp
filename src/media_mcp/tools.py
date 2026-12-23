@@ -31,7 +31,8 @@ from .errors import ToolFailure, kind_named, kind_of
 from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, TooManyJobs, iso
 from .metrics import Metrics
 from .openwebui import USER_ID
-from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect, has_fallback
+from .routing import has_fallback
+from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
 from .store import MediaStore, PinLimitError, ResultRow, StoredMedia, StoreWriteError
 
 CALLER_KEY = "media_mcp_caller"
