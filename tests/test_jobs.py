@@ -769,7 +769,7 @@ def test_a_result_made_while_the_database_is_away_is_kept(stack, proxy):
 def test_a_second_server_leaves_the_running_jobs_of_the_first_alone(stack, monkeypatch):
     monkeypatch.setattr(db, "INSTANCE_WAIT_SECONDS", 0.2)
     started = stack.start()
-    started.gateway.behaviours["model-default"] = Behaviour(delay=1.5)
+    started.gateway.behaviours["model-default"] = Behaviour(delay=5.0)
     alice = connect(started, ALICE_TOKEN)
     job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
     eventually(lambda: started.gateway.calls("/v1/images/generations"))
@@ -781,6 +781,25 @@ def test_a_second_server_leaves_the_running_jobs_of_the_first_alone(stack, monke
 
     with pytest.raises(StartupError):
         anyio.run(start)
+
+    # a server reports it as one line, without a traceback
+    sent: list[Any] = []
+
+    async def serve() -> None:
+        async def receive() -> Any:
+            return {"type": "lifespan.startup"}
+
+        async def send(message: Any) -> None:
+            sent.append(message)
+
+        await create_app(started.settings)({"type": "lifespan", "state": {}}, receive, send)
+
+    with pytest.raises(StartupError):
+        anyio.run(serve)
+    assert [message["message"] for message in sent] == [
+        "media-mcp: MEDIA_MCP_DATABASE_URL: "
+        "another media-mcp server is running on this database; stop it first"
+    ]
     assert job_row(started, job_id)["state"] == "running"
     checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
     assert len(checked.images) == 1

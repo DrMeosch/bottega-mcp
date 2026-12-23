@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -16,17 +17,18 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__, images, videos
 from .access import TokenTable, bearer, is_local_scrape
 from .admin import AdminPages, not_configured_routes
 from .admin_auth import AdminAccount
 from .config import Settings
-from .db import Database, DatabaseUnavailable
+from .db import Database, DatabaseUnavailable, StartupError
 from .gallery import Gallery, Thumbnails
 from .gateway import Gateway
 from .jobs import JobRunner
@@ -343,6 +345,7 @@ def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -
             Route("/images/{handle}", download, methods=["GET"]),
             Mount("/", app=SessionAuth(mcp_app, openwebui)),
         ],
+        middleware=[Middleware(PlainStartupError)],
         lifespan=lifespan,
     )
     # The tools this server serves, for the tests that compare MCP, REST and OpenAPI.
@@ -354,6 +357,24 @@ def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -
 SWEEP_SECONDS = 60.0
 # How often old prompts are cleared, in seconds (MEDIA_MCP_HISTORY_DAYS).
 FORGET_SECONDS = 3600.0
+
+
+class PlainStartupError:
+    """Report a StartupError, whose message says what to do, as that one line instead of its traceback."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def plain(message: Message) -> None:
+            # Sent while the failure is being handled, so the exception is still at hand.
+            if message["type"] == "lifespan.startup.failed" and isinstance(
+                error := sys.exception(), StartupError
+            ):
+                message = {**message, "message": f"media-mcp: MEDIA_MCP_DATABASE_URL: {error}"}
+            await send(message)
+
+        await self._app(scope, receive, plain if scope["type"] == "lifespan" else send)
 
 
 def video_instructions(tools: list[str]) -> str:

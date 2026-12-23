@@ -687,6 +687,10 @@ def test_the_admin_sends_a_refused_request_to_the_other_model_with_a_button(star
     started.gateway.behaviours[started.settings.default_model] = refusal
     job_id = job_of(send(signed_in, "generate_image", {"prompt": "a kite"}))
     page = finished(signed_in, job_id)
+    # in words for the person at the page, not the instructions for a chat model
+    assert "refused it for its content policy" in page.text
+    assert "It was not sent to another model.</p>" in page.text
+    assert "retry_with_fallback" not in page.text
     action, token = form_of(page, "/retry")
     assert action == f"{job_id}/retry"
     path = STUDIO + f"jobs/{job_id}/retry"

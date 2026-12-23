@@ -1411,6 +1411,41 @@ async def test_a_row_the_database_refuses_does_not_hold_up_the_others(directory,
     assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
 
 
+async def test_a_refused_result_goes_when_its_time_is_up_and_keeps_its_record(directory, db):
+    clock = Clock()
+    write_sidecar(directory, "img_00000000a1", b"old", prompt="a\0b", created_at=900.0, expires_at=960.0)
+    write_sidecar(directory, "img_00000000b2", b"young", prompt="a\0b")
+    store = await new_store(directory, db, clock=clock)
+    # the expired one has only its record left, the other one both files until its own time is up
+    assert files(directory) == {"img_00000000a1.json", "img_00000000b2", "img_00000000b2.json"}
+    await store.expire()
+    assert "img_00000000b2" in files(directory)
+    clock.now = 1060.0
+    await store.expire()
+    assert files(directory) == {"img_00000000a1.json", "img_00000000b2.json"}
+    # once the database takes the records, their rows say why the files are gone
+    for name in ("img_00000000a1", "img_00000000b2"):
+        record = directory / f"{name}.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "prompt": "plain"}))
+    await new_store(directory, db, clock=clock)
+    assert files(directory) == set()
+    assert await expired(db) == {"img_00000000a1": "retention", "img_00000000b2": "retention"}
+
+
+async def test_a_refused_record_never_takes_the_file_of_a_pinned_result(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock, ttl=60)
+    pinned = await put(store, ALICE)
+    assert await store.pin("alice", pinned.handle, by="alice")
+    # its record was left behind, and the database refuses it now
+    write_sidecar(directory, pinned.handle, store.read(pinned), prompt="a\0b", expires_at=clock.now + 60)
+    clock.now += 61
+    again = await new_store(directory, db, clock=clock, ttl=60)
+    await again.expire()
+    assert again.get(ALICE, pinned.handle) is not None
+    assert pinned.handle in files(directory)
+
+
 async def test_last_goes_back_to_the_one_before_a_deleted_result(directory, db):
     clock = Clock()
     store = await new_store(directory, db, clock=clock, ttl=60)
