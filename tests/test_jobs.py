@@ -4,18 +4,26 @@ and a video the model already makes is finished after a restart of the server.""
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import os
 import re
+import socket
+import subprocess
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 import httpx2
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 from starlette.responses import JSONResponse
 
 from media_mcp import app as app_module
@@ -903,6 +911,92 @@ def test_a_cancel_while_an_image_is_read_keeps_its_cost(stack, monkeypatch):
     assert ended_row(started, job_id)["state"] == "cancelled"
     assert query(started, "SELECT cost FROM unkept_spend") == [(Decimal("0.25"),)]
     assert query(started, "SELECT cost FROM result") == []
+
+
+# --- a server that loses the database to another one -------------------------------------------------------
+
+
+@contextlib.contextmanager
+def server_process(stack, log: Path) -> Iterator[tuple[subprocess.Popen[bytes], str]]:
+    """`python -m media_mcp` against the stubs and the test's database, logging to `log`: the process and
+    its address."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    # A URL, as the server wants it; the proxy fixture gives a key=value string.
+    database = conninfo_to_dict(stack.database_url)
+    database_url = (
+        f"postgresql://{database['user']}:{quote(str(database['password']))}@{database['host']}:"
+        f"{database['port']}/{database['dbname']}?options={quote(str(database['options']))}"
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith("MEDIA_MCP_")}
+    env.update(
+        MEDIA_MCP_GATEWAY_URL=stack.gateway_url + "/v1",
+        MEDIA_MCP_GATEWAY_API_KEY=TEST_GATEWAY_KEY,
+        MEDIA_MCP_DEFAULT_MODEL="model-default",
+        MEDIA_MCP_VIDEO_MODEL="video-default",
+        MEDIA_MCP_VIDEO_POLL_INTERVAL="0.1",
+        MEDIA_MCP_OPENWEBUI_URL=stack.openwebui_url,
+        MEDIA_MCP_DATABASE_URL=database_url,
+        MEDIA_MCP_STORE_DIR=str(stack.store_dir),
+        MEDIA_MCP_STORE_MIN_FREE_MB="0",
+        MEDIA_MCP_PUBLIC_URL=PUBLIC_URL,
+        MEDIA_MCP_PORT=str(port),
+        PYTHONPATH=os.pathsep.join([str(Path(jobs.__file__).parents[1]), env.get("PYTHONPATH", "")]),
+    )
+    with log.open("wb") as output:
+        process = subprocess.Popen([sys.executable, "-m", "media_mcp"], env=env, stderr=output)
+        try:
+            yield process, f"http://127.0.0.1:{port}"
+        finally:
+            process.kill()
+            process.wait()
+
+
+def is_ready(url: str) -> bool:
+    try:
+        return httpx2.get(url + "/readyz").status_code == 200
+    except httpx2.TransportError:
+        return False
+
+
+def test_a_server_that_another_one_took_over_from_stops_and_leaves_it_the_jobs(stack, tmp_path):
+    video = Behaviour(mode="stuck")
+    stack.gateway.behaviours["video-default"] = video
+    first_log, second_log = tmp_path / "first.log", tmp_path / "second.log"
+    with server_process(stack, first_log) as (first, first_url):
+        eventually(lambda: is_ready(first_url), 30)
+        with contextlib.closing(McpClient(first_url, token=ALICE_TOKEN)) as alice:
+            job_id = job_of(alice.call("generate_video", prompt="waves", background=True))
+        video_id = video_started(stack, job_id)
+        with server_process(stack, second_log) as (_, second_url):
+            eventually(lambda: "waiting for another media-mcp server" in second_log.read_text(), 30)
+            query(
+                stack,
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                "AND objid = (hashtext(current_schema())::bigint & 4294967295)::oid",
+            )
+            assert first.wait(timeout=30) == 1
+            assert "another media-mcp server has taken over" in first_log.read_text()
+            row = job_row(stack, job_id)
+            assert (row["state"], row["error"], row["gateway_video_id"]) == ("running", None, video_id)
+            eventually(lambda: is_ready(second_url), 30)
+            video.mode = "ok"
+            assert ended_row(stack, job_id)["state"] == "succeeded"
+    assert len(stack.gateway.video_calls("create")) == 1
+
+
+def test_a_server_keeps_running_while_the_database_is_away(stack, proxy, tmp_path):
+    log = tmp_path / "server.log"
+    with server_process(stack, log) as (server, url):
+        eventually(lambda: is_ready(url), 30)
+        proxy.cut()
+        eventually(lambda: not is_ready(url))
+        time.sleep(app_module.MAINTENANCE_SECONDS * 2)
+        assert server.poll() is None
+        proxy.restore()
+        eventually(lambda: is_ready(url), 30)
+        assert server.poll() is None
 
 
 # --- how many jobs a user may run ---------------------------------------------------------------------------

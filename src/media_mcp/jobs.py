@@ -347,6 +347,14 @@ class JobRunner:
                     tasks.cancel_scope.cancel()
                 self._tasks = None
 
+    def abandon(self) -> None:
+        """Stop every job at once and write nothing more about it: another server has the jobs now."""
+        self._stopping = True
+        self._outcomes.clear()
+        self._gateway.clear()
+        for active in self._active.values():
+            active.scope.cancel()
+
     async def _stop(self, grace_seconds: float) -> None:
         # A video the gateway already runs is resumed by the next start: stop waiting for it now.
         for active in list(self._active.values()):

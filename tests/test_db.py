@@ -233,6 +233,27 @@ async def test_the_database_probes_the_connection_that_holds_the_lock(database_u
 
 
 @pytest.mark.anyio
+async def test_only_another_server_takes_the_lock_over_not_this_servers_lost_session(database_url):
+    db, other = Database(database_url), Database(database_url)
+    await db.open()
+    lost = db._instance
+    assert lost is not None
+    try:
+        # As after a partition: the server gave the connection up, the database still keeps its session.
+        db._instance, db._held = None, False
+        await db.hold()
+        assert not db.taken
+        await db._release()
+        await lost.close()
+        await other.open()
+        await db.hold()
+        assert db.taken
+    finally:
+        await other.close()
+        await db.close()
+
+
+@pytest.mark.anyio
 async def test_the_lock_is_taken_again_after_the_connection_is_lost(database_url):
     db = Database(database_url)
     await db.open()

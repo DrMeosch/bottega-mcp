@@ -168,6 +168,14 @@ class Database:
         # The connection that holds the instance lock, and whether it holds it.
         self._instance: psycopg.AsyncConnection[Any] | None = None
         self._held = False
+        # The database session that last took the lock, and whether another server has the lock now.
+        self._pid: int | None = None
+        self._taken = False
+
+    @property
+    def taken(self) -> bool:
+        """Whether a check found the lock with another server."""
+        return self._taken
 
     @property
     def held(self) -> bool:
@@ -216,11 +224,28 @@ class Database:
                 self._url, **CONNECTION_OPTIONS, options=_with_options(self._url, INSTANCE_OPTIONS)
             )
         cursor = await self._instance.execute(
-            "SELECT pg_try_advisory_lock(%s, hashtext(current_schema()))", (INSTANCE_LOCK_ID,)
+            "SELECT pg_try_advisory_lock(%s, hashtext(current_schema())), pg_backend_pid()",
+            (INSTANCE_LOCK_ID,),
         )
         row = await cursor.fetchone()
         self._held = bool(row and row[0])
+        if row and self._held:
+            self._pid = row[1]
         return self._held
+
+    async def _held_by_another(self) -> bool:
+        """Whether the lock is with a session that is not this server's last one, which the database may
+        keep for a while after its connection was lost."""
+        if self._instance is None:
+            return False
+        cursor = await self._instance.execute(
+            "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 2 "
+            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+            "AND classid = %s AND objid = (hashtext(current_schema())::bigint & 4294967295)::oid",
+            (INSTANCE_LOCK_ID,),
+        )
+        row = await cursor.fetchone()
+        return row is not None and row[0] != self._pid
 
     async def _release(self) -> None:
         self._held = False
@@ -230,7 +255,7 @@ class Database:
 
     async def hold(self) -> None:
         """Check that the instance lock is still held, and take it again when the database dropped the
-        connection that held it. While another server has it, `held` is False and that is logged."""
+        connection that held it. When another server has it, `taken` is True: this one must stop."""
         try:
             with anyio.fail_after(INSTANCE_CHECK_SECONDS):
                 if self._held and self._instance is not None:
@@ -239,10 +264,13 @@ class Database:
                 if await self._try_lock():
                     logger.info("holding the lock of the database again")
                     return
+                if not await self._held_by_another():
+                    return
         except TimeoutError, psycopg.Error:
             await self._release()  # the database is away: tried again at the next round
             return
-        logger.error("another media-mcp server is running on this database; stop one of them")
+        self._taken = True
+        logger.error("another media-mcp server has taken over this database; this one stops")
 
     @asynccontextmanager
     async def connection(

@@ -762,7 +762,8 @@ server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNI
 server per store directory and per database: a server holds a lock in the database while it runs. A second one
 waits up to 30 seconds for the first to stop and then refuses to start, so replace a server by stopping the old
 one first (Kubernetes: `strategy: Recreate`; a rolling update that waits for the new server to be ready never
-ends). The lock needs a direct connection to PostgreSQL or a proxy that pools whole sessions.
+ends). A running server that finds that another one has taken the lock (after a lost database connection)
+stops with a non-zero exit code. The lock needs a direct connection to PostgreSQL or a proxy that pools whole sessions.
 
 Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
 roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit

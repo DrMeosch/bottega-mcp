@@ -72,9 +72,10 @@ GATEWAY_CHECK_SECONDS = 3.0
 GATEWAY_CHECK_TTL_SECONDS = 20.0
 
 
-def create_app(settings: Settings) -> Starlette:
+def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -> Starlette:
     """Build the server. One process owns the result store, its directory and its database, so run a
-    single worker, and one server per database.
+    single worker, and one server per database. `stop` is called when another server has taken over the
+    database: it must end the process.
 
     Raises StoreDirectoryError when the store directory cannot be used.
     """
@@ -282,6 +283,10 @@ def create_app(settings: Settings) -> Starlette:
         while True:
             await anyio.sleep(MAINTENANCE_SECONDS)
             await step("instance lock", db.hold)
+            if db.taken:
+                runner.abandon()
+                stop()
+                return
             await step("jobs", runner.maintain)
             if time.monotonic() - swept >= SWEEP_SECONDS:
                 swept = time.monotonic()
