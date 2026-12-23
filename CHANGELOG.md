@@ -1,6 +1,6 @@
 # Changelog
 
-What changes for people who run or use the server. Each pull request adds its lines under "Unreleased".
+What changes for the people who run or use the server. Each pull request adds its lines under "Unreleased".
 
 ## Unreleased
 

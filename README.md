@@ -895,6 +895,8 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Development
 
+[`AGENTS.md`](AGENTS.md) has the map of the code and the rules it follows.
+
 ```sh
 uv sync && . .venv/bin/activate
 ruff check . && ruff format --check .
