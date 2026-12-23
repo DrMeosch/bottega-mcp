@@ -1405,6 +1405,10 @@ async def test_a_row_the_database_refuses_does_not_hold_up_the_others(directory,
     assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
     with pytest.raises(DatabaseUnavailable):
         await store.delete("alice", refused.handle, by="alice")
+    # the next start goes on without it, and keeps both its files
+    again = await new_store(directory, db)
+    assert again.get(BOB, kept.handle) is not None
+    assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
 
 
 async def test_last_goes_back_to_the_one_before_a_deleted_result(directory, db):

@@ -972,6 +972,16 @@ def test_deleting_a_result_deletes_its_prompt_everywhere(started, alice):
     assert item["prompt"] is None
 
 
+def test_deleting_a_result_deletes_what_quotes_its_prompt(started, alice):
+    quoting = Behaviour(mode="http", message="cannot draw a private thing")
+    started.gateway.behaviours["model-default"] = quoting
+    result = alice.call("generate_image", prompt="a private thing")
+    [(job_id,)] = query(started, "SELECT id FROM job")
+    assert "private thing" in ended_row(started, job_id)["result_note"]
+    assert not alice.call("delete_result", handle=result.handle).is_error
+    assert "private thing" not in str(job_row(started, job_id))
+
+
 def test_old_arguments_are_cleared_hourly_but_not_those_of_running_jobs(stack, monkeypatch):
     monkeypatch.setattr(app_module, "MAINTENANCE_SECONDS", 0.1)
     monkeypatch.setattr(app_module, "SWEEP_SECONDS", 0.3)

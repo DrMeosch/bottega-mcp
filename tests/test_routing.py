@@ -307,7 +307,7 @@ def test_without_a_fallback_a_refusal_offers_nothing(stack):
     assert "retry_with_fallback" not in {tool["name"] for tool in alice.list_tools()}
 
 
-LITELLM = "litellm.ContentPolicyViolationError: the request was blocked"
+LITELLM = "litellm.BadRequestError: litellm.ContentPolicyViolationError: the request was blocked"
 
 
 @pytest.mark.parametrize(
@@ -320,8 +320,13 @@ LITELLM = "litellm.ContentPolicyViolationError: the request was blocked"
 )
 @pytest.mark.parametrize(
     ("message", "refused"),
-    [(LITELLM, True), (f"upstream said {LITELLM}", False), ("bad request", False)],
-    ids=["litellm-name", "name-later", "plain-400"],
+    [
+        (LITELLM, True),
+        (f"upstream said {LITELLM}", False),
+        ("litellm.BadRequestError: bad request", False),
+        ("bad request", False),
+    ],
+    ids=["litellm-name", "name-later", "litellm-bad-request", "plain-400"],
 )
 def test_a_refusal_through_litellm_is_known_by_the_name_of_its_exception(
     stack, tool, model, mode, message, refused
@@ -347,12 +352,15 @@ def test_a_job_whose_second_attempt_was_refused_is_not_sent_again(started, alice
 
 
 def test_deleting_a_retried_result_deletes_the_prompt_of_the_refused_job(started, alice):
-    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    refusal = Behaviour(
+        mode="http", status=400, code="content_policy_violation", message="no: a private thing"
+    )
     started.gateway.behaviours["model-default"] = refusal
     [job_id] = JOB_ID.findall(alice.call("generate_image", prompt="a private thing").text)
     result = alice.call("retry_with_fallback", job_id=job_id)
     assert not alice.call("delete_result", handle=result.handle).is_error
     assert _query(started, "SELECT id FROM job WHERE arguments ? 'prompt'") == []
+    assert "private thing" not in str(_query(started, "SELECT error, result_note, primary_error FROM job"))
 
 
 def _query(stack, sql: str) -> list[tuple]:

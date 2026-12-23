@@ -42,7 +42,7 @@ import anyio
 import psycopg
 
 from . import posters
-from .db import CLEAR_ROWS, Database, DatabaseUnavailable, epoch, utc
+from .db import CLEAR_ROWS, FORGOTTEN, Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
 
@@ -797,9 +797,10 @@ class MediaStore:
 
     async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
         """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark its
-        row deleted by `by`; the row stays for the history, without its prompt (nor has the job that
-        made it one any more, or the refused job that one repeated). None when it is not kept.
-        DatabaseUnavailable when the row cannot be written, and then nothing is deleted."""
+        row deleted by `by`; the row stays for the history, without its prompt. The job that made it,
+        and the refused job that one repeated, lose their prompt and the notes and errors that may quote it.
+        None when it is not kept. DatabaseUnavailable when the row cannot be written, and then nothing is
+        deleted."""
         entry = self.owned(owner, handle)
         if entry is None:
             return None
@@ -815,10 +816,12 @@ class MediaStore:
             written = row is not None
             if row is not None and row[0] is not None:
                 await connection.execute(
-                    "UPDATE job SET arguments = arguments - 'prompt' WHERE id = %(job)s "
+                    "UPDATE job SET arguments = arguments - 'prompt', result_note = NULL, "
+                    "primary_error = NULL, error = CASE WHEN error IS NOT NULL THEN %(forgotten)s END "
+                    "WHERE id = %(job)s "
                     "OR (user_id = %(user)s "
                     "AND id = (SELECT arguments->>'retry_of' FROM job WHERE id = %(job)s))",
-                    {"job": row[0], "user": entry.scope.user_id},
+                    {"job": row[0], "user": entry.scope.user_id, "forgotten": FORGOTTEN},
                 )
         if handle in self._entries:
             self._forget(handle)
@@ -1140,7 +1143,7 @@ class MediaStore:
         # Content that no live row names: an orphan, or the leftover of an expired result.
         for name in names:
             owner = name.removesuffix(POSTER_SUFFIX)
-            if _HANDLE.fullmatch(owner) and owner not in live and owner not in self._unrecorded:
+            if _HANDLE.fullmatch(owner) and owner not in {*live, *self._unrecorded, *self._refused}:
                 self._remove(name)
         # A byte limit lowered since the results were made applies to them too (pins stay).
         while self._max_bytes and self._bytes > self._max_bytes:
@@ -1177,7 +1180,8 @@ class MediaStore:
 
     async def _import_records(self, names: set[str], now: float) -> None:
         """Insert the row of every record file that has none: results made before the database existed, and
-        results whose rows the database did not take. The record file is removed once its row is written."""
+        results whose rows the database did not take. The record file is removed once its row is written; one
+        the database refuses stays, with its content, for the next start."""
         records: list[tuple[int, StoredMedia, Provenance]] = []
         for name in names:
             if not name.endswith(META_SUFFIX) or not _HANDLE.fullmatch(
@@ -1193,7 +1197,11 @@ class MediaStore:
         for _, entry, provenance in sorted(records, key=lambda item: (item[0], item[1].created_at)):
             missing = not _complete(entry)
             expired = min(entry.expires_at, entry.created_at + self._ttl) <= now
-            await self._insert(entry, provenance)
+            try:
+                await self._insert(entry, provenance)
+            except psycopg.Error as exc:
+                self._refuse(entry.handle, exc)
+                continue
             if missing or expired:
                 self._remove(entry.handle)
                 self._marks[entry.handle] = ("missing" if missing else "retention", now)

@@ -36,7 +36,7 @@ import psycopg
 from anyio.abc import TaskGroup
 from psycopg.types.json import Jsonb
 
-from .db import CLEAR_ROWS, Database, DatabaseUnavailable, epoch, utc
+from .db import CLEAR_ROWS, FORGOTTEN, Database, DatabaseUnavailable, epoch, utc
 from .errors import Kind
 from .store import StoreWriteError
 
@@ -68,7 +68,6 @@ MAX_LIST_LIMIT = 100
 INTERRUPTED = "interrupted by a restart of the media server; start it again"
 LOST = "the media server stopped answering while this job ran; start it again"
 NOT_STARTED = "the call ended before its job started; start it again"
-FORGOTTEN = "the details of this job are no longer kept"
 UNEXPECTED = (
     "the job failed with an unexpected error; start it again, and tell the operator if it keeps failing"
 )

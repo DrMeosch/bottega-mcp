@@ -63,9 +63,13 @@ RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 VIDEO_HEAD_BYTES = 12
 # The codes (or types) of an error that says the model refused the request for its content policy, as the
 # OpenAI API has them. LiteLLM sends the HTTP status as the code, and names its own exception at the very
-# start of the message: that name counts too. No other words in a message do.
+# start of the message, mostly after that of its base class: that name counts too. No other words in a
+# message do.
 REFUSAL_CODES = frozenset({"content_policy_violation", "moderation_blocked", "content_filter"})
-LITELLM_REFUSAL = "litellm.ContentPolicyViolationError:"
+LITELLM_REFUSALS = (
+    "litellm.BadRequestError: litellm.ContentPolicyViolationError:",
+    "litellm.ContentPolicyViolationError:",
+)
 # The header in which LiteLLM reports what a call cost, in US dollars.
 COST_HEADER = "x-litellm-response-cost"
 MAX_VIDEO_ID_CHARS = 4096
@@ -452,7 +456,7 @@ def _is_refusal(error: object) -> bool:
     if not isinstance(error, dict):
         return False
     message = error.get("message")
-    if isinstance(message, str) and message.startswith(LITELLM_REFUSAL):
+    if isinstance(message, str) and message.startswith(LITELLM_REFUSALS):
         return True
     return any(
         isinstance(value, str) and value.lower() in REFUSAL_CODES

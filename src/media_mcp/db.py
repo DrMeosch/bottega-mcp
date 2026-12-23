@@ -85,6 +85,8 @@ def epoch(value: datetime | None) -> float | None:
 
 # How many rows one statement that clears old text changes at most, so that none holds its locks for long.
 CLEAR_ROWS = 1000
+# What a job's error says once it was cleared.
+FORGOTTEN = "the details of this job are no longer kept"
 
 
 def migration_files() -> list[Path]:
