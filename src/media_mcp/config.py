@@ -6,6 +6,7 @@ Model names have no defaults in code: the deployment chooses them.
 
 from __future__ import annotations
 
+import difflib
 import logging
 import math
 import os
@@ -18,7 +19,7 @@ from argon2 import extract_parameters
 from argon2.exceptions import InvalidHashError
 from psycopg.conninfo import conninfo_to_dict
 
-from .access import ClientToken, TokenConfigError, parse_tokens
+from .access import TOKEN_VARIABLES, ClientToken, TokenConfigError, parse_tokens
 from .store import MIB, largest_result_bytes
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,9 @@ MIN_LINK_KEY_CHARS = 32
 MIN_JWT_SECRET_CHARS = 16
 # A route is a model and at most one fallback.
 MAX_ROUTE_MODELS = 2
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+# Read by the tests, not by the server.
+OTHER_VARIABLES = frozenset({"TEST_DATABASE_URL"})
 # The admin account's username: printable, without spaces, at most this long.
 ADMIN_USERNAME = re.compile(r"[^\s\x00-\x1f\x7f]{1,64}")
 
@@ -221,9 +225,12 @@ class Settings:
             admin_username=reader.text("ADMIN_USERNAME"),
             admin_password_hash=reader.text("ADMIN_PASSWORD_HASH"),
             admin_session_hours=reader.number("ADMIN_SESSION_HOURS", 12.0, minimum=0.1, maximum=8760),
-            port=int(reader.number("PORT", 8000, minimum=1)),
+            port=int(reader.number("PORT", 8000, minimum=1, maximum=65535)),
             log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
         )
+        reader.warn_unknown()
+        if settings.log_level not in LOG_LEVELS:
+            raise ConfigError(f"{PREFIX}LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}")
         if settings.link_signing_key is not None and len(settings.link_signing_key) < MIN_LINK_KEY_CHARS:
             raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
         if (
@@ -299,8 +306,22 @@ def _check_admin(settings: Settings) -> None:
 class _Reader:
     def __init__(self, env: Mapping[str, str]) -> None:
         self._env = env
+        # Every setting asked for, which are all there are once the settings were read.
+        self._known = {*TOKEN_VARIABLES.values(), *OTHER_VARIABLES}
+
+    def warn_unknown(self) -> None:
+        """Name the variables that look like settings but are none (never their values: a misspelt secret is
+        still a secret). They do not stop the server: an old variable must not break an upgrade."""
+        for variable in sorted(self._env):
+            name = variable.removeprefix(PREFIX)
+            if name == variable or name in self._known:
+                continue
+            close = difflib.get_close_matches(name, self._known, n=1)
+            hint = f" (did you mean {PREFIX}{close[0]}?)" if close else ""
+            logger.warning("%s is not a setting of this server%s", variable, hint)
 
     def text(self, name: str, *, required: bool = False) -> str | None:
+        self._known.add(name)
         value = self._env.get(PREFIX + name, "").strip()
         if not value:
             if required:

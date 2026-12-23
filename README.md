@@ -775,6 +775,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 
 ## Configuration
 
+A `MEDIA_MCP_*` variable that is not in this table is named in a warning at startup.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `MEDIA_MCP_GATEWAY_URL` | required | OpenAI-compatible base URL, including the version path, e.g. `http://litellm:4000/v1`. |
