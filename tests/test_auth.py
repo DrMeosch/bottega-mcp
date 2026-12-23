@@ -126,6 +126,7 @@ JOB_TOOLS = {
     "list_results",
     "pin_result",
     "unpin_result",
+    "delete_result",
 }
 
 

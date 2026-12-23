@@ -165,6 +165,12 @@ UNPIN_DESCRIPTION = """Unpin a result: it expires again at its original expiry t
 When that time has already passed, the result is deleted within a minute. Use this only when the user \
 asks to unpin a result or no longer needs to keep it."""
 
+DELETE_RESULT_DESCRIPTION = """Delete one of the user's results for good.
+
+Use this only when the user asks to delete this image or video, never to clean up on your own. Its file is \
+removed at once, also when it is pinned, and its links stop working; it cannot be undone. When it is not \
+clear which result the user means, ask first. Each call deletes one result."""
+
 # How long check_job waits for a running job by default, and at most.
 CHECK_WAIT_SECONDS = 20.0
 MAX_CHECK_WAIT_SECONDS = 60.0
@@ -717,8 +723,8 @@ def build_registry(
             end_earlier_links: Annotated[
                 bool,
                 Field(
-                    description="true: every gallery link the user got before stops working. Only when the user "
-                    "asks for that, for example because a link got into the wrong hands"
+                    description="true: every gallery link the user got before stops working. Only when the "
+                    "user asks for that, for example because a link got into the wrong hands"
                 ),
             ] = False,
         ) -> Answer:
@@ -762,6 +768,17 @@ def build_registry(
             data={"handle": handle, "pinned": False, "expires_at": iso(entry.expires_at)},
         )
 
+    @tools.tool(title="Delete result", description=DELETE_RESULT_DESCRIPTION, destructive=True)
+    async def delete_result(caller: Caller, handle: ResultHandle) -> Answer:
+        handle = handle.strip()
+        entry = await _database(store.delete(caller.owner(None), handle, by=_actor(caller)))
+        if entry is None:
+            raise _no_result(handle)
+        return _text_answer(
+            f"Deleted {handle}: its file is gone and its links no longer work.",
+            data={"handle": handle, "deleted": True},
+        )
+
     return tools
 
 
@@ -795,7 +812,7 @@ def _data_answer(data: dict[str, Any]) -> Answer:
 
 
 def _actor(caller: Caller) -> str:
-    """Who pins or unpins, as the row records it: the user, or an admin client acting for no user."""
+    """Who pins, unpins or deletes, as the row records it: the user, or an admin client acting for no user."""
     return caller.user.id if caller.user is not None else caller.client
 
 

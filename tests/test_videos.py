@@ -79,6 +79,7 @@ def test_tool_is_listed_with_its_arguments(started, alice):
         "list_results",
         "pin_result",
         "unpin_result",
+        "delete_result",
         "gallery_link",
     }
 
@@ -97,6 +98,7 @@ def test_tool_is_not_offered_without_a_video_model(stack):
         "list_results",
         "pin_result",
         "unpin_result",
+        "delete_result",
     }
     assert "generate_video" not in info.get("instructions", "")
     result = client.call("generate_video", prompt="a wave")

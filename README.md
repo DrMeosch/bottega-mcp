@@ -125,6 +125,7 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 | `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
+| `delete_result(handle)` | Deletes one of the caller's results for good, pinned or not: the file at once, the row stays as history (see "Delete"). |
 | `gallery_link(end_earlier_links?)` | A link to the caller's gallery, for a user who asks for it. With `end_earlier_links: true`, every link the user got before stops working (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
@@ -278,7 +279,8 @@ cap (without a cap nothing changes).
 
 ### Delete
 
-The Delete button (after its confirmation page) deletes the result's file at once and marks its row
+The Delete button (after its confirmation page) and the tool `delete_result`, which works without a public URL
+too, delete the result's file at once and mark its row
 `deleted`, with the time and who deleted it. The result stays in the gallery and in `list_results` as
 deleted history, without its content; its file, thumbnail and download routes answer 404 like any result
 that is no longer kept.
@@ -452,7 +454,7 @@ tool, which arguments to pick and how to read the results. Each skill is a folde
 |---|---|
 | [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
 | [`media-video`](skills/media-video/SKILL.md) | `generate_video`, `extend_video` and `remix_video` |
-| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result` and `unpin_result` |
+| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result`, `unpin_result` and `delete_result` |
 
 Open WebUI distributions that register this server may bundle them; a client without skill support can
 paste them into the model's system prompt. They are versioned with the server and checked by
@@ -595,7 +597,7 @@ empty by default, and then REST is off: the tool routes answer 401, and only `/h
 |---|---|---|
 | `MEDIA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
 | `MEDIA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
-| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result` and `unpin_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
+| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result`, `unpin_result` and `delete_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
 
 The server refuses to start, naming the variables and entry names (never a token), when an entry is
 malformed, a name is used twice in one list, or a token is given twice, also in two lists: every client
@@ -736,7 +738,7 @@ Each result is kept until it expires, also across a restart: the database is the
 at startup the server rebuilds its in-memory index from the rows whose files are complete. Handles, `last`
 and download links made before the restart keep working. When a result expires or is evicted, its file is
 deleted and its row is marked expired (with the reason: `retention`, `evicted`, `missing` when the file
-was gone, or `deleted` when the user deleted it in the gallery), never deleted, so `list_results` keeps the
+was gone, or `deleted` when the user deleted it), never deleted, so `list_results` keeps the
 history. Pinned results do not expire and are not evicted (see "Pins"), and stay pinned across a restart. At startup the server deletes only expired
 results and leftovers (content that no live row names, and files that were still being written); other
 files are left alone. A result whose file is missing (for example after starting on a fresh volume with
@@ -827,7 +829,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 - **REST client tokens are bearer secrets.** Keep `MEDIA_MCP_TOKENS`, `MEDIA_MCP_USER_TOKENS`,
   `MEDIA_MCP_ADMIN_TOKENS` and `MEDIA_MCP_OPENWEBUI_JWT_SECRET` in your secret store. A service token
   together with the JWT secret can act for any user, and an admin token reaches every user's results and
-  jobs (and can delete jobs), so give them only to the services and people that need them. Remove an entry
+  jobs (and can delete both), so give them only to the services and people that need them. Remove an entry
   and restart to revoke a token.
 - **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
   If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
@@ -854,7 +856,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   trust it with `FORWARDED_ALLOW_IPS`, or all users count as the proxy's address.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them. Jobs and the
   result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`,
-  `pin_result`, `unpin_result` and the gallery reach only the caller's own, except for an admin client
+  `pin_result`, `unpin_result`, `delete_result` and the gallery reach only the caller's own, except for an admin client
   token (see "Client tokens and roles").
 - **What is kept, and for how long.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with the link
   signing key, all readable by the server's user only. They are bounded by the free-space reserve (and an

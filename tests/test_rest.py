@@ -482,3 +482,40 @@ def test_text_the_database_cannot_take_is_refused(rest, tool, argument, text):
     response = alice.http.post(f"/api/v1/tools/{tool}", content=json.dumps({argument: text}))
     assert response.status_code == 400, response.text
     assert "not valid text" in response.json()["error"]
+
+
+def test_delete_result_deletes_one_of_the_callers_own_results(stack):
+    # Without a public URL there is no gallery, so the tool is the only way.
+    started = stack.start(**{**REST_SETTINGS, "public_url": None})
+    alice = RestClient(started.url, ALICE_PERSONAL_TOKEN)
+    bob = RestClient(started.url, SERVICE_TOKEN, jwt=forwarded_jwt(BOB_ID))
+    admin = RestClient(started.url, ADMIN_TOKEN)
+    try:
+        pinned, other, kept = (
+            alice.ok("generate_image", prompt=f"fox {number}")["result"]["handle"] for number in range(3)
+        )
+        alice.ok("pin_result", handle=pinned)
+        refused = bob.call("delete_result", handle=pinned)
+        assert refused.status_code == 404
+        assert refused.json()["error"].replace(pinned, "x") == bob.call(
+            "delete_result", handle="img_0000000000"
+        ).json()["error"].replace("img_0000000000", "x")
+        assert bob.call("delete_result", handle="nope").status_code == 400
+
+        assert alice.ok("delete_result", handle=pinned)["data"] == {"handle": pinned, "deleted": True}
+        assert alice.call("delete_result", handle=pinned).status_code == 404
+        admin.ok("delete_result", handle=other)
+        assert {path.name for path in started.store_dir.iterdir() if path.name.startswith("img_")} == {kept}
+        found = rows(
+            started.database_url, "SELECT handle, expired_reason, deleted_by FROM result ORDER BY seq"
+        )
+        assert found == [
+            (pinned, "deleted", ALICE_ID),
+            (other, "deleted", "admin:ops"),
+            (kept, None, None),
+        ]
+        listed = alice.ok("list_results")["data"]["results"]
+        assert [item.get("deleted", False) for item in listed] == [False, True, True]
+    finally:
+        for client in (alice, bob, admin):
+            client.close()

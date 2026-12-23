@@ -1,6 +1,6 @@
 ---
 name: media-jobs
-description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), asks for the gallery of all their results, asks to keep (pin) or unpin a result, or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs, list_results, gallery_link, pin_result or unpin_result tools of the media MCP server are available.
+description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), asks for the gallery of all their results, asks to keep (pin), unpin or delete a result, or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs, list_results, gallery_link, pin_result, unpin_result or delete_result tools of the media MCP server are available.
 ---
 
 # Jobs and earlier results of the media tools
@@ -36,6 +36,8 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 The gallery is a personal web page with all of the user's images and videos, where they can watch, download, pin and delete them, also when the chat is not available. `gallery_link` gives the link (offered only when the server has a public URL). Call it only when the user asks for the gallery or for all their results, or says that their link expired, and give the link copied exactly. Whoever has it sees and can delete all of the user's results: tell the user not to share it. When the user says that a link got into the wrong hands, call it with `end_earlier_links` set to true: all links they got before stop working at once.
 
 `pin_result` with a `handle` keeps that result past its expiry, until it is unpinned or deleted; use it only when the user asks to keep a result. `unpin_result` gives it its original expiry back: when that time has passed, the result is deleted within a minute. `list_results` shows which results are pinned. The pins of all users share a size limit: when `pin_result` answers that pins are at their limit, tell the user, and offer to unpin or delete one of their pinned results first (`list_results` shows them); do not retry the pin as it is.
+
+`delete_result` with a `handle` deletes that result for good, also a pinned one or one from another chat. Use it only when the user asks to delete a result, one call for each result the user named, and never to clean up on your own. When it is not clear which result is meant, show what `list_results` says about it and ask first: it cannot be undone.
 
 A handle from another chat can be shown with its link, but `edit_image`, `generate_video`, `extend_video` and `remix_video` only take handles of the current chat: ask the user to attach that image in this chat to edit it. A video from another chat cannot be extended or remixed; offer to make a new one.
 
