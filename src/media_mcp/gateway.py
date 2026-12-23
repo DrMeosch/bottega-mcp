@@ -56,10 +56,9 @@ class Video:
 # LiteLLM (processing). Any state that is neither done nor failed counts as still running.
 VIDEO_DONE = "completed"
 VIDEO_FAILED = frozenset({"failed", "cancelled", "canceled", "expired"})
-# A video job runs for minutes, so a status check or download that fails for a reason that may pass
-# is tried again (MAX_VIDEO_TRIES times in a row in total) instead of giving up on the job.
+# A video job runs for minutes and is billed, so a status check or download that fails for a reason that may
+# pass is tried again until the caller's time limit, instead of giving up on the job.
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
-MAX_VIDEO_TRIES = 3
 # Bytes at the start of a video that are enough to recognise its type.
 VIDEO_HEAD_BYTES = 12
 # The header in which LiteLLM reports what a call cost, in US dollars.
@@ -80,6 +79,13 @@ class GatewayError(Exception):
         self.status = status
         self.retryable = retryable
         self.timed_out = timed_out
+
+
+@dataclass
+class Trouble:
+    """Why the last status check or download of a video failed, while it is tried again (None: it did not)."""
+
+    reason: str | None = None
 
 
 class Gateway:
@@ -205,8 +211,12 @@ class Gateway:
         poll_interval: float,
         destination: Path,
         make_room: Callable[[int], int],
+        trouble: Trouble | None = None,
     ) -> Video:
         """Wait for the video job `video_id` to complete, and download the video.
+
+        A failure that may pass is tried again without end, so the caller must set a time limit; `trouble`
+        then tells it what went wrong last.
 
         Also after a restart: the job is only looked at, never started again. The video is streamed into
         the file `destination`, which the caller creates and deletes. When the disk is full,
@@ -216,9 +226,14 @@ class Gateway:
         # The id is opaque (LiteLLM's are base64), so it is escaped as one path segment.
         path = "videos/" + quote(video_id, safe="")
         cost: Decimal | None = None
+        trouble = trouble or Trouble()
+
+        async def check() -> tuple[httpx2.Response, dict[str, object]]:
+            response = await self._request("GET", path)
+            return response, _json_object(response)
+
         while True:
-            response = await self._retrying(lambda: self._request("GET", path), poll_interval)
-            job = _json_object(response)
+            response, job = await self._retrying(check, poll_interval, trouble)
             cost = _cost(response, job) or cost
             status = job.get("status")
             if status == VIDEO_DONE:
@@ -227,21 +242,24 @@ class Gateway:
                 raise GatewayError(_failure_text(job))
             await anyio.sleep(poll_interval)
         video = await self._retrying(
-            lambda: self._download(path + "/content", destination, make_room), poll_interval
+            lambda: self._download(path + "/content", destination, make_room), poll_interval, trouble
         )
         return Video(video.path, video.size, video.mime_type, cost)
 
-    async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float) -> T:
-        """Run a status check or download, again after a failure that may pass (never a create)."""
-        tries = 1
+    async def _retrying[T](self, call: Callable[[], Awaitable[T]], pause: float, trouble: Trouble) -> T:
+        """Run a status check or download, again after each failure that may pass (never a create)."""
         while True:
             try:
-                return await call()
+                result = await call()
             except GatewayError as exc:
-                if not exc.retryable or tries >= MAX_VIDEO_TRIES:
+                if not exc.retryable:
                     raise
-                logger.info("video gateway call failed, trying again: %s", exc.reason)
-            tries += 1
+                if trouble.reason != exc.reason:
+                    logger.warning("video gateway call failed, trying again: %s", exc.reason)
+                trouble.reason = exc.reason
+            else:
+                trouble.reason = None
+                return result
             await anyio.sleep(pause)
 
     async def _download(self, path: str, destination: Path, make_room: Callable[[int], int]) -> Video:
@@ -336,7 +354,8 @@ def _json_object(response: httpx2.Response) -> dict[str, object]:
     except ValueError:
         body = None
     if not isinstance(body, dict):
-        raise GatewayError("the gateway answered with something that is not JSON")
+        # Such as a proxy's error page, which may pass (a start is never tried again, whatever this says).
+        raise GatewayError("the gateway answered with something that is not JSON", retryable=True)
     return body
 
 

@@ -245,7 +245,9 @@ class Behaviour:
     # first fail with `poll_status`, and the size of the video.
     polls: int = 2
     poll_errors: int = 0
-    poll_status: int = 503
+    poll_status: int = 503  # 200: an answer that is not JSON
+    # Downloads of the video that first fail with HTTP 503.
+    content_errors: int = 0
     video_bytes: int = 4096
     # Send the video in chunks without a Content-Length, so that only the bytes show its size.
     chunked: bool = False
@@ -289,6 +291,7 @@ class VideoJob:
     behaviour: Behaviour
     polls: int = 0
     poll_errors: int = 0
+    content_errors: int = 0
     status: str = "queued"
     # Bytes of the video that were handed to the connection.
     sent: int = 0
@@ -440,6 +443,8 @@ class GatewayStub:
                 return JSONResponse({"error": {"message": "video not found"}}, status_code=404)
             if job.poll_errors < job.behaviour.poll_errors:
                 job.poll_errors += 1
+                if job.behaviour.poll_status == 200:
+                    return Response("<html>a proxy's page</html>", media_type="text/html")
                 return _failure(job.model, job.behaviour.poll_status)
             job.polls += 1
             if job.behaviour.mode == "failed":
@@ -464,6 +469,9 @@ class GatewayStub:
                 return refused
             if job is None or job.status != "completed":
                 return JSONResponse({"error": {"message": "video is not ready"}}, status_code=404)
+            if job.content_errors < job.behaviour.content_errors:
+                job.content_errors += 1
+                return _failure(job.model, 503)
             if job.behaviour.mode == "empty":
                 return Response(b"", media_type="video/mp4")
             if job.behaviour.mode == "garbage":

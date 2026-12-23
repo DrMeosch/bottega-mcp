@@ -492,8 +492,8 @@ starts a job (JSON with `model`, `prompt`, `user`, and `size` and `seconds` when
 starting frame as `input_reference` when there is one), `GET /videos/{id}` is checked every
 `MEDIA_MCP_VIDEO_POLL_SECONDS` until the job is `completed` or `failed`, and `GET /videos/{id}/content`
 downloads the video. A status check or download that fails with a network error, a timeout, HTTP 408, 429
-or 5xx is tried again (three tries in a row) before the job counts as failed; the job itself is never
-started twice for one model.
+or 5xx, or an answer that is not JSON, is tried again until `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed, since the
+gateway may bill the video either way; the job itself is never started twice for one model.
 
 The other video capabilities have no field in the OpenAI videos API. They use the forms LiteLLM passes on to
 Google Veo:

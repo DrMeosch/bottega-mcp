@@ -25,7 +25,7 @@ from . import images
 from .config import Settings
 from .db import DatabaseUnavailable
 from .errors import Kind, ToolFailure, kind_named, kind_of
-from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Video
+from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Trouble, Video
 from .jobs import INPUT_ROLE, Done, GatewayStart, Job, JobFailed, Progress, Work
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
 from .store import MediaStore, Provenance, Scope, StoreDirectoryError, StoredMedia, StoreFullError
@@ -839,7 +839,8 @@ class MediaService:
                 logger.info("%s job=%s resumed model=%s", tool, progress.job_id[:12], model)
             else:
                 limit = self._settings.video_timeout
-            with self._time_limit(limit):
+            trouble = Trouble()
+            with self._time_limit(limit, trouble):
                 if gateway is None:
                     started = await start(model)
                     video_id, cost = started.video_id, started.cost
@@ -858,6 +859,7 @@ class MediaService:
                     poll_interval=self._settings.video_poll_interval,
                     destination=destination,
                     make_room=self._store.make_room,
+                    trouble=trouble,
                 )
             return Video(video.path, video.size, video.mime_type, video.cost or cost), video_id
 
@@ -885,13 +887,14 @@ class MediaService:
 
     @staticmethod
     @contextlib.contextmanager
-    def _time_limit(seconds: float) -> Iterator[None]:
+    def _time_limit(seconds: float, trouble: Trouble) -> Iterator[None]:
         """One model's whole video job must end within `seconds`."""
         try:
             with anyio.fail_after(seconds):
                 yield
         except TimeoutError:
-            raise GatewayError(f"no video after {seconds:g} seconds", timed_out=True) from None
+            last = f" (last: {trouble.reason})" if trouble.reason else ""
+            raise GatewayError(f"no video after {seconds:g} seconds{last}", timed_out=True) from None
 
     async def _keep_video(
         self,

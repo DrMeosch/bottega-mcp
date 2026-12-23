@@ -243,7 +243,6 @@ FAILURES = [
     pytest.param(Behaviour(mode="empty"), "no video", id="empty"),
     pytest.param(Behaviour(mode="garbage"), "not a video", id="garbage"),
     pytest.param(Behaviour(poll_errors=5, poll_status=404), "HTTP 404", id="status-404"),
-    pytest.param(Behaviour(poll_errors=5, poll_status=503), "HTTP 503", id="status-503-repeated"),
 ]
 
 
@@ -269,8 +268,24 @@ def test_a_job_that_never_finishes_times_out(stack):
     assert len(stack.gateway.video_calls("status")) > 3
 
 
-def test_passing_status_errors_are_tried_again(started, alice):
-    started.gateway.behaviours["video-default"] = Behaviour(poll_errors=2, poll_status=503)
+def test_a_gateway_that_stays_away_is_named_when_the_time_is_up(stack):
+    stack.start(public_url=PUBLIC_URL, video_timeout=0.5)
+    stack.gateway.behaviours["video-default"] = Behaviour(poll_errors=100_000, poll_status=503)
+    result = stack.client(ALICE_TOKEN).call("generate_video", prompt="x")
+    assert models(stack) == ["video-default", "video-fallback"]
+    assert "no video after 0.5 seconds (last: HTTP 503" in result.text
+
+
+@pytest.mark.parametrize(
+    "behaviour",
+    [
+        pytest.param(Behaviour(poll_errors=8, poll_status=503), id="status"),
+        pytest.param(Behaviour(poll_errors=8, poll_status=200), id="not-json"),
+        pytest.param(Behaviour(content_errors=8), id="download"),
+    ],
+)
+def test_passing_errors_never_start_the_video_again(started, alice, behaviour):
+    started.gateway.behaviours["video-default"] = behaviour
     result = alice.call("generate_video", prompt="x")
     assert not result.is_error, result.text
     assert models(started) == ["video-default"]
