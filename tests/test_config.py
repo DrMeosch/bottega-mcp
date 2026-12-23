@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import os
 import pathlib
+import re
+import subprocess
+import sys
+import tomllib
 
 import pytest
 
+from media_mcp import __version__
 from media_mcp.config import ConfigError, Settings
 from media_mcp.store import MIB
 
@@ -113,6 +119,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_VIDEO_REMIX_MODELS": " r1 , r1 ",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
         "MEDIA_MCP_STORE_DIR": "/srv/media-store",
+        "MEDIA_MCP_HISTORY_DAYS": "90",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
         "MEDIA_MCP_STORE_MIN_FREE_MB": "512",
@@ -129,6 +136,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_LOG_LEVEL": "debug",
         "MEDIA_MCP_JOB_WAIT_SECONDS": "45",
         "MEDIA_MCP_SHUTDOWN_GRACE_SECONDS": "3",
+        "MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER": "4",
         "MEDIA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
         "MEDIA_MCP_USER_TOKENS": "alice-laptop:dummy-personal-token-01:user-alice",
         "MEDIA_MCP_ADMIN_TOKENS": "ops:dummy-admin-token-000001",
@@ -138,10 +146,12 @@ def test_every_setting_is_read_and_documented():
     assert settings.database_url == MINIMAL["MEDIA_MCP_DATABASE_URL"]
     assert settings.job_wait == 45
     assert settings.shutdown_grace_seconds == 3
+    assert settings.max_running_jobs_per_user == 4
     assert settings.gateway_timeout == 30
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
     assert settings.store_dir == "/srv/media-store"
+    assert settings.history_days == 90
     assert settings.store_max_bytes == 64 * 1024 * 1024
     assert settings.store_min_free_bytes == 512 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024
@@ -294,3 +304,43 @@ def test_a_cap_with_no_room_beyond_the_largest_result_refuses_pins(caplog):
     assert "pins are refused" in caplog.text
     with pytest.raises(ConfigError, match="leaves no room for pins"):
         Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": "1"})
+
+
+def test_an_unknown_setting_is_named_with_the_likely_one_and_never_its_value(caplog):
+    env = {**MINIMAL, "MEDIA_MCP_VIDEO_MODLE": "veo-secret", "MEDIA_MCP_ZZZZZZ": "x", "OTHER": "x"}
+    Settings.from_env(env)
+    assert [record.getMessage() for record in caplog.records] == [
+        "MEDIA_MCP_VIDEO_MODLE is not a setting of this server (did you mean MEDIA_MCP_VIDEO_MODEL?)",
+        "MEDIA_MCP_ZZZZZZ is not a setting of this server",
+    ]
+    assert "veo-secret" not in caplog.text
+
+
+def test_the_example_names_only_settings_of_the_server(caplog):
+    example = (ROOT / "examples" / "media-mcp.env").read_text()
+    names = re.findall(r"^(?:# )?(MEDIA_MCP_[A-Z_]+)=", example, re.M)
+    assert len(names) > 30
+    # Empty values are read as unset, so that only the names count here.
+    Settings.from_env({**dict.fromkeys(names, ""), **MINIMAL, "MEDIA_MCP_TEST_DATABASE_URL": "x"})
+    assert "is not a setting" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "reason"),
+    [
+        ("LOG_LEVEL", "VERBOSE", "must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL"),
+        ("PORT", "70000", "must be at most 65535"),
+    ],
+)
+def test_a_bad_log_level_or_port_is_one_clear_line(name, value, reason):
+    env = {**os.environ, **MINIMAL, f"MEDIA_MCP_{name}": value, "PYTHONPATH": str(ROOT / "src")}
+    run = subprocess.run(
+        [sys.executable, "-m", "media_mcp"], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert run.returncode == 2
+    assert run.stderr.strip() == f"media-mcp: configuration error: MEDIA_MCP_{name} {reason}"
+
+
+def test_the_version_is_the_same_everywhere():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["version"] == __version__

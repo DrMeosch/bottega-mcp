@@ -26,7 +26,7 @@ from argon2 import PasswordHasher
 from starlette.requests import Request
 
 import media_mcp
-from media_mcp import admin, admin_auth, gallery
+from media_mcp import admin, admin_auth, pages
 from media_mcp.admin_auth import (
     MAX_FAILURES,
     MAX_PASSWORD_CHECKS,
@@ -435,7 +435,7 @@ def assert_admin_headers(response: httpx2.Response) -> None:
         "base-uri 'none'",
     ):
         assert part in policy
-    assert f"style-src 'sha256-{gallery.STYLE_HASH}'" in policy
+    assert f"style-src 'sha256-{pages.STYLE_HASH}'" in policy
     assert "script-src" not in policy
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["x-content-type-options"] == "nosniff"
@@ -849,7 +849,7 @@ def test_a_results_filter_ending_on_the_last_day_means_no_end_date(started, alic
 
 
 def test_the_results_list_filters_and_its_pages_keep_the_filters(started, alice, bob, signed_in, monkeypatch):
-    monkeypatch.setattr(gallery, "PAGE_SIZE", 2)
+    monkeypatch.setattr(pages, "PAGE_SIZE", 2)
     made = [ok(alice.call("generate_image", prompt=f"alice {n}")).handle for n in range(5)]
     bobs = ok(bob.call("generate_image", prompt="bob's")).handle
     edited = ok(alice.call("edit_image", prompt="night", image="last")).handle
@@ -950,10 +950,10 @@ def test_the_admin_sees_pin_usage_and_a_pin_over_the_limit_is_refused_on_the_res
         assert location(browser.sign_in()) == ADMIN
         usage = PinUsage(pinned=pinned, limit=pinned)
         results = browser.get(ADMIN + "results/")
-        assert gallery.pins_html(usage) in results.text
+        assert pages.pins_html(usage) in results.text
         assert "the limit of all users&#x27; pins" in results.text
         page = browser.get(ADMIN + f"results/{other}")
-        assert gallery.pins_html(usage) in page.text
+        assert pages.pins_html(usage) in page.text
         refused = browser.submit(page, "/pin")
         assert refused.status_code == 303
         assert refused.headers["location"] == f"../{other}?refused=pin"
@@ -997,7 +997,7 @@ def test_a_video_is_served_with_byte_ranges(started, alice, signed_in):
 
 
 def test_the_jobs_list_filters_and_pages(started, alice, bob, signed_in, monkeypatch):
-    monkeypatch.setattr(gallery, "PAGE_SIZE", 2)
+    monkeypatch.setattr(pages, "PAGE_SIZE", 2)
     for n in range(3):
         ok(alice.call("generate_image", prompt=f"alice {n}"))
     ok(bob.call("generate_image", prompt="bob"))
@@ -1277,9 +1277,8 @@ def test_an_admin_session_opens_nothing_but_the_admin_pages(stack):
     assert location(httpx2.get(stack.url + ADMIN + "results/", headers=bearer)) == ADMIN + "sign-in"
     # nor does a gallery link
     service = RestClient(stack.url, SERVICE_TOKEN, jwt=forwarded_jwt(ALICE_ID))
-    made = service.ok("generate_image", prompt="alice's")
-    gallery_link = re.search(r"/images/gallery/[A-Za-z0-9_.-]+/", json.dumps(made)).group(0)  # type: ignore[union-attr]
-    token = gallery_link.split("/")[3]
+    service.ok("generate_image", prompt="alice's")
+    token = service.ok("gallery_link")["data"]["gallery"].rstrip("/").rsplit("/", 1)[1]
     for path in (f"{token}/", f"results/?token={token}", f"{token}/results/"):
         response = httpx2.get(stack.url + ADMIN + path)
         assert response.status_code in (303, 404), path

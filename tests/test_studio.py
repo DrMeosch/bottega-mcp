@@ -13,7 +13,7 @@ import httpx2
 import pytest
 from PIL import Image
 
-from media_mcp import gallery, studio
+from media_mcp import pages, studio
 from media_mcp.admin_auth import SESSION_COOKIE
 from media_mcp.images import mask_for
 from tests.stubs import ALICE_TOKEN, GROUND, MARK, Behaviour, mask_png, noisy_png, png, turned_photo
@@ -143,13 +143,22 @@ def job_row(stack, job_id: str) -> dict[str, Any]:
     return row
 
 
+def ended_row(stack, job_id: str, seconds: float = 20.0) -> dict[str, Any]:
+    """The job's row once it says that the job ended: the server answers with the end before it is written."""
+    deadline = time.monotonic() + seconds
+    while (row := job_row(stack, job_id))["state"] == "running":
+        assert time.monotonic() < deadline, f"the end of job {job_id} was not written"
+        time.sleep(0.02)
+    return row
+
+
 def made(
     browser: Browser, stack, tool: str, fields: dict[str, Any], files=None
 ) -> tuple[dict[str, Any], str]:
     """Run `tool` from its form to the end: the job's row and the handle of its result."""
     job_id = job_of(send(browser, tool, fields, files))
     page = finished(browser, job_id)
-    row = job_row(stack, job_id)
+    row = ended_row(stack, job_id)
     assert row["state"] == "succeeded", (row["state"], row["error"])
     assert row["result_handle"] in page.text
     return row, row["result_handle"]
@@ -178,7 +187,7 @@ def test_the_studio_policy_is_the_admin_policy_with_its_own_script_only():
     for word in ("unsafe-inline", "unsafe-eval", "nonce-", "strict-dynamic", "http:", "https:", "data:", "*"):
         assert word not in policy
     assert "connect-src" not in policy  # default-src 'none' forbids every request of a script
-    admin = gallery.CONTENT_SECURITY_POLICY
+    admin = pages.CONTENT_SECURITY_POLICY
     assert "script-src" not in admin
     # the same policy, plus the studio's style, images of a chosen file and the script
     assert (
@@ -290,7 +299,7 @@ def test_generate_image_from_the_form_is_a_job_of_the_admin_with_the_forms_argum
     job_id = job_of(response)
     page = finished(signed_in, job_id)
     assert_studio_headers(page)
-    row = job_row(started, job_id)
+    row = ended_row(started, job_id)
     assert (row["user_id"], row["caller"], row["tool"], row["state"]) == (
         ACTOR,
         "studio",
@@ -665,12 +674,38 @@ def test_a_failed_jobs_page_shows_the_error(started, signed_in):
         started.gateway.behaviours[model] = Behaviour(mode="http")
     job_id = job_of(send(signed_in, "generate_image", {"prompt": "fails"}))
     page = finished(signed_in, job_id)
-    row = job_row(started, job_id)
+    row = ended_row(started, job_id)
     assert row["state"] == "failed"
     assert html.escape(row["error"]) in page.text
     assert 'href="../generate_image"' in page.text
     assert signed_in.get(STUDIO + "jobs/job_" + "b" * 22).status_code == 404
     assert signed_in.get(STUDIO + "jobs/not-a-job").status_code == 404
+
+
+def test_the_admin_sends_a_refused_request_to_the_other_model_with_a_button(started, signed_in, alice):
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours[started.settings.default_model] = refusal
+    job_id = job_of(send(signed_in, "generate_image", {"prompt": "a kite"}))
+    page = finished(signed_in, job_id)
+    action, token = form_of(page, "/retry")
+    assert action == f"{job_id}/retry"
+    path = STUDIO + f"jobs/{job_id}/retry"
+    assert signed_in.post(path, {"form": token}, site="cross-site").status_code == 403
+    assert signed_in.post(path, {"form": "wrong"}).status_code == 403
+    assert len(started.gateway.requests) == 1
+    again = job_of(signed_in.submit(page, "/retry"))
+    assert job_row(started, again)["user_id"] == job_row(started, job_id)["user_id"]
+    finished(signed_in, again)
+    assert ended_row(started, again)["state"] == "succeeded"
+    assert [call["model"] for call in started.gateway.requests] == [
+        started.settings.default_model,
+        started.settings.fallback_model,
+    ]
+    # Not for a user's request: that is the user's to decide.
+    refused = alice.call("generate_image", prompt="x")
+    [theirs] = re.findall(r"job_[A-Za-z0-9_-]{22}", refused.text)
+    assert "/retry" not in signed_in.get(STUDIO + f"jobs/{theirs}").text
+    assert signed_in.post(STUDIO + f"jobs/{theirs}/retry", {"form": token}).status_code == 404
 
 
 # --- headers and the script ----------------------------------------------------------------------------
@@ -680,14 +715,13 @@ def test_only_the_studio_pages_allow_a_script_and_every_other_admin_page_keeps_i
     _, handle = made(signed_in, started, "generate_image", {"prompt": "x"})
     for path in ("", "results/", f"results/{handle}", f"results/{handle}/thumb", "jobs/", "stats", "nothing"):
         response = signed_in.get(ADMIN + path)
-        assert response.headers["content-security-policy"] == gallery.CONTENT_SECURITY_POLICY, path
+        assert response.headers["content-security-policy"] == pages.CONTENT_SECURITY_POLICY, path
         assert "<script" not in response.text
     for path in ("", "generate_image", "edit_image", "generate_video", "jobs/job_" + "c" * 22):
         assert_studio_headers(signed_in.get(STUDIO + path))
     signed_out = Browser(started)
     assert (
-        signed_out.get(ADMIN + "sign-in").headers["content-security-policy"]
-        == gallery.CONTENT_SECURITY_POLICY
+        signed_out.get(ADMIN + "sign-in").headers["content-security-policy"] == pages.CONTENT_SECURITY_POLICY
     )
     signed_out.close()
 
@@ -921,3 +955,18 @@ def test_a_position_that_names_no_result_shows_the_newest(started, alice, signed
     assert page.status_code == 200
     assert picks_of(page, "image") == handles[:1]
     assert "image_page" not in page.text
+
+
+def test_the_retry_button_is_shown_only_when_the_request_can_be_sent_on(stack):
+    started = stack.start(**admin_settings(**CAPABILITIES, mask_fallback_model=None))
+    browser = Browser(started)
+    browser.sign_in()
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours.update({"model-default": refusal, "model-mask": refusal})
+    can = finished(browser, job_of(send(browser, "generate_image", {"prompt": "x"})))
+    assert "Send to the other model" in can.text
+    image = [("image_file", png(64, 64, (1, 2, 3)))]
+    cannot = finished(browser, job_of(send(browser, "edit_image", {"prompt": "x"}, image)))
+    assert "content policy" in cannot.text
+    assert "Send to the other model" not in cannot.text
+    browser.close()

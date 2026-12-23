@@ -26,7 +26,7 @@ mask-capable model, and fall back to a second model when the first one fails.
   their download links and running videos survive a restart of the server; the history of results and
   jobs outlives the files.
 - Gallery: with `MEDIA_MCP_PUBLIC_URL` set, each user has a personal gallery, plain web pages with all of
-  their results, reached through a signed link that the tool answers carry (see "Gallery"). Results can be
+  their results, reached through a signed link that a tool gives on request (see "Gallery"). Results can be
   pinned there, or with `pin_result`, to keep them past their expiry, and deleted.
 
 ## Tools
@@ -120,12 +120,14 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 |---|---|
 | `check_job(job_id, wait_seconds?)` | The state of the job. A finished job answers with the result exactly as the tool would have (the image shown, the video link), after a status line; a failed job with the tool's error. Waits up to `wait_seconds` (default 20, at most 60) for a running job. |
 | `cancel_job(job_id)` | Stops a running job and marks it cancelled. Says so when the gateway had already started a video, which it may bill. |
+| `retry_with_fallback(job_id, background?)` | Sends a request that a model refused for its content policy to the fallback model, after the user said yes (offered only when a fallback model is configured; see "Routing"). |
 | `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
 | `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
-| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set; with a public URL also the caller's `gallery` link. `before` takes the last handle of a page. |
+| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 | `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
-| `gallery_link()` | A fresh link to the caller's gallery (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
+| `delete_result(handle)` | Deletes one of the caller's results for good, pinned or not: the file and the prompt at once, the row stays as history (see "Delete"). |
+| `gallery_link(end_earlier_links?)` | A link to the caller's gallery, for a user who asks for it. With `end_earlier_links: true`, every link the user got before stops working (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
 admin client token of the REST routes reaches every user's, or one user's with `user` (see "Client tokens
@@ -190,10 +192,6 @@ logs a warning at startup.
 Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://media.example.org/images/vid_5c2e9a71f0?exp=...&sig=...
 ```
 
-When `MEDIA_MCP_PUBLIC_URL` is set, every answer that names a result (the tools above, `check_job`,
-`pin_result` and `unpin_result`) ends with the caller's gallery link:
-`Gallery of all your results: https://media.example.org/images/gallery/<token>/`.
-
 ## Gallery
 
 With `MEDIA_MCP_PUBLIC_URL` set, every user has a personal gallery: web pages with all of their images and
@@ -230,12 +228,12 @@ is gone. The gallery has no accounts and no cookies: the link is the key (the ad
 
 **Links.** A gallery link names the user and its expiry, signed with HMAC-SHA256 under the link signing
 key (`MEDIA_MCP_LINK_SIGNING_KEY` or the key kept in the store directory). It is valid for
-`MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Answers keep giving the same link while it has more than half
-of that time left, and then a new one; `gallery_link` always gives a new one. Earlier links keep working
-until they expire, also across a restart or a new container on the same database and volume; changing the
-signing key ends them all. An expired or altered link shows a short page saying the link does not work
-(HTTP 403); a new link comes with the next answer that names a result, or ask the chat model for the
-gallery (`gallery_link`). **A gallery link is personal**: whoever has it sees, downloads, pins and deletes
+`MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Only the tool `gallery_link` gives one, when the user asks for it:
+no other answer carries it, so that it is not sent to the chat model with every turn and is not in a chat
+that the user shares. Earlier links keep working until they expire, also across a restart or a new container
+on the same database and volume; `gallery_link` with `end_earlier_links: true` ends all of the user's at once,
+and changing the signing key ends everyone's. An expired or altered link shows a
+short page saying the link does not work (HTTP 403); ask the chat model for a new one. **A gallery link is personal**: whoever has it sees, downloads, pins and deletes
 that user's results (and only theirs) until it expires, so do not share or forward it.
 
 ### Pins
@@ -282,7 +280,8 @@ cap (without a cap nothing changes).
 
 ### Delete
 
-The Delete button (after its confirmation page) deletes the result's file at once and marks its row
+The Delete button (after its confirmation page) and the tool `delete_result`, which works without a public URL
+too, delete the result's file and its prompt (also from the job that made it, with that job's notes and errors) at once and mark its row
 `deleted`, with the time and who deleted it. The result stays in the gallery and in `list_results` as
 deleted history, without its content; its file, thumbnail and download routes answer 404 like any result
 that is no longer kept.
@@ -338,7 +337,7 @@ elsewhere, and without scripts except the studio's own (see [Studio](#studio)).
   image bytes (a data URL or base64 text) are replaced by their size. A running job can be cancelled, a
   finished one deleted (after a confirmation page).
 - **Statistics** (`/images/admin/stats`): the tool calls (jobs), the failed ones, the results and the spend
-  (what the gateway reported the results cost, in its currency) today, this week, this month and all time,
+  (what the gateway reported the calls cost, in its currency, also those that failed or were cancelled) today, this week, this month and all time,
   and per day for the last 31 days, per week for 12 weeks or per month for 12 months, each also broken down
   by user, tool or model. Days, ISO weeks (from Monday) and months are in UTC. The figures come from the
   database's rows, never from the process's counters, so they survive a restart; a job a user deleted is no
@@ -446,6 +445,10 @@ pages' `Content-Security-Policy` plus their own style, `img-src 'self' blob:` (t
 it is sent) and `script-src 'self'`: no inline script, no `eval`, no other origin, and no `connect-src`
 (so the script cannot send anything). Every other admin page keeps its policy without scripts.
 
+**Refused requests.** When a model refuses a request for its content policy, the job's page has a button that
+sends it to the fallback model (see "Routing"). A request with an uploaded file cannot be sent again, since the
+file is not kept.
+
 ## Skills
 
 [`skills/`](skills/) holds agent skills that teach a chat model how to use the tools: when to call which
@@ -456,7 +459,7 @@ tool, which arguments to pick and how to read the results. Each skill is a folde
 |---|---|
 | [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
 | [`media-video`](skills/media-video/SKILL.md) | `generate_video`, `extend_video` and `remix_video` |
-| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result` and `unpin_result` |
+| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `retry_with_fallback`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result`, `unpin_result` and `delete_result` |
 
 Open WebUI distributions that register this server may bundle them; a client without skill support can
 paste them into the model's system prompt. They are versioned with the server and checked by
@@ -476,7 +479,14 @@ All model names come from configuration:
 | video with `reference_images` | the first model in `MEDIA_MCP_VIDEO_REFERENCE_MODELS` (the argument is not offered when unset) | the second model there, if any |
 | `extend_video`, `remix_video` | the model that made the video, when `MEDIA_MCP_VIDEO_EXTEND_MODELS` or `MEDIA_MCP_VIDEO_REMIX_MODELS` lists it | none |
 
-A request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
+A request that a model refuses for its content policy is **not** sent to the fallback by itself. The answer says
+so, names the other model, and asks the chat model to ask the user; when the user says yes,
+`retry_with_fallback` sends that one request to the fallback model. A refusal is recognised by the error's code or
+type (`content_policy_violation`, `moderation_blocked` or `content_filter`, as in the OpenAI API), or by the name
+LiteLLM gives its own exception at the start of the message: `litellm.ContentPolicyViolationError:`, also after
+`litellm.BadRequestError: `. No other words in a message count; any other error counts like any failure.
+
+Any other request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
 result, or a result that is not a readable image (for videos: a failed job, no video after
 `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, or a result that is not an MP4, QuickTime or WebM file). The result text
 names the model that answered and why the first one was not used. When both fail, the tool returns an
@@ -492,8 +502,8 @@ starts a job (JSON with `model`, `prompt`, `user`, and `size` and `seconds` when
 starting frame as `input_reference` when there is one), `GET /videos/{id}` is checked every
 `MEDIA_MCP_VIDEO_POLL_SECONDS` until the job is `completed` or `failed`, and `GET /videos/{id}/content`
 downloads the video. A status check or download that fails with a network error, a timeout, HTTP 408, 429
-or 5xx is tried again (three tries in a row) before the job counts as failed; the job itself is never
-started twice for one model.
+or 5xx, or an answer that is not JSON, is tried again until `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed, since the
+gateway may bill the video either way; the job itself is never started twice for one model.
 
 The other video capabilities have no field in the OpenAI videos API. They use the forms LiteLLM passes on to
 Google Veo:
@@ -570,7 +580,7 @@ curl -sS http://media-mcp:8000/api/v1/tools/list_results \
 - Errors answer `{"error": <the text MCP answers>}` with a status: `400` invalid arguments or a request
   the tool refuses, `401` no valid client token or an invalid `X-OpenWebUI-User-Jwt`, `403` a call that
   acts for no user, or names another user's items without an admin token, `404` an unknown tool, job or
-  handle, `413` an input too large, `429` the gateway's rate limit, `500` an unexpected error, `502` the
+  handle, `413` an input too large, `422` the model refused the request for its content policy, `429` too many running jobs of the user or the gateway's rate limit, `500` an unexpected error, `502` the
   gateway (or Open WebUI) failed, `503` the database is not available, `504` the gateway timed out, `507`
   the result could not be stored.
 - A long call is answered when it ends, like over MCP: pass `"background": true` to get a job id at once,
@@ -599,7 +609,7 @@ empty by default, and then REST is off: the tool routes answer 401, and only `/h
 |---|---|---|
 | `MEDIA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
 | `MEDIA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
-| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result` and `unpin_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
+| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result`, `unpin_result` and `delete_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
 
 The server refuses to start, naming the variables and entry names (never a token), when an entry is
 malformed, a name is used twice in one list, or a token is given twice, also in two lists: every client
@@ -642,8 +652,8 @@ Each call then carries the user, and the results are theirs, the same as over MC
   and outcome (`ok` or the error kind: `invalid`, `forbidden`, `not_found`, `gateway`, ...);
 - `media_mcp_tool_call_duration_seconds{tool}`: a histogram of how long calls took;
 - `media_mcp_jobs{state}`: the jobs in the database by state;
-- `media_mcp_spend_total{tool, model}`: what the gateway reported the results cost, summed over every
-  result in the database (in the gateway's currency; LiteLLM reports US dollars);
+- `media_mcp_spend_total{tool, model}`: what the gateway reported the calls cost: every result in the
+  database, and the calls that failed or were cancelled after the model was paid (in the gateway's currency; LiteLLM reports US dollars);
 - `media_mcp_database_up`: whether the database answered this scrape;
 - `media_mcp_admin_sign_ins_total{outcome}`: sign-ins of the admin pages since the start: `ok`, `failed`
   (wrong username or password), `limited` (too many failures of the client), `busy` (too many password
@@ -663,7 +673,8 @@ and needs a token. Do not route `/metrics` through a public reverse proxy withou
 {"status": "ready", "server": {"ok": true}, "database": {"ok": true}, "gateway": {"ok": true}}
 ```
 
-`server` is false until the database is migrated and the results are loaded; `database` is whether the
+`server` is false until the database is migrated and the results are loaded, and while another server holds the
+database's lock (see "Run"); `database` is whether the
 database answers now; `gateway` whether the gateway answers its model list (`GET <gateway>/models`, which
 costs nothing; asked at most every 20 seconds) and takes the key, with a `detail` when not. The image's
 health check (`python -m media_mcp.healthcheck`) reads the server and database checks only: a gateway that
@@ -691,7 +702,8 @@ That is all. The server never creates or changes roles, databases, users or gran
 own numbered migrations that are not applied yet (each in one transaction, recorded in the table
 `schema_migrations`), and releases the lock; only then is it ready. Without `MEDIA_MCP_DATABASE_URL`, or
 when the database cannot be reached or migrated, it refuses to start with a one-line message. Its tables
-are `result` (one row per result) and `job` (one row per tool call). Back the database up like any other.
+are `result` (one row per result), `job` (one row per tool call), `unkept_spend` (what calls without a result
+cost), `gallery_generation` (who ended their earlier gallery links) and `admin_session`. Back the database up like any other.
 
 While the database is away at runtime, tool calls fail with a clear message, `/readyz` answers 503, and the
 pool reconnects by itself once the database is back. A result made while it was away is kept: its record
@@ -718,7 +730,9 @@ docker run -d --name media-mcp --network <open-webui-network> \
   ghcr.io/drmeosch/media-mcp:latest
 ```
 
-[`examples/media-mcp.env`](examples/media-mcp.env) is an example configuration. The image runs as a
+`latest` follows `main`. Once there are releases, use a version tag instead, so that an upgrade is a decision, and
+read [`CHANGELOG.md`](CHANGELOG.md) before each one. [`examples/media-mcp.env`](examples/media-mcp.env) is an
+example configuration. The image runs as a
 non-root user and listens on port 8000. `GET /healthz` answers 200 while the process serves HTTP
 (liveness); `GET /readyz` answers 200 once the database is migrated and the results are loaded, while the
 database and the gateway answer, and 503 otherwise (readiness; see "Readiness"). The image's health check
@@ -738,14 +752,18 @@ Each result is kept until it expires, also across a restart: the database is the
 at startup the server rebuilds its in-memory index from the rows whose files are complete. Handles, `last`
 and download links made before the restart keep working. When a result expires or is evicted, its file is
 deleted and its row is marked expired (with the reason: `retention`, `evicted`, `missing` when the file
-was gone, or `deleted` when the user deleted it in the gallery), never deleted, so `list_results` keeps the
+was gone, or `deleted` when the user deleted it), never deleted, so `list_results` keeps the
 history. Pinned results do not expire and are not evicted (see "Pins"), and stay pinned across a restart. At startup the server deletes only expired
 results and leftovers (content that no live row names, and files that were still being written); other
 files are left alone. A result whose file is missing (for example after starting on a fresh volume with
 the same database) is marked expired. A lower `MEDIA_MCP_STORE_TTL_SECONDS` or an explicit nonzero
 `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
 server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
-server per store directory and per database.
+server per store directory and per database: a server holds a lock in the database while it runs. A second one
+waits up to 30 seconds for the first to stop and then refuses to start, so replace a server by stopping the old
+one first (Kubernetes: `strategy: Recreate`; a rolling update that waits for the new server to be ready never
+ends). A running server that finds that another one has taken the lock (after a lost database connection)
+stops with a non-zero exit code. The lock needs a direct connection to PostgreSQL or a proxy that pools whole sessions.
 
 Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
 roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
@@ -761,11 +779,13 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 
 ## Configuration
 
+A `MEDIA_MCP_*` variable that is not in this table is named in a warning at startup.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `MEDIA_MCP_GATEWAY_URL` | required | OpenAI-compatible base URL, including the version path, e.g. `http://litellm:4000/v1`. |
 | `MEDIA_MCP_GATEWAY_API_KEY` | none | Key for the gateway, sent as `Authorization: Bearer`. |
-| `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` | `180` | Timeout of one model call. |
+| `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` | `180` | Longest time one model call may take, from the request to the whole answer. (A video's start and each status check are such calls; `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` limits its download.) |
 | `MEDIA_MCP_DEFAULT_MODEL` | required | Model for requests without a mask. |
 | `MEDIA_MCP_QUALITY_MODEL` | default model | Model for `quality: high`. |
 | `MEDIA_MCP_MASK_MODEL` | none | Mask-capable model for masked edits. Without it, masked edits are refused. |
@@ -785,9 +805,11 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_DATABASE_URL` | required | PostgreSQL URL, `postgresql://<role>:<password>@<host>:5432/<database>` (see "Database"). Keep it in your secret store. |
 | `MEDIA_MCP_JOB_WAIT_SECONDS` | twice the longer of the video and gateway timeouts, plus 60 | How long a call waits for its job before it answers with the job id (see "Jobs"). `0` answers every call with a job id. |
+| `MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER` | `10` | How many jobs one user may have running at once, the admin's studio included. A call over it is refused before it loads or pays for anything. `0` means no limit. |
 | `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` | `8` | At shutdown, how long calls that cannot be resumed may still run. Keep it below the container's stop grace period. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
+| `MEDIA_MCP_HISTORY_DAYS` | `0` | How many days the prompt of a result is kept after its file is gone, and what a job was asked (with its errors and notes) after it ended. The rows stay, so the statistics do not change. `0` keeps them for good. |
 | `MEDIA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
@@ -797,7 +819,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
 | `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
 | `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos, and the gallery; required for the video tools. |
-| `MEDIA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Answers reuse the current link while more than half of this is left. |
+| `MEDIA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Every `gallery_link` answer starts it anew. |
 | `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download and gallery links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
 | `MEDIA_MCP_TOKENS` | none | Service client tokens for the REST routes, `name:token,...` (see "Client tokens and roles"). |
 | `MEDIA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |
@@ -818,13 +840,14 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   `GET /api/v1/users/{id}/info` (guarded by Open WebUI's `get_verified_user`). Open WebUI verifies the
   signature, expiry, token type and revocation, and refuses accounts that are still pending; the server
   then requires the answer to name the same user. Requests without a valid token, with a token of a
-  pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). The token is used
+  pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). While Open WebUI cannot be
+  asked, a request is answered with HTTP 503. The token is used
   only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
   anywhere else, never logs it and keeps no copy of it.
 - **REST client tokens are bearer secrets.** Keep `MEDIA_MCP_TOKENS`, `MEDIA_MCP_USER_TOKENS`,
   `MEDIA_MCP_ADMIN_TOKENS` and `MEDIA_MCP_OPENWEBUI_JWT_SECRET` in your secret store. A service token
   together with the JWT secret can act for any user, and an admin token reaches every user's results and
-  jobs (and can delete jobs), so give them only to the services and people that need them. Remove an entry
+  jobs (and can delete both), so give them only to the services and people that need them. Remove an entry
   and restart to revoke a token.
 - **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
   If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
@@ -840,7 +863,8 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   model, which sees them, passes them on to the user.
 - **Gallery links are personal bearer links.** Anyone with a user's gallery link can see, download, pin
   and delete that user's results, and no one else's, until the link expires (`MEDIA_MCP_GALLERY_LINK_DAYS`).
-  Tell users not to share them. A link cannot be revoked on its own before it expires; changing
+  Tell users not to share them. A user whose link got into the wrong hands ends all of their earlier links by
+  asking the chat model for it (`gallery_link` with `end_earlier_links`); changing
   `MEDIA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
 - **The admin account sees everything.** Its pages show, download, pin and delete every user's results,
   cancel and delete every user's jobs, and show every prompt. Its studio runs every media tool, so it
@@ -850,17 +874,18 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   trust it with `FORWARDED_ALLOW_IPS`, or all users count as the proxy's address.
 - **Scoping.** Handles and `last` only resolve for the user (and chat) that created them. Jobs and the
   result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`,
-  `pin_result`, `unpin_result` and the gallery reach only the caller's own, except for an admin client
+  `pin_result`, `unpin_result`, `delete_result` and the gallery reach only the caller's own, except for an admin client
   token (see "Client tokens and roles").
 - **What is kept, and for how long.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with the link
   signing key, all readable by the server's user only. They are bounded by the free-space reserve (and an
   optional size cap), kept on disk for the retention period (7 days by default), also across a restart,
   and deleted when they expire or are evicted; a result that expired while the server was stopped is
-  deleted at the next startup. The database keeps, without an end date, a row per result (owner, chat,
+  deleted at the next startup. The database keeps a row per result (owner, chat,
   model, **prompt**, size, times, cost) and per tool call (its arguments, including the prompt, its state
   and error); the server never deletes these rows, except the jobs a user deletes with `delete_jobs`.
-  Prompts and history are therefore kept: protect the database and its backups like the chats themselves,
-  and delete old rows with SQL if your retention rules require it. No image or video data and no token is
+  Without `MEDIA_MCP_HISTORY_DAYS` the prompts in them are kept without an end date, apart from those of the
+  results a user deletes; set it if your retention rules require an end. Protect the database and its backups
+  like the chats themselves. No image or video data and no token is
   stored in the database. Anyone who can read the store directory can read the results and make download
   links, so keep its volume private to the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos, tokens or forwarded
@@ -872,12 +897,16 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## Development
 
+[`AGENTS.md`](AGENTS.md) has the map of the code and the rules it follows.
+
 ```sh
-python -m venv .venv && . .venv/bin/activate
-pip install --require-hashes --no-deps -r requirements-dev.txt
+uv sync && . .venv/bin/activate
 ruff check . && ruff format --check .
-python -m pytest
+mypy
+python -m pytest -n 6
 ```
+
+[uv](https://docs.astral.sh/uv/) installs the dependencies as `uv.lock` pins them, with verified hashes.
 
 The tests are offline: they run the server against a stub gateway and a stub Open WebUI
 ([`tests/stubs.py`](tests/stubs.py)) and never call a real model. The tests that need the database run
@@ -899,16 +928,16 @@ server against them with that model as `MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_MA
 generate a video, then stream its `/images/...` link whole and with a range near the end
 (`curl -r <start>- -o /dev/null <link>`), watching the server's memory stay flat.
 
-Dependencies are pinned with hashes. After changing `pyproject.toml`, regenerate both files:
+Dependencies are pinned with hashes in `uv.lock`. After changing `pyproject.toml`, run `uv lock`; CI checks that
+both match. Dependabot proposes updates every week.
 
-```sh
-uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.14 -o requirements.txt
-uv pip compile pyproject.toml --group dev --generate-hashes --universal --python-version 3.14 \
-  -c requirements.txt -o requirements-dev.txt
-```
+The container image is built on every push to `main`, for linux/amd64 and linux/arm64. It is started on both
+before it is published to `ghcr.io/drmeosch/media-mcp` as `latest` and as the short commit sha.
 
-The container image is built and published to `ghcr.io/drmeosch/media-mcp` (`latest` and the short
-commit sha, for linux/amd64 and linux/arm64) on every push to `main`.
+To release a version: in a pull request, set it in `pyproject.toml` and `src/media_mcp/__init__.py`, run `uv lock`,
+and turn "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md) into `## <version>`. After the merge, push the tag
+`v<version>` on that commit. The image already published for it then gets the tags `<version>` and
+`<major>.<minor>`, and the changelog's section becomes the release notes.
 
 ## License
 

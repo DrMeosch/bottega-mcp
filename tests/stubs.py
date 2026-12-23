@@ -238,6 +238,10 @@ class Behaviour:
 
     mode: str = "ok"
     status: int = 500
+    # The code of the error of a failed request or video job (None: no code, or the stub's own for a job).
+    code: str | None = None
+    # Its message (None: the stub's own).
+    message: str | None = None
     size: tuple[int, int] | None = None
     as_url: bool = False
     noise: bool = False
@@ -245,7 +249,9 @@ class Behaviour:
     # first fail with `poll_status`, and the size of the video.
     polls: int = 2
     poll_errors: int = 0
-    poll_status: int = 503
+    poll_status: int = 503  # 200: an answer that is not JSON
+    # Downloads of the video that first fail with HTTP 503.
+    content_errors: int = 0
     video_bytes: int = 4096
     # Send the video in chunks without a Content-Length, so that only the bytes show its size.
     chunked: bool = False
@@ -257,6 +263,8 @@ class Behaviour:
     seconds: float = 0.0
     # What the call cost, sent in LiteLLM's cost header (None: no header).
     cost: str | None = None
+    # Video jobs: what the status checks report it cost (None: nothing).
+    poll_cost: str | None = None
     # Video models: the endpoints that make a new video from one of this model (others answer HTTP 500, as
     # LiteLLM does for a provider without them).
     endpoints: tuple[str, ...] = ("edits", "remix")
@@ -289,6 +297,7 @@ class VideoJob:
     behaviour: Behaviour
     polls: int = 0
     poll_errors: int = 0
+    content_errors: int = 0
     status: str = "queued"
     # Bytes of the video that were handed to the connection.
     sent: int = 0
@@ -440,6 +449,8 @@ class GatewayStub:
                 return JSONResponse({"error": {"message": "video not found"}}, status_code=404)
             if job.poll_errors < job.behaviour.poll_errors:
                 job.poll_errors += 1
+                if job.behaviour.poll_status == 200:
+                    return Response("<html>a proxy's page</html>", media_type="text/html")
                 return _failure(job.model, job.behaviour.poll_status)
             job.polls += 1
             if job.behaviour.mode == "failed":
@@ -447,7 +458,10 @@ class GatewayStub:
             elif job.behaviour.mode != "stuck":
                 due = time.monotonic() - job.started >= job.behaviour.seconds
                 job.status = "completed" if job.polls > job.behaviour.polls and due else "in_progress"
-            return JSONResponse(self._video_object(video_id))
+            headers = (
+                {"x-litellm-response-cost": job.behaviour.poll_cost} if job.behaviour.poll_cost else None
+            )
+            return JSONResponse(self._video_object(video_id), headers=headers)
 
         async def video_content(request: Request) -> Response:
             video_id = request.path_params["video_id"]
@@ -464,6 +478,9 @@ class GatewayStub:
                 return refused
             if job is None or job.status != "completed":
                 return JSONResponse({"error": {"message": "video is not ready"}}, status_code=404)
+            if job.content_errors < job.behaviour.content_errors:
+                job.content_errors += 1
+                return _failure(job.model, 503)
             if job.behaviour.mode == "empty":
                 return Response(b"", media_type="video/mp4")
             if job.behaviour.mode == "garbage":
@@ -513,7 +530,7 @@ class GatewayStub:
     def _start(self, model: str) -> Response:
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return _failure(model, behaviour.status)
+            return _failure(model, behaviour.status, behaviour.code, behaviour)
         # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
         video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
         self.jobs[video_id] = VideoJob(model, behaviour)
@@ -533,7 +550,8 @@ class GatewayStub:
 
     def _video_object(self, video_id: str) -> dict[str, object]:
         job = self.jobs[video_id]
-        error = {"code": "stub_failed", "message": f"stub failure for {job.model}"}
+        message = job.behaviour.message or f"stub failure for {job.model}"
+        error = {"code": job.behaviour.code or "stub_failed", "message": message}
         return {
             "id": video_id,
             "object": "video",
@@ -552,11 +570,14 @@ class GatewayStub:
         model = str(record["model"])
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return _failure(model, behaviour.status)
+            return _failure(model, behaviour.status, behaviour.code, behaviour)
         if behaviour.mode == "empty":
-            return JSONResponse({"created": 0, "data": []})
+            return JSONResponse({"created": 0, "data": []}, headers=_cost_header(behaviour))
         if behaviour.mode == "garbage":
-            return JSONResponse({"created": 0, "data": [{"b64_json": base64.b64encode(b"nope").decode()}]})
+            return JSONResponse(
+                {"created": 0, "data": [{"b64_json": base64.b64encode(b"nope").decode()}]},
+                headers=_cost_header(behaviour),
+            )
         width, height = behaviour.size or default_size
         if behaviour.as_url:
             return JSONResponse({"created": 0, "data": [{"url": "https://images.example.org/result.png"}]})
@@ -588,8 +609,13 @@ def _cost_header(behaviour: Behaviour) -> dict[str, str]:
     return {} if behaviour.cost is None else {"x-litellm-response-cost": behaviour.cost}
 
 
-def _failure(model: str, status: int) -> Response:
-    return JSONResponse({"error": {"message": f"stub failure for {model}"}}, status_code=status)
+def _failure(
+    model: str, status: int, code: str | None = None, behaviour: Behaviour | None = None
+) -> Response:
+    message = (behaviour and behaviour.message) or f"stub failure for {model}"
+    error = {"message": message, **({"code": code} if code else {})}
+    headers = _cost_header(behaviour) if behaviour else None
+    return JSONResponse({"error": error}, status_code=status, headers=headers)
 
 
 def _parse_size(value: object) -> tuple[int, int] | None:
@@ -611,11 +637,20 @@ class ServerThread:
         self._running: dict[int, concurrent.futures.Future[None]] = {}
         self._thread.start()
 
-    def serve(self, app: object, *, host: str = "127.0.0.1", port: int = 0) -> tuple[str, uvicorn.Server]:
+    def serve(
+        self, app: object, *, host: str = "127.0.0.1", port: int = 0, graceful_seconds: int | None = None
+    ) -> tuple[str, uvicorn.Server]:
+        """`graceful_seconds`: how long a stop waits for open requests (None: until they end)."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
-        config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
+        config = uvicorn.Config(
+            app,
+            log_level="warning",
+            access_log=False,
+            lifespan="on",
+            timeout_graceful_shutdown=graceful_seconds,
+        )
         server = uvicorn.Server(config)
         self._running[id(server)] = asyncio.run_coroutine_threadsafe(server.serve(sockets=[sock]), self._loop)
         deadline = self._loop.time() + 10

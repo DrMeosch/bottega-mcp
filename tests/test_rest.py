@@ -3,6 +3,7 @@ carries (its cost, its link, never the file itself)."""
 
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx2
@@ -159,9 +160,6 @@ def test_an_admin_sees_and_manages_every_users_results_and_jobs(rest):
 
     checked = admin.ok("check_job", job_id=bob_job, wait_seconds=0)
     assert checked["result"]["handle"] == bob_handle
-    assert "/images/gallery/" not in text_of(checked)
-    own_check = bob.ok("check_job", job_id=bob_job, wait_seconds=0)
-    assert REST_SETTINGS["public_url"] + "/images/gallery/" in text_of(own_check)
     deleted = admin.ok("delete_jobs", job_ids=[bob_job])
     assert deleted["data"] == {"deleted": [bob_job], "kept": []}
     assert bob.ok("list_jobs")["data"]["jobs"] == []
@@ -202,18 +200,13 @@ def test_pins_over_rest_reach_only_the_callers_own_results_except_for_an_admin(r
 
     pinned = alice.ok("pin_result", handle=handle)
     assert pinned["data"] == {"handle": handle, "pinned": True}
-    gallery = alice.ok("list_results")["data"]["gallery"]
-    assert gallery.startswith(REST_SETTINGS["public_url"] + "/images/gallery/")
-    assert gallery in text_of(pinned)
     [item] = alice.ok("list_results")["data"]["results"]
     assert item["pinned"] is True
 
-    # An admin acts on any user's result, and gets no gallery link of a user it does not act for.
+    # An admin acts on any user's result.
     admin = client(ADMIN_TOKEN)
     unpinned = admin.ok("unpin_result", handle=handle)
     assert unpinned["data"]["pinned"] is False
-    assert "/images/gallery/" not in text_of(unpinned)
-    assert "gallery" not in admin.ok("list_results")["data"]
     [item] = alice.ok("list_results")["data"]["results"]
     assert item["pinned"] is False
     assert rows(started.database_url, "SELECT pinned_at, pinned_by FROM result") == [(None, None)]
@@ -476,3 +469,53 @@ def test_a_call_over_mcp_records_open_webui_as_its_caller(rest):
     [(user, tool, caller)] = rows(started.database_url, "SELECT user_id, tool, caller FROM result")
     assert (user, tool, caller) == (ALICE_ID, "generate_image", "openwebui")
     assert rows(started.database_url, "SELECT caller FROM job") == [("openwebui",)]
+
+
+@pytest.mark.parametrize("text", ["a\0b", "a\ud83d"])
+@pytest.mark.parametrize(
+    ("tool", "argument"),
+    [("generate_image", "prompt"), ("list_jobs", "before"), ("list_results", "before")],
+)
+def test_text_the_database_cannot_take_is_refused(rest, tool, argument, text):
+    _, client = rest
+    alice = client(ALICE_PERSONAL_TOKEN)
+    response = alice.http.post(f"/api/v1/tools/{tool}", content=json.dumps({argument: text}))
+    assert response.status_code == 400, response.text
+    assert "not valid text" in response.json()["error"]
+
+
+def test_delete_result_deletes_one_of_the_callers_own_results(stack):
+    # Without a public URL there is no gallery, so the tool is the only way.
+    started = stack.start(**{**REST_SETTINGS, "public_url": None})
+    alice = RestClient(started.url, ALICE_PERSONAL_TOKEN)
+    bob = RestClient(started.url, SERVICE_TOKEN, jwt=forwarded_jwt(BOB_ID))
+    admin = RestClient(started.url, ADMIN_TOKEN)
+    try:
+        pinned, other, kept = (
+            alice.ok("generate_image", prompt=f"fox {number}")["result"]["handle"] for number in range(3)
+        )
+        alice.ok("pin_result", handle=pinned)
+        refused = bob.call("delete_result", handle=pinned)
+        assert refused.status_code == 404
+        assert refused.json()["error"].replace(pinned, "x") == bob.call(
+            "delete_result", handle="img_0000000000"
+        ).json()["error"].replace("img_0000000000", "x")
+        assert bob.call("delete_result", handle="nope").status_code == 400
+
+        assert alice.ok("delete_result", handle=pinned)["data"] == {"handle": pinned, "deleted": True}
+        assert alice.call("delete_result", handle=pinned).status_code == 404
+        admin.ok("delete_result", handle=other)
+        assert {path.name for path in started.store_dir.iterdir() if path.name.startswith("img_")} == {kept}
+        found = rows(
+            started.database_url, "SELECT handle, expired_reason, deleted_by FROM result ORDER BY seq"
+        )
+        assert found == [
+            (pinned, "deleted", ALICE_ID),
+            (other, "deleted", "admin:ops"),
+            (kept, None, None),
+        ]
+        listed = alice.ok("list_results")["data"]["results"]
+        assert [item.get("deleted", False) for item in listed] == [False, True, True]
+    finally:
+        for client in (alice, bob, admin):
+            client.close()

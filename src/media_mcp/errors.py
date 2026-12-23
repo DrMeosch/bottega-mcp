@@ -17,6 +17,7 @@ Kind = Literal[
     "not_found",
     "conflict",
     "too_large",
+    "refused",
     "rate_limited",
     "internal",
     "gateway",
@@ -32,6 +33,8 @@ STATUS: dict[Kind, int] = {
     "not_found": 404,
     "conflict": 409,
     "too_large": 413,
+    # A model refused the request for its content policy.
+    "refused": 422,
     "rate_limited": 429,
     "internal": 500,
     "gateway": 502,
@@ -56,4 +59,4 @@ def kind_of(exc: BaseException) -> Kind:
 
 def kind_named(name: str | None, default: Kind = "internal") -> Kind:
     """A kind as stored in a row, or `default` when it is unknown (an older row has none)."""
-    return name if name in STATUS else default  # type: ignore[return-value]
+    return name if name in STATUS else default

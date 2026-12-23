@@ -50,7 +50,10 @@ def inspect(data: bytes) -> ImageInfo:
             fmt = image.format or ""
             width, height = image.size
             image.load()
-    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    except InvalidImageError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        # Pillow also refuses damaged or oversized parts of a file with a plain ValueError.
         raise InvalidImageError("not a readable image") from exc
     mime_type = MIME_TYPES.get(fmt)
     if mime_type is None:
@@ -147,7 +150,10 @@ def _has_alpha(image: Image.Image) -> bool:
 
 
 def _is_transparent(image: Image.Image) -> bool:
-    return _has_alpha(image) and image.convert("RGBA").getchannel("A").getextrema()[0] < 255
+    if not _has_alpha(image):
+        return False
+    lowest, _ = image.convert("RGBA").getchannel("A").getextrema()
+    return isinstance(lowest, int | float) and lowest < 255
 
 
 def _encode(image: Image.Image, fmt: str, **options: object) -> bytes:

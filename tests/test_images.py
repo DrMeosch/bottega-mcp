@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from media_mcp import images
 from tests.stubs import GROUND, MARK, mask_png, png, turned_photo
@@ -128,3 +128,18 @@ def test_a_turned_mask_lines_up_with_the_turned_image():
         alpha = image.getchannel("A")
         assert alpha.getpixel((30, 10)) == 0
         assert alpha.getpixel((10, 10)) == 255
+
+
+def test_a_file_pillow_refuses_with_a_value_error_is_not_a_readable_image():
+    text = PngImagePlugin.PngInfo()
+    text.add_text("comment", "a" * (PngImagePlugin.MAX_TEXT_CHUNK + 1), zip=True)
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, "PNG", pnginfo=text)
+    with pytest.raises(images.InvalidImageError, match="not a readable image"):
+        images.inspect(buffer.getvalue())
+
+
+def test_an_image_with_too_many_pixels_says_so(monkeypatch):
+    monkeypatch.setattr(images, "MAX_PIXELS", 63)
+    with pytest.raises(images.InvalidImageError, match="too many pixels"):
+        images.inspect(png(8, 8))

@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import anyio
@@ -30,11 +30,12 @@ from .db import Database, DatabaseUnavailable
 from .gallery import Gallery, Thumbnails
 from .gateway import Gateway
 from .jobs import JobRunner
+from .links import GalleryGenerations, LinkSigner
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import Metrics
 from .openwebui import AuthError, OpenWebUI
 from .rest import CHAT_ID_HEADER, RestApi
-from .service import Caller, LinkSigner, MediaService
+from .service import Caller, MediaService
 from .serving import ranged
 from .stats import Statistics
 from .store import MediaStore
@@ -53,8 +54,8 @@ INSTRUCTIONS = (
 )
 
 GALLERY_INSTRUCTIONS = (
-    " Answers that name a result end with the user's personal gallery link (all their results as web "
-    "pages, also when the chat is not available); gallery_link gives a fresh one."
+    " gallery_link gives the link to the user's personal gallery (all their results as web pages, also when "
+    "the chat is not available); call it only when the user asks for it."
 )
 
 VIDEO_INSTRUCTIONS = (
@@ -71,9 +72,10 @@ GATEWAY_CHECK_SECONDS = 3.0
 GATEWAY_CHECK_TTL_SECONDS = 20.0
 
 
-def create_app(settings: Settings) -> Starlette:
+def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -> Starlette:
     """Build the server. One process owns the result store, its directory and its database, so run a
-    single worker, and one server per database.
+    single worker, and one server per database. `stop` is called when another server has taken over the
+    database: it must end the process.
 
     Raises StoreDirectoryError when the store directory cannot be used.
     """
@@ -88,7 +90,7 @@ def create_app(settings: Settings) -> Starlette:
         pin_max_bytes=settings.pin_max_bytes,
         headroom_bytes=settings.largest_result_bytes,
     )
-    runner = JobRunner(db, files=store)
+    runner = JobRunner(db, files=store, max_per_user=settings.max_running_jobs_per_user)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )
@@ -103,17 +105,26 @@ def create_app(settings: Settings) -> Starlette:
     )
     openwebui = OpenWebUI(openwebui_client, max_file_bytes=settings.max_image_bytes)
     gateway = Gateway(
-        gateway_client, max_image_bytes=settings.max_image_bytes, max_video_bytes=settings.max_video_bytes
+        gateway_client,
+        timeout_seconds=settings.gateway_timeout,
+        max_image_bytes=settings.max_image_bytes,
+        max_video_bytes=settings.max_video_bytes,
     )
     links = None
     gallery = None
+    generations = GalleryGenerations(db)
     # The thumbnails the gallery and the admin pages show, made once for both.
     thumbs = Thumbnails()
     # A key that outlives the process, so that links and forms keep working after a restart.
     key = settings.link_signing_key.encode() if settings.link_signing_key else None
     if settings.public_url:
         key = key or store.link_key()
-        links = LinkSigner(settings.public_url, key, gallery_seconds=settings.gallery_link_days * 86400)
+        links = LinkSigner(
+            settings.public_url,
+            key,
+            gallery_seconds=settings.gallery_link_days * 86400,
+            generations=generations,
+        )
         gallery = Gallery(store, links, thumbs=thumbs)
     service = MediaService(
         settings,
@@ -121,6 +132,7 @@ def create_app(settings: Settings) -> Starlette:
         openwebui=openwebui,
         gateway=gateway,
         links=links,
+        generations=generations,
     )
 
     if not settings.public_url and settings.makes_videos:
@@ -195,10 +207,12 @@ def create_app(settings: Settings) -> Starlette:
         gateway_status: dict[str, Any] = {"ok": problem is None}
         if problem is not None:
             gateway_status["detail"] = problem
-        ok = ready and database_ok and problem is None
+        # Not while another server has the database: both would work on the same jobs and files.
+        serving = ready and db.held
+        ok = serving and database_ok and problem is None
         body = {
             "status": "ready" if ok else "not ready",
-            "server": {"ok": ready},
+            "server": {"ok": serving},
             "database": {"ok": database_ok},
             "gateway": gateway_status,
         }
@@ -248,22 +262,42 @@ def create_app(settings: Settings) -> Starlette:
     async def maintain() -> None:
         """Renew the jobs' heartbeats, write what waited for the database, and delete expired results on
         time, also while nobody uses the server."""
-        swept = time.monotonic()
-        while True:
-            await anyio.sleep(MAINTENANCE_SECONDS)
+
+        async def step(what: str, work: Callable[[], Awaitable[object]]) -> None:
+            """One part of a round: when it fails, the others still run, and it is tried again."""
             try:
-                await runner.maintain()
-                if time.monotonic() - swept >= SWEEP_SECONDS:
-                    swept = time.monotonic()
-                    await store.expire()
-                    if admin is not None:
-                        await admin.account.purge()
-                elif store.unwritten:
-                    await store.flush()
+                await work()
             except DatabaseUnavailable:
                 pass
             except Exception:
-                logger.exception("a maintenance round failed; it is tried again")
+                logger.exception("maintenance failed (%s); it is tried again", what)
+
+        async def forget() -> None:
+            before = time.time() - settings.history_days * 86400
+            cleared = await store.forget_prompts(before) + await runner.forget_arguments(before)
+            if cleared:
+                logger.info("cleared the old prompts of %d results and jobs", cleared)
+
+        swept = time.monotonic()
+        forgot: float | None = None
+        while True:
+            await anyio.sleep(MAINTENANCE_SECONDS)
+            await step("instance lock", db.hold)
+            if db.taken:
+                runner.abandon()
+                stop()
+                return
+            await step("jobs", runner.maintain)
+            if time.monotonic() - swept >= SWEEP_SECONDS:
+                swept = time.monotonic()
+                await step("retention", store.expire)
+                if admin is not None:
+                    await step("admin sessions", admin.account.purge)
+                if settings.history_days and (forgot is None or swept - forgot >= FORGET_SECONDS):
+                    forgot = swept
+                    await step("history", forget)
+            elif store.unwritten:
+                await step("results", store.flush)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -272,6 +306,7 @@ def create_app(settings: Settings) -> Starlette:
         await db.open()
         try:
             await store.load()
+            await generations.load()
             if admin is not None:
                 # The sessions of an earlier username or password hash end at once.
                 await admin.account.purge()
@@ -317,6 +352,8 @@ def create_app(settings: Settings) -> Starlette:
 
 # How often expired results are deleted, in seconds.
 SWEEP_SECONDS = 60.0
+# How often old prompts are cleared, in seconds (MEDIA_MCP_HISTORY_DAYS).
+FORGET_SECONDS = 3600.0
 
 
 def video_instructions(tools: list[str]) -> str:
@@ -351,9 +388,10 @@ class SessionAuth:
         try:
             user = await self._openwebui.validate(token)
         except AuthError as exc:
-            await _unauthorized(send, str(exc))
+            # A token that could not be checked is not a bad token: the client may try again with it.
+            await (_unavailable if exc.unavailable else _unauthorized)(send, str(exc))
             return
-        chat_id = headers.get(CHAT_ID_HEADER, "").strip()
+        chat_id: str | None = headers.get(CHAT_ID_HEADER, "").strip()
         if not chat_id or len(chat_id) > 200 or not chat_id.isprintable():
             chat_id = None
         scope.setdefault("state", {})[CALLER_KEY] = Caller(user=user, token=token, chat_id=chat_id)
@@ -361,15 +399,23 @@ class SessionAuth:
 
 
 async def _unauthorized(send: Send, message: str) -> None:
+    await _refuse(send, 401, message, (b"www-authenticate", b"Bearer"))
+
+
+async def _unavailable(send: Send, message: str) -> None:
+    await _refuse(send, 503, message, (b"retry-after", b"5"))
+
+
+async def _refuse(send: Send, status: int, message: str, header: tuple[bytes, bytes]) -> None:
     body = json.dumps({"error": message}).encode()
     await send(
         {
             "type": "http.response.start",
-            "status": 401,
+            "status": status,
             "headers": [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode()),
-                (b"www-authenticate", b"Bearer"),
+                header,
             ],
         }
     )

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 
@@ -16,6 +17,9 @@ from .app import create_app
 from .config import ConfigError, Settings
 from .db import StartupError, prepare
 from .store import StoreDirectoryError
+
+# How long a server that another one took over from waits for its open connections.
+TAKEN_OVER_CLOSE_SECONDS = 5
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -38,8 +42,17 @@ def main(argv: list[str] | None = None) -> None:
         # Per-request lines from the HTTP client and the MCP transport carry nothing an operator needs.
         for name in ("httpx2", "httpcore2", "mcp.server.streamable_http"):
             logging.getLogger(name).setLevel(logging.WARNING)
+    taken_over = False
+
+    def stop() -> None:
+        nonlocal taken_over
+        taken_over = True
+        # Nothing else ends this process, and a client that stopped reading would keep it open.
+        server.config.timeout_graceful_shutdown = TAKEN_OVER_CLOSE_SECONDS
+        server.should_exit = True
+
     try:
-        app = create_app(settings)
+        app = create_app(settings, stop=stop)
     except StoreDirectoryError as exc:
         print(f"media-mcp: MEDIA_MCP_STORE_DIR: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
@@ -49,16 +62,23 @@ def main(argv: list[str] | None = None) -> None:
     except StartupError as exc:
         print(f"media-mcp: MEDIA_MCP_DATABASE_URL: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
-    uvicorn.run(
-        app,
-        host="0.0.0.0",  # noqa: S104 - a container service listens on all interfaces
-        port=settings.port,
-        workers=1,
-        # Access logs would record signed download links; the tools log one line per call instead.
-        access_log=False,
-        server_header=False,
-        log_level=settings.log_level.lower(),
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="0.0.0.0",  # noqa: S104 - a container service listens on all interfaces
+            port=settings.port,
+            # Access logs would record signed download links; the tools log one line per call instead.
+            access_log=False,
+            server_header=False,
+            log_level=settings.log_level.lower(),
+        )
     )
+    with contextlib.suppress(KeyboardInterrupt):
+        server.run()
+    if not server.started:
+        raise SystemExit(3)
+    if taken_over:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

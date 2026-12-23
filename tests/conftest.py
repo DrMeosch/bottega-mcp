@@ -136,8 +136,9 @@ def servers() -> Iterator[ServerThread]:
 @pytest.fixture(scope="session")
 def stub_urls(servers: ServerThread) -> Iterator[tuple[OpenWebUIStub, str, GatewayStub, str]]:
     openwebui, gateway = OpenWebUIStub(), GatewayStub()
-    openwebui_url, openwebui_server = servers.serve(openwebui.app())
-    gateway_url, gateway_server = servers.serve(gateway.app())
+    # A delayed answer nobody waits for any more (a cancelled call's) must not hold up the end of the run.
+    openwebui_url, openwebui_server = servers.serve(openwebui.app(), graceful_seconds=1)
+    gateway_url, gateway_server = servers.serve(gateway.app(), graceful_seconds=1)
     yield openwebui, openwebui_url, gateway, gateway_url
     servers.stop(openwebui_server)
     servers.stop(gateway_server)

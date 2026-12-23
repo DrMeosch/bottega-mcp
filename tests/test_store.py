@@ -16,7 +16,8 @@ import psycopg
 import pytest
 
 from media_mcp import posters
-from media_mcp.db import Database
+from media_mcp import store as store_module
+from media_mcp.db import Database, DatabaseUnavailable
 from media_mcp.store import (
     MIB,
     POSTER_SUFFIX,
@@ -909,7 +910,7 @@ async def test_delete_removes_the_file_and_keeps_the_row(directory, db):
         assert found[entry.handle]["pinned_at"] is None
     history = {row.handle: row for row in await store.find("alice")}
     assert history[image.handle].deleted
-    assert history[image.handle].prompt == "a lighthouse"
+    assert history[image.handle].prompt is None
     assert history[image.handle].lapsed(clock.now)
     assert not history[image.handle].pinned
     # the deletion survives a restart
@@ -1392,3 +1393,64 @@ async def test_a_fresh_install_pins_up_to_a_share_of_the_room_and_keeps_the_room
     # a volume with no more than the room of one new result: no pin may take it
     free = reserve + headroom
     assert store.pin_limit() == 0
+
+
+async def test_a_row_the_database_refuses_does_not_hold_up_the_others(directory, db):
+    store = await new_store(directory, db)
+    refused = await put(store, ALICE, prompt="a\0b")
+    kept = await put(store, BOB, prompt="plain")
+    assert set(await rows(db)) == {kept.handle}
+    # the refused one is usable, and its record waits next to it
+    assert store.get(ALICE, refused.handle) == refused
+    assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
+    with pytest.raises(DatabaseUnavailable):
+        await store.delete("alice", refused.handle, by="alice")
+    # the next start goes on without it, and keeps both its files
+    again = await new_store(directory, db)
+    assert again.get(BOB, kept.handle) is not None
+    assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
+
+
+async def test_last_goes_back_to_the_one_before_a_deleted_result(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock, ttl=60)
+    first = await put(store, ALICE)
+    clock.now += 30
+    second = await put(store, ALICE)
+    video = await put_video(store, ALICE)
+    other = await put(store, BOB)
+    newest = await put(store, ALICE)
+    assert await store.delete("alice", newest.handle, by="alice")
+    assert store.last(ALICE) == second
+    assert store.last(ALICE, "video") == video
+    assert store.last(BOB) == other
+    # and not to one whose time is up
+    clock.now += 31
+    assert await store.delete("alice", second.handle, by="alice")
+    assert store.last(ALICE) is None
+    assert store.get(ALICE, first.handle) is None
+
+
+# --- prompts ------------------------------------------------------------------------------------------------
+
+
+async def test_old_prompts_are_cleared_and_the_rows_stay(directory, db, monkeypatch):
+    monkeypatch.setattr(store_module, "CLEAR_ROWS", 2)  # in several statements
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock, ttl=60)
+    old = [await put(store, ALICE, prompt=f"old {number}", cost=Decimal(1)) for number in range(5)]
+    pinned = await put(store, ALICE, prompt="pinned")
+    assert await store.pin("alice", pinned.handle, by="alice")
+    clock.now += 100
+    await store.expire()  # their files are gone now
+    recent = await put(store, ALICE, prompt="recent")
+    assert await store.forget_prompts(clock.now - 1) == 0
+    assert await store.forget_prompts(clock.now + 1) == 5
+    assert await store.forget_prompts(clock.now + 1) == 0
+    found = {handle: row["prompt"] for handle, row in (await rows(db)).items()}
+    assert found == {
+        **dict.fromkeys((entry.handle for entry in old), None),
+        pinned.handle: "pinned",
+        recent.handle: "recent",
+    }
+    assert await store.spend() == [("unknown", "m", Decimal(5))]

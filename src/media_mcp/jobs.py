@@ -11,7 +11,7 @@ stay `running`, and the next start resumes them: it polls the gateway job and do
 never starts it again. Other calls in flight get a grace period to end; the next start marks those that
 did not as failed. A running job whose heartbeat is older than STALE_SECONDS (its server is gone) is
 marked failed. An outcome that could not be written (the database was away) is kept in memory and
-written again by the maintenance.
+written again by the maintenance; one that the database refuses does not hold up the others.
 
 A job belongs to the user who started it; another user is told that there is no such job. An admin (an
 admin client token on REST) reaches every user's jobs.
@@ -19,21 +19,24 @@ admin client token on REST) reaches every user's jobs.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import logging
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import anyio
+import psycopg
 from anyio.abc import TaskGroup
 from psycopg.types.json import Jsonb
 
-from .db import Database, DatabaseUnavailable, epoch, utc
+from .db import CLEAR_ROWS, FORGOTTEN, Database, DatabaseUnavailable, epoch, utc
 from .errors import Kind
 from .store import StoreWriteError
 
@@ -86,6 +89,16 @@ class JobFailed(Exception):
         self.kind: Kind = kind
 
 
+class TooManyJobs(Exception):
+    """The user has as many jobs running as one user may. The message is safe to show."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"You already have {limit} job{'' if limit == 1 else 's'} running, as many as one user may. Wait "
+            "for one to end (check_job) or cancel one (cancel_job)."
+        )
+
+
 @dataclass(frozen=True)
 class Job:
     """A job's row."""
@@ -113,6 +126,8 @@ class Job:
     error_kind: str | None = None
     # The client the call came through (see migration 0003).
     caller: str | None = None
+    # What the gateway said the video costs when it started it.
+    gateway_cost: Decimal | None = None
 
     @property
     def finished(self) -> bool:
@@ -122,7 +137,8 @@ class Job:
 _COLUMNS = (
     "id, user_id, chat_id, tool, arguments, state, result_handle, result_note, error, created_at, "
     "started_at, finished_at, heartbeat_at, gateway_video_id, gateway_model, gateway_attempt, "
-    "gateway_started_at, primary_error, primary_model, frame_file, error_kind, caller"
+    "gateway_started_at, primary_error, primary_model, frame_file, error_kind, caller, "
+    "gateway_cost"
 )
 
 
@@ -150,6 +166,7 @@ def _job_of(row: Sequence[Any]) -> Job:
         frame_file,
         error_kind,
         caller,
+        gateway_cost,
     ) = row
     return Job(
         id=job_id,
@@ -174,12 +191,14 @@ def _job_of(row: Sequence[Any]) -> Job:
         frame_file=frame_file,
         error_kind=error_kind,
         caller=caller,
+        gateway_cost=gateway_cost,
     )
 
 
 @dataclass(frozen=True)
 class GatewayStart:
-    """A video job the gateway accepted for a job: its id, the model, the try (1 primary, 2 fallback)."""
+    """A video job the gateway accepted for a job: its id, the model, the try (1 primary, 2 fallback), and
+    what the gateway said it costs."""
 
     video_id: str
     model: str
@@ -187,6 +206,7 @@ class GatewayStart:
     started_at: float
     primary_error: str | None = None
     primary_model: str | None = None
+    cost: Decimal | None = None
 
 
 @dataclass
@@ -220,6 +240,18 @@ class _Active:
     cancelled: bool = False
     gateway: GatewayStart | None = None
     outcome: Outcome | None = None
+    # What the running gateway video costs (its model and cost), until its result is kept.
+    owed: tuple[str, Decimal] | None = None
+
+
+@dataclass(frozen=True)
+class _Unkept:
+    """What a model call cost that gave no result to keep."""
+
+    job_id: str
+    model: str
+    cost: Decimal
+    at: float
 
 
 class Progress:
@@ -232,6 +264,33 @@ class Progress:
     async def gateway_started(self, start: GatewayStart) -> None:
         """Record the gateway's video id at once, so that a restart resumes the video instead of losing it."""
         await self._runner._gateway_started(self.job_id, start)
+
+    def video_cost(self, model: str, cost: Decimal) -> None:
+        """What the running gateway video costs, as the gateway reports it after its start."""
+        active = self._runner._active.get(self.job_id)
+        if active is not None and cost:
+            active.owed = (model, cost)
+
+    async def spent(self, model: str, cost: Decimal | None) -> None:
+        """Count what a model call cost that gave no result to keep (None: the gateway did not say). A video's
+        cost is counted without this, from its start, when it fails or is cancelled."""
+        if cost:
+            await self._runner._spent(_Unkept(self.job_id, model, cost, self._runner._clock()))
+
+    @contextlib.contextmanager
+    def keeping(self) -> Iterator[None]:
+        """While the result is stored: from here on its own row counts what it cost, unless storing it fails
+        or is cancelled."""
+        active = self._runner._active.get(self.job_id)
+        owed = None if active is None else active.owed
+        if active is not None:
+            active.owed = None
+        try:
+            yield
+        except BaseException:
+            if active is not None:
+                active.owed = owed
+            raise
 
 
 Work = Callable[[Progress], Awaitable[Done]]
@@ -248,15 +307,27 @@ class InputFiles(Protocol):
 
 class JobRunner:
     def __init__(
-        self, db: Database, *, clock: Callable[[], float] = time.time, files: InputFiles | None = None
+        self,
+        db: Database,
+        *,
+        clock: Callable[[], float] = time.time,
+        files: InputFiles | None = None,
+        max_per_user: int = 0,
     ) -> None:
+        """`max_per_user` is how many jobs one user may have running at once (0: no limit)."""
         self._db = db
         self._files = files
         self._clock = clock
         self._active: dict[str, _Active] = {}
-        # Outcomes and gateway ids not written yet (the database was away).
+        self._max_per_user = max_per_user
+        # The places users hold: a job's from before its inputs are read until it ends.
+        self._places: collections.Counter[str] = collections.Counter()
+        # Outcomes, gateway ids and unkept costs not written yet (the database was away).
         self._outcomes: dict[str, Outcome] = {}
         self._gateway: dict[str, GatewayStart] = {}
+        self._unkept: list[_Unkept] = []
+        # The jobs whose record the database refused: logged in full once.
+        self._refused: set[str] = set()
         self._tasks: TaskGroup | None = None
         self._stopping = False
 
@@ -276,6 +347,14 @@ class JobRunner:
                     tasks.cancel_scope.cancel()
                 self._tasks = None
 
+    def abandon(self) -> None:
+        """Stop every job at once and write nothing more about it: another server has the jobs now."""
+        self._stopping = True
+        self._outcomes.clear()
+        self._gateway.clear()
+        for active in self._active.values():
+            active.scope.cancel()
+
     async def _stop(self, grace_seconds: float) -> None:
         # A video the gateway already runs is resumed by the next start: stop waiting for it now.
         for active in list(self._active.values()):
@@ -286,7 +365,7 @@ class JobRunner:
                 await active.ended.wait()
         for active in list(self._active.values()):
             active.scope.cancel()
-        with anyio.move_on_after(CLOSE_WRITE_SECONDS):
+        with anyio.move_on_after(CLOSE_WRITE_SECONDS), contextlib.suppress(DatabaseUnavailable):
             await self.flush()
         left = [job_id for job_id, active in self._active.items() if active.gateway is None]
         resumable = len(self._active) - len(left)
@@ -296,6 +375,19 @@ class JobRunner:
             logger.warning("%d jobs were stopped by the shutdown before they ended", len(left))
 
     # --- starting and waiting --------------------------------------------------------------------------
+
+    def reserve(self, user_id: str) -> None:
+        """Take a place for a new job of the user, before anything is loaded or paid for. TooManyJobs when the
+        user has none left. The caller passes it on with `launch(..., reserved=True)` or gives it back with
+        `release`."""
+        if self._max_per_user and self._places[user_id] >= self._max_per_user:
+            raise TooManyJobs(self._max_per_user)
+        self._places[user_id] += 1
+
+    def release(self, user_id: str) -> None:
+        self._places[user_id] -= 1
+        if self._places[user_id] <= 0:
+            del self._places[user_id]
 
     async def create(
         self,
@@ -329,10 +421,12 @@ class JobRunner:
                 for role, data in inputs.items():
                     await files.write_input(input_file(frame_file, role), data)
             except BaseException as exc:
-                error = str(exc) if isinstance(exc, StoreWriteError) else NOT_STARTED
+                unwritten = isinstance(exc, StoreWriteError)
+                error = str(exc) if unwritten else NOT_STARTED
+                kind: Kind = "storage" if unwritten else "unavailable"
                 # Also when the call was cancelled: the job must not stay running until it goes stale.
                 with anyio.CancelScope(shield=True), anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
-                    await self._finish(job_id, Outcome("failed", self._clock(), error=error))
+                    await self._finish(job_id, Outcome("failed", self._clock(), error=error, error_kind=kind))
                 self._remove_frames([job_id])
                 raise
         return job_id
@@ -378,11 +472,24 @@ class JobRunner:
             if path.name.split(".", 1)[0] not in kept:
                 path.unlink(missing_ok=True)
 
-    def launch(self, job_id: str, user_id: str, work: Work, *, gateway: GatewayStart | None = None) -> None:
-        """Run `work` as the job `job_id`, in the runner's task group (not the caller's)."""
+    def launch(
+        self,
+        job_id: str,
+        user_id: str,
+        work: Work,
+        *,
+        gateway: GatewayStart | None = None,
+        reserved: bool = False,
+    ) -> None:
+        """Run `work` as the job `job_id`, in the runner's task group (not the caller's). It gives the user's
+        place back when it ends; without a `reserved` one (a resumed job) it takes one, over the limit too."""
         if self._tasks is None or self._stopping:
             raise RuntimeError("the job runner is not running")
+        if not reserved:
+            self._places[user_id] += 1
         active = _Active(job_id, user_id, gateway=gateway)
+        if gateway is not None and gateway.cost:
+            active.owed = (gateway.model, gateway.cost)
         self._active[job_id] = active
         self._tasks.start_soon(self._run, active, work, name=f"job {job_id[:12]}")
 
@@ -392,7 +499,9 @@ class JobRunner:
             with active.scope:
                 try:
                     done = await work(Progress(self, active.job_id))
-                    outcome = Outcome("succeeded", self._clock(), handle=done.handle, note=done.note)
+                    outcome = Outcome(
+                        "succeeded", self._clock(), handle=done.handle, note=done.note and _clip(done.note)
+                    )
                 except JobFailed as exc:
                     outcome = Outcome("failed", self._clock(), error=_clip(str(exc)), error_kind=exc.kind)
                 except Exception:
@@ -404,9 +513,12 @@ class JobRunner:
             active.outcome = outcome
             if outcome is not None:
                 with anyio.CancelScope(shield=True), anyio.move_on_after(CLOSE_WRITE_SECONDS * 3):
+                    if outcome.state != "succeeded":
+                        await self._settle(active)
                     await self._finish(active.job_id, outcome)
         finally:
             self._active.pop(active.job_id, None)
+            self.release(active.user_id)
             active.ended.set()
 
     async def wait(self, job_id: str, seconds: float) -> Outcome | None:
@@ -553,6 +665,22 @@ class JobRunner:
             self._outcomes.pop(job_id, None)
         return deleted, kept
 
+    async def forget_arguments(self, before: float) -> int:
+        """Clear what the jobs that ended before `before` (Unix time) were asked, and their notes and errors,
+        which may quote it; the rows stay. Returns how many. DatabaseUnavailable when the database is away."""
+        cleared = 0
+        while True:
+            async with self._db.connection() as connection:
+                cursor = await connection.execute(
+                    "UPDATE job SET arguments = '{}', result_note = NULL, primary_error = NULL, "
+                    "error = CASE WHEN error IS NOT NULL THEN %s END WHERE id IN (SELECT id FROM job "
+                    "WHERE state = ANY(%s) AND finished_at < %s AND arguments <> '{}'::jsonb LIMIT %s)",
+                    (FORGOTTEN, list(FINISHED), utc(before), CLEAR_ROWS),
+                )
+            cleared += cursor.rowcount
+            if cursor.rowcount < CLEAR_ROWS:
+                return cleared
+
     # --- writing ---------------------------------------------------------------------------------------
 
     async def _finish(self, job_id: str, outcome: Outcome) -> None:
@@ -584,11 +712,15 @@ class JobRunner:
             )
         self._remove_frames([job_id])
         self._outcomes.pop(job_id, None)
+        self._refused.discard(job_id)
 
     async def _gateway_started(self, job_id: str, start: GatewayStart) -> None:
         active = self._active.get(job_id)
         if active is not None:
+            # The video before this one failed, or this one would not have been started.
+            await self._settle(active)
             active.gateway = start
+            active.owed = (start.model, start.cost) if start.cost else None
         self._gateway[job_id] = start
         try:
             await self._write_gateway(job_id, start)
@@ -597,11 +729,48 @@ class JobRunner:
         except Exception:
             logger.exception("the video id of job %s could not be written; it is tried again", job_id[:12])
 
+    async def _settle(self, active: _Active) -> None:
+        """Count what the job's gateway video cost: it gives no result."""
+        owed, active.owed = active.owed, None
+        if owed is not None:
+            await self._spent(_Unkept(active.job_id, *owed, self._clock()))
+
+    async def _spent(self, unkept: _Unkept) -> None:
+        self._unkept.append(unkept)
+        try:
+            await self._write_unkept()
+        except DatabaseUnavailable:
+            logger.warning("what job %s spent waits for the database", unkept.job_id[:12])
+
+    async def _write_unkept(self) -> None:
+        """Write the costs that wait. Each is taken off the list first, so that no two tasks write it."""
+        while self._unkept:
+            unkept = self._unkept.pop(0)
+            try:
+                # Finished also when the job is cancelled meanwhile: written once, neither lost nor twice.
+                with anyio.CancelScope(shield=True), anyio.fail_after(CLOSE_WRITE_SECONDS):
+                    await self._insert_unkept(unkept)
+            except DatabaseUnavailable, TimeoutError:
+                self._unkept.insert(0, unkept)
+                raise DatabaseUnavailable() from None
+            except psycopg.Error as exc:
+                self._refuse(unkept.job_id, "spend", exc)
+
+    async def _insert_unkept(self, unkept: _Unkept) -> None:
+        async with self._db.connection() as connection:
+            # The job's row names the user and the tool. It is there: a running job is never deleted.
+            await connection.execute(
+                "INSERT INTO unkept_spend (created_at, user_id, tool, model, job_id, cost) "
+                "SELECT %s, user_id, tool, %s, id, %s FROM job WHERE id = %s",
+                (utc(unkept.at), unkept.model, unkept.cost, unkept.job_id),
+            )
+
     async def _write_gateway(self, job_id: str, start: GatewayStart) -> None:
         async with self._db.connection() as connection:
             await connection.execute(
                 "UPDATE job SET gateway_video_id = %s, gateway_model = %s, gateway_attempt = %s, "
-                "gateway_started_at = %s, primary_error = %s, primary_model = %s, heartbeat_at = now() "
+                "gateway_started_at = %s, primary_error = %s, primary_model = %s, gateway_cost = %s, "
+                "heartbeat_at = now() "
                 "WHERE id = %s",
                 (
                     start.video_id,
@@ -610,6 +779,7 @@ class JobRunner:
                     utc(start.started_at),
                     None if start.primary_error is None else _clip(start.primary_error),
                     start.primary_model,
+                    start.cost,
                     job_id,
                 ),
             )
@@ -618,28 +788,48 @@ class JobRunner:
     # --- maintenance -----------------------------------------------------------------------------------
 
     async def flush(self) -> None:
-        """Write the gateway ids and outcomes that wait for the database; DatabaseUnavailable if away."""
+        """Write the gateway ids and outcomes that wait for the database; DatabaseUnavailable if away. A
+        record the database refuses keeps waiting, and the others are written."""
+        await self._write_unkept()
         for job_id, start in list(self._gateway.items()):
-            await self._write_gateway(job_id, start)
+            try:
+                await self._write_gateway(job_id, start)
+            except psycopg.Error as exc:
+                self._refuse(job_id, "video id", exc)
         now = self._clock()
         for job_id, outcome in list(self._outcomes.items()):
             if now - outcome.finished_at > OUTCOME_KEEP_SECONDS:
                 logger.error("dropping the end of job %s: the database was away for too long", job_id[:12])
                 self._outcomes.pop(job_id, None)
+                self._refused.discard(job_id)
                 continue
-            await self._write_outcome(job_id, outcome)
+            try:
+                await self._write_outcome(job_id, outcome)
+            except psycopg.Error as exc:
+                self._refuse(job_id, "end", exc)
+
+    def _refuse(self, job_id: str, what: str, exc: psycopg.Error) -> None:
+        first = job_id not in self._refused
+        self._refused.add(job_id)
+        logger.error(
+            "the database refuses the %s of job %s", what, job_id[:12], exc_info=exc if first else None
+        )
 
     async def maintain(self) -> None:
         """Renew this process's heartbeats, write what waits, and fail the jobs whose server is gone."""
         try:
-            await self.flush()
-            async with self._db.connection() as connection:
-                own = list(self._active)
-                if own:
+            own = list(self._active)
+            if own:
+                # First, so that nothing that waits can hold it up.
+                async with self._db.connection() as connection:
                     await connection.execute(
                         "UPDATE job SET heartbeat_at = now() WHERE id = ANY(%s) AND state = ANY(%s)",
                         (own, list(ACTIVE)),
                     )
+            await self.flush()
+            async with self._db.connection() as connection:
+                # Not the jobs of this process, also when their end still waits to be written.
+                own = [*self._active, *self._outcomes]
                 cursor = await connection.execute(
                     "UPDATE job SET state = 'failed', error = %s, error_kind = 'unavailable', "
                     "finished_at = now() WHERE state = ANY(%s) "
@@ -684,6 +874,7 @@ class JobRunner:
                         job.gateway_started_at or job.created_at,
                         job.primary_error,
                         job.primary_model,
+                        job.gateway_cost,
                     )
                 self.launch(job.id, job.user_id, work, gateway=gateway)
                 resumed += 1

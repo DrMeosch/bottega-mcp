@@ -126,6 +126,8 @@ JOB_TOOLS = {
     "list_results",
     "pin_result",
     "unpin_result",
+    "delete_result",
+    "retry_with_fallback",
 }
 
 
@@ -170,7 +172,10 @@ def test_a_revoked_token_is_refused_on_the_next_call(started):
 def test_unreachable_openwebui_refuses(stack):
     stack.start(openwebui_url="http://127.0.0.1:9")
     response = stack.client(ALICE_TOKEN).post(INIT, protocol=False)
-    assert response.status_code == 401
+    # Not a 401: the token may be fine, and the client may send it again.
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert "www-authenticate" not in response.headers
 
 
 def test_token_goes_only_to_openwebui(started, caplog):

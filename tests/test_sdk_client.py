@@ -45,6 +45,8 @@ def test_sdk_client(stack, mode):
         "list_results",
         "pin_result",
         "unpin_result",
+        "delete_result",
+        "retry_with_fallback",
         "gallery_link",
     }
     assert kinds == ["image", "text"]

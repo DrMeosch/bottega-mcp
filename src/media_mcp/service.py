@@ -5,15 +5,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import functools
-import hashlib
-import hmac
 import logging
-import math
 import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -25,9 +22,24 @@ from . import images
 from .config import Settings
 from .db import DatabaseUnavailable
 from .errors import Kind, ToolFailure, kind_named, kind_of
-from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Video
+from .gateway import Gateway, GatewayError, Image, InputImage, StartedVideo, Trouble, Video
 from .jobs import INPUT_ROLE, Done, GatewayStart, Job, JobFailed, Progress, Work
+from .links import GalleryGenerations, LinkSigner
 from .openwebui import FileFetchError, OpenWebUI, User, file_id_from_url
+from .routing import (
+    EXTEND_VIDEO,
+    GENERATE_VIDEO,
+    INPUT_LAST_FRAME,
+    REFERENCE_IMAGES,
+    REMIX_VIDEO,
+    Route,
+    capability_models,
+    generation_route,
+    not_offered,
+    route_for,
+    source_route,
+    to_fallback,
+)
 from .store import MediaStore, Provenance, Scope, StoreDirectoryError, StoredMedia, StoreFullError
 
 logger = logging.getLogger(__name__)
@@ -59,14 +71,6 @@ VIDEO_SIZES: dict[str, str] = {"16:9": "1280x720", "9:16": "720x1280"}
 HANDLE = re.compile(r"^img_[0-9a-f]{10}$")
 VIDEO_HANDLE = re.compile(r"^vid_[0-9a-f]{10}$")
 MAX_PROMPT_CHARS = 32_000
-
-# Where the gallery pages are served: under the route of the download links, so that a reverse proxy that
-# forwards /images/ serves them too.
-GALLERY_PATH = "/images/gallery"
-GALLERY_LINK_SECONDS = 30 * 86400
-# An expiry is ASCII digits only, at most 12 (Unix seconds), so that parsing one stays cheap.
-_EXPIRY = re.compile(r"[0-9]{1,12}")
-_BASE64URL = re.compile(r"[A-Za-z0-9_-]{1,400}")
 
 
 # How rows name the client of a call through the MCP endpoint (the user's Open WebUI session).
@@ -134,12 +138,6 @@ class Rendered:
 
 
 @dataclass(frozen=True)
-class Route:
-    primary: str
-    fallback: str | None
-
-
-@dataclass(frozen=True)
 class _Resumed:
     """A gateway video job that ran before a restart."""
 
@@ -149,6 +147,7 @@ class _Resumed:
     started_at: float
     primary_error: str | None
     primary_model: str | None
+    cost: Decimal | None
 
 
 @dataclass(frozen=True)
@@ -172,9 +171,6 @@ class Plan:
     inputs: dict[str, bytes] | None = None
 
 
-GENERATE_VIDEO = "generate_video"
-EXTEND_VIDEO = "extend_video"
-REMIX_VIDEO = "remix_video"
 VIDEO_TOOLS = frozenset({GENERATE_VIDEO, EXTEND_VIDEO, REMIX_VIDEO})
 # The verb of an answer, by tool.
 VERBS = {
@@ -190,9 +186,9 @@ ACTIONS = {EXTEND_VIDEO: "extended", REMIX_VIDEO: "remixed"}
 LAST_VIDEO = "last_video"
 # The roles of a video job's input images, as its input files name them (see jobs.input_file).
 INPUT_IMAGE = INPUT_ROLE
-INPUT_LAST_FRAME = "last_frame"
 INPUT_REFERENCE = "reference-"
-REFERENCE_IMAGES = "reference_images"
+# In the arguments of a job that retry_with_fallback started: the refused job it repeats.
+RETRY_OF = "retry_of"
 
 
 @dataclass(frozen=True)
@@ -248,175 +244,37 @@ def _job_work(tool: str, work: Callable[[Progress], Awaitable[Done]]) -> Work:
     return run
 
 
-class LinkSigner:
-    """Signed, expiring links (only when a public URL is configured): download links to stored results,
-    and each user's gallery link. One key signs both, each with its own message, so that neither can stand
-    for the other.
-
-    A gallery token is `<user id, base64url>.<expiry, Unix seconds>.<HMAC-SHA256, base64url>`. It names one
-    user and needs no state on the server: it works until its expiry, also after a restart, as long as the
-    key is kept.
-    """
-
-    def __init__(
-        self,
-        public_url: str,
-        secret: bytes,
-        *,
-        gallery_seconds: float = GALLERY_LINK_SECONDS,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        self._public_url = public_url.rstrip("/")
-        self._secret = secret
-        self._gallery_seconds = max(2, int(gallery_seconds))
-        self._clock = clock
-
-    def url(self, entry: StoredMedia) -> str:
-        expires = int(entry.expires_at)
-        if entry.pinned:
-            # A pinned result outlives its expiry: its link lasts as long as a gallery link.
-            expires = max(expires, self._current_expiry())
-        return (
-            f"{self._public_url}/images/{entry.handle}?exp={expires}&sig={self._sign(entry.handle, expires)}"
-        )
-
-    def verify(self, handle: str, expires: str, signature: str) -> bool:
-        if not _EXPIRY.fullmatch(expires) or int(expires) < self._clock():
-            return False
-        return _same(self._sign(handle, int(expires)), signature)
-
-    def _sign(self, handle: str, expires: int) -> str:
-        return hmac.new(self._secret, f"{handle}:{expires}".encode(), hashlib.sha256).hexdigest()
-
-    # --- gallery links ---------------------------------------------------------------------------------
-
-    def gallery_url(self, user_id: str, *, fresh: bool = False) -> tuple[str, float]:
-        """The gallery link of `user_id` and its expiry.
-
-        The current link is the same for every answer of a period of half the link's lifetime, so that
-        answers do not change it each time, and always has more than half of its lifetime left. A `fresh`
-        link has the whole lifetime from now. Links made before keep working until their own expiry.
-        """
-        now = self._clock()
-        expires = math.ceil(now + self._gallery_seconds) if fresh else self._current_expiry()
-        return f"{self._public_url}{GALLERY_PATH}/{self.gallery_token(user_id, expires)}/", expires
-
-    def gallery_token(self, user_id: str, expires: int) -> str:
-        user = base64.urlsafe_b64encode(user_id.encode()).rstrip(b"=").decode()
-        return f"{user}.{expires}.{self._gallery_mac(user_id, expires)}"
-
-    def gallery_user(self, token: str) -> str | None:
-        """The user a gallery token names, when it is genuine and not expired; else None."""
-        parts = token.split(".")
-        if len(parts) != 3:
-            return None
-        user, expires, mac = parts
-        if not (_BASE64URL.fullmatch(user) and _EXPIRY.fullmatch(expires)):
-            return None
-        try:
-            user_id = base64.urlsafe_b64decode(user + "=" * (-len(user) % 4)).decode()
-        except ValueError:
-            return None
-        if not _same(self._gallery_mac(user_id, int(expires)), mac):
-            return None
-        return user_id if int(expires) >= self._clock() else None
-
-    def form_token(self, gallery_token: str, handle: str) -> str:
-        """The token a form of a gallery page carries, bound to the gallery link and to one result."""
-        message = f"gallery-form\0{gallery_token}\0{handle}".encode()
-        return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
-
-    def check_form_token(self, gallery_token: str, handle: str, value: str) -> bool:
-        return _same(self.form_token(gallery_token, handle), value)
-
-    def _current_expiry(self) -> int:
-        half = self._gallery_seconds // 2
-        return (int(self._clock()) // half + 2) * half
-
-    def _gallery_mac(self, user_id: str, expires: int) -> str:
-        message = f"gallery\0{user_id}\0{expires}".encode()
-        return _base64url(hmac.new(self._secret, message, hashlib.sha256).digest())
-
-
-def _same(expected: str, given: str) -> bool:
-    return hmac.compare_digest(expected.encode(), given.encode())
-
-
-def _base64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route:
-    if masked:
-        if not settings.mask_model:
-            raise ToolFailure("Masked edits are not enabled on this server. Edit without a mask instead.")
-        return Route(settings.mask_model, _other(settings.mask_fallback_model, settings.mask_model))
-    primary = settings.high_quality_model if quality == "high" else settings.default_model
-    return Route(primary, _other(settings.fallback_model, primary))
-
-
-def video_route(settings: Settings) -> Route:
-    if not settings.video_model:
-        raise ToolFailure("Video generation is not enabled on this server.")
-    return Route(settings.video_model, _other(settings.video_fallback_model, settings.video_model))
-
-
-# What each video capability is called in an error, and the setting that names its models.
-CAPABILITIES: dict[str, tuple[str, str]] = {
-    INPUT_LAST_FRAME: ("a last frame (last_frame)", "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS"),
-    REFERENCE_IMAGES: ("reference images (reference_images)", "MEDIA_MCP_VIDEO_REFERENCE_MODELS"),
-    EXTEND_VIDEO: ("extending a video (extend_video)", "MEDIA_MCP_VIDEO_EXTEND_MODELS"),
-    REMIX_VIDEO: ("remixing a video (remix_video)", "MEDIA_MCP_VIDEO_REMIX_MODELS"),
-}
-
-
-def capability_models(settings: Settings, capability: str) -> tuple[str, ...]:
-    return {
-        INPUT_LAST_FRAME: settings.video_last_frame_models,
-        REFERENCE_IMAGES: settings.video_reference_models,
-        EXTEND_VIDEO: settings.video_extend_models,
-        REMIX_VIDEO: settings.video_remix_models,
-    }[capability]
-
-
-def not_offered(capability: str) -> ToolFailure:
-    what, setting = CAPABILITIES[capability]
-    return ToolFailure(f"This server does not offer {what}: no video model for it is configured ({setting}).")
-
-
-def capability_route(settings: Settings, capability: str) -> Route:
-    """The models a request that needs `capability` goes to: the first, then the second as its fallback.
-
-    Never a model without the capability: without one, the request fails with an error naming it.
-    """
-    models = capability_models(settings, capability)
-    if not models:
-        raise not_offered(capability)
-    return Route(models[0], models[1] if len(models) > 1 else None)
-
-
-def generation_route(settings: Settings, *, last_frame: bool, references: bool) -> Route:
-    """The route of a generate_video call: the video model, or the models of the capability it uses."""
-    if last_frame:
-        return capability_route(settings, INPUT_LAST_FRAME)
-    if references:
-        return capability_route(settings, REFERENCE_IMAGES)
-    return video_route(settings)
-
-
-def source_route(settings: Settings, capability: str, source: StoredMedia) -> Route:
-    """The route of a call that extends or remixes the video `source`: the gateway does it with the model
-    that made the video, so it has no fallback, and it is refused when that model lacks the capability."""
-    models = capability_models(settings, capability)
-    if not models:
-        raise not_offered(capability)
-    if source.model not in models:
-        what, setting = CAPABILITIES[capability]
+def retry_arguments(settings: Settings, job: Job) -> dict[str, Any]:
+    """The arguments that send the refused request of `job` to the fallback model; ToolFailure when that
+    cannot be done."""
+    arguments = dict(job.arguments)
+    if job.state != "failed" or job.error_kind != "refused":
         raise ToolFailure(
-            f"Video {source.handle} was made with {source.model}, and this server does not offer {what} "
-            f"for videos of that model ({setting})."
+            f"Job {job.id} was not refused for a content policy, so it cannot be sent to another model.",
+            "conflict",
         )
-    return Route(source.model, None)
+    # A second attempt already went to the fallback model.
+    if RETRY_OF in arguments or job.gateway_attempt == 2:
+        raise ToolFailure(f"The other model refused the request too (job {job.id}).", "conflict")
+    if job.tool not in ("generate_image", "edit_image", GENERATE_VIDEO):
+        raise ToolFailure("No other model can do this: only the model that made a video changes it.")
+    if not arguments.get("prompt"):
+        raise ToolFailure(f"The request of job {job.id} is no longer kept. Make it again.", "not_found")
+    if job.tool == GENERATE_VIDEO:
+        route = generation_route(
+            settings,
+            last_frame=bool(arguments.get(INPUT_LAST_FRAME)),
+            references=bool(arguments.get(REFERENCE_IMAGES)),
+        )
+    else:
+        route = route_for(settings, quality=arguments.get("quality"), masked=bool(arguments.get("mask")))
+    to_fallback(route)
+    for name, value in arguments.items():
+        if name in ("image", "mask", INPUT_LAST_FRAME):
+            arguments[name] = _reference_of(value)
+        elif name == REFERENCE_IMAGES:
+            arguments[name] = [_reference_of(ref) for ref in value]
+    return arguments
 
 
 async def _not_started(model: str) -> StartedVideo:
@@ -434,10 +292,6 @@ async def _video_frame(data: bytes, what: str) -> InputImage:
     return InputImage(frame.data, frame.mime_type)
 
 
-def _other(fallback: str | None, primary: str) -> str | None:
-    return fallback if fallback and fallback != primary else None
-
-
 class MediaService:
     def __init__(
         self,
@@ -447,12 +301,14 @@ class MediaService:
         openwebui: OpenWebUI,
         gateway: Gateway,
         links: LinkSigner | None = None,
+        generations: GalleryGenerations | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._openwebui = openwebui
         self._gateway = gateway
         self._links = links
+        self._generations = generations
 
     @property
     def store(self) -> MediaStore:
@@ -462,11 +318,14 @@ class MediaService:
     def links(self) -> LinkSigner | None:
         return self._links
 
-    def gallery_field(self, user_id: str) -> str:
-        """The short field with the user's current gallery link that answers naming a result end with."""
+    async def gallery_link(self, user_id: str, *, end_earlier: bool = False) -> tuple[str, float]:
+        """A new gallery link of the user and its expiry; with `end_earlier`, all links made before stop
+        working. DatabaseUnavailable when that cannot be written."""
         if self._links is None:
-            return ""
-        return f" Gallery of all your results: {self._links.gallery_url(user_id)[0]}"
+            raise ToolFailure("The gallery is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
+        if end_earlier and self._generations is not None:
+            await self._generations.end_links(user_id)
+        return self._links.gallery_url(user_id, fresh=True)
 
     async def generate(
         self,
@@ -476,6 +335,7 @@ class MediaService:
         aspect: str | None = None,
         quality: str | None = None,
         reference_images: list[str] | None = None,
+        only_fallback: bool = False,
     ) -> Plan:
         prompt = _check_prompt(prompt)
         size = ASPECT_SIZES.get(aspect) if aspect else None
@@ -483,11 +343,12 @@ class MediaService:
             raise ToolFailure(f"aspect must be one of {', '.join(ASPECT_SIZES)}")
         refs = reference_images or []
         self._check_count(len(refs))
+        refs = [self._named(caller, ref) for ref in refs]
         references = await self._load_all(caller, [(ref, "reference_images") for ref in refs])
         route = route_for(self._settings, quality=quality, masked=False)
-        arguments = self._arguments(
-            caller, prompt=prompt, aspect=aspect, quality=quality, reference_images=refs
-        )
+        if only_fallback:
+            route = to_fallback(route)
+        arguments = _arguments(prompt=prompt, aspect=aspect, quality=quality, reference_images=refs)
         user_id = caller.user_id
 
         async def work(progress: Progress) -> Done:
@@ -503,10 +364,8 @@ class MediaService:
                 def call(model: str) -> Awaitable[Image]:
                     return self._gateway.generate(model=model, prompt=prompt, size=size, user=user_id)
 
-            result = await self._run_image("generate_image", route, call)
-            return await self._keep_image(
-                caller, result, prompt=prompt, job_id=progress.job_id, tool="generate_image"
-            )
+            result = await self._run_image("generate_image", route, call, progress)
+            return await self._keep_image(caller, result, progress, prompt=prompt, tool="generate_image")
 
         return Plan("generate_image", arguments, _job_work("generate_image", work))
 
@@ -518,6 +377,7 @@ class MediaService:
         image: str,
         reference_images: list[str] | None = None,
         mask: str | None = None,
+        only_fallback: bool = False,
     ) -> Plan:
         prompt = _check_prompt(prompt)
         if not image or not image.strip():
@@ -525,6 +385,11 @@ class MediaService:
         refs = reference_images or []
         self._check_count(1 + len(refs))
         route = route_for(self._settings, quality=None, masked=bool(mask))
+        if only_fallback:
+            route = to_fallback(route)
+        image = self._named(caller, image)
+        refs = [self._named(caller, ref) for ref in refs]
+        mask = self._named(caller, mask) if mask else None
         loaded = await self._load_all(
             caller,
             [
@@ -545,7 +410,7 @@ class MediaService:
                 )
             except images.InvalidImageError as exc:
                 raise ToolFailure(f"mask: {exc}") from None
-        arguments = self._arguments(caller, prompt=prompt, image=image, reference_images=refs, mask=mask)
+        arguments = _arguments(prompt=prompt, image=image, reference_images=refs, mask=mask)
         user_id = caller.user_id
 
         async def work(progress: Progress) -> Done:
@@ -554,10 +419,8 @@ class MediaService:
                     model=model, prompt=prompt, images=inputs, mask=mask_png, size=None, user=user_id
                 )
 
-            result = await self._run_image("edit_image", route, call)
-            return await self._keep_image(
-                caller, result, prompt=prompt, job_id=progress.job_id, tool="edit_image"
-            )
+            result = await self._run_image("edit_image", route, call, progress)
+            return await self._keep_image(caller, result, progress, prompt=prompt, tool="edit_image")
 
         return Plan("edit_image", arguments, _job_work("edit_image", work))
 
@@ -571,6 +434,7 @@ class MediaService:
         reference_images: list[str] | None = None,
         aspect: str | None = None,
         seconds: int | None = None,
+        only_fallback: bool = False,
     ) -> Plan:
         self._check_video_links()
         prompt = _check_prompt(prompt)
@@ -582,6 +446,8 @@ class MediaService:
         last_frame = last_frame if last_frame and last_frame.strip() else None
         refs = [ref for ref in reference_images or [] if ref and ref.strip()]
         route = generation_route(self._settings, last_frame=bool(last_frame), references=bool(refs))
+        if only_fallback:
+            route = to_fallback(route)
         if last_frame and not image:
             raise ToolFailure("last_frame needs image too: the clip goes from the first frame to the last.")
         if refs and (image or last_frame):
@@ -592,6 +458,9 @@ class MediaService:
         limit = self._settings.video_max_reference_images
         if len(refs) > limit:
             raise ToolFailure(f"Too many reference_images: at most {limit} per video.")
+        image = self._named(caller, image) if image else None
+        last_frame = self._named(caller, last_frame) if last_frame else None
+        refs = [self._named(caller, ref) for ref in refs]
         named = [
             *([(INPUT_IMAGE, image, "image")] if image else []),
             *([(INPUT_LAST_FRAME, last_frame, "last_frame")] if last_frame else []),
@@ -601,8 +470,7 @@ class MediaService:
         for role, ref, what in named:
             data = await self._load(caller, ref, what)
             inputs[role] = await _video_frame(data, what)
-        arguments = self._arguments(
-            caller,
+        arguments = _arguments(
             prompt=prompt,
             image=image,
             last_frame=last_frame,
@@ -629,6 +497,19 @@ class MediaService:
             GENERATE_VIDEO, caller, route, prompt, start, arguments, {k: v.data for k, v in inputs.items()}
         )
 
+    async def retry_refused(self, caller: Caller, job: Job) -> Plan:
+        """The request of a job that a model refused for its content policy, once more, for the fallback model
+        alone. The user asked for that: nothing sends a refused request on by itself."""
+        arguments = retry_arguments(self._settings, job)
+        tools: dict[str, Callable[..., Awaitable[Plan]]] = {
+            "generate_image": self.generate,
+            "edit_image": self.edit,
+            GENERATE_VIDEO: self.generate_video,
+        }
+        make = tools[job.tool]
+        plan = await make(caller, **arguments, only_fallback=True)
+        return replace(plan, arguments={**plan.arguments, RETRY_OF: job.id})
+
     async def extend_video(self, caller: Caller, *, video: str, prompt: str) -> Plan:
         return await self._from_video(caller, EXTEND_VIDEO, video, prompt)
 
@@ -643,7 +524,7 @@ class MediaService:
         prompt = _check_prompt(prompt)
         source, video_id = await self._load_video(caller, video, tool)
         route = source_route(self._settings, tool, source)
-        arguments = self._arguments(caller, video=source.handle, prompt=prompt)
+        arguments = _arguments(video=source.handle, prompt=prompt)
         user_id = caller.user_id
         call = self._gateway.extend_video if tool == EXTEND_VIDEO else self._gateway.remix_video
 
@@ -757,6 +638,7 @@ class MediaService:
             job.gateway_started_at or job.created_at,
             job.primary_error if attempt == 2 else None,
             job.primary_model if attempt == 2 else None,
+            job.gateway_cost,
         )
         tool = job.tool
 
@@ -832,16 +714,21 @@ class MediaService:
             gateway = resumed if resumed and model == route.primary else None
             resumed = None
             if gateway is not None:
-                video_id, cost = gateway.video_id, None
+                video_id, cost = gateway.video_id, gateway.cost
                 limit = max(
                     self._settings.video_timeout - (time.time() - gateway.started_at), MIN_RESUME_SECONDS
                 )
                 logger.info("%s job=%s resumed model=%s", tool, progress.job_id[:12], model)
             else:
                 limit = self._settings.video_timeout
-            with self._time_limit(limit):
+            trouble = Trouble()
+            with self._time_limit(limit, trouble):
                 if gateway is None:
-                    started = await start(model)
+                    try:
+                        started = await start(model)
+                    except GatewayError as exc:
+                        await progress.spent(model, exc.cost)
+                        raise
                     video_id, cost = started.video_id, started.cost
                     await progress.gateway_started(
                         GatewayStart(
@@ -851,14 +738,22 @@ class MediaService:
                             time.time(),
                             None if primary_error is None else primary_error.reason,
                             None if primary_error is None else route.primary,
+                            cost,
                         )
                     )
-                video = await self._gateway.finish_video(
-                    video_id,
-                    poll_interval=self._settings.video_poll_interval,
-                    destination=destination,
-                    make_room=self._store.make_room,
-                )
+                try:
+                    video = await self._gateway.finish_video(
+                        video_id,
+                        poll_interval=self._settings.video_poll_interval,
+                        destination=destination,
+                        make_room=self._store.make_room,
+                        on_cost=functools.partial(progress.video_cost, model),
+                        trouble=trouble,
+                    )
+                except GatewayError as exc:
+                    if exc.cost:
+                        progress.video_cost(model, exc.cost)
+                    raise
             return Video(video.path, video.size, video.mime_type, video.cost or cost), video_id
 
         with self._store.temp_file() as destination:
@@ -878,20 +773,21 @@ class MediaService:
             held_note = None
             if resumed and resumed.primary_error and resumed.primary_model:
                 held_note = f"fallback after {resumed.primary_model} failed: {resumed.primary_error}"
-            (video, video_id), model, note = await self._run(tool, "Video", route, attempt)
+            (video, video_id), model, note = await self._run(tool, "Video", route, attempt, progress.job_id)
             return await self._keep_video(
-                scope, video, model, note or held_note, prompt, progress.job_id, video_id, tool, client
+                scope, video, model, note or held_note, prompt, progress, video_id, tool, client
             )
 
     @staticmethod
     @contextlib.contextmanager
-    def _time_limit(seconds: float) -> Iterator[None]:
+    def _time_limit(seconds: float, trouble: Trouble) -> Iterator[None]:
         """One model's whole video job must end within `seconds`."""
         try:
             with anyio.fail_after(seconds):
                 yield
         except TimeoutError:
-            raise GatewayError(f"no video after {seconds:g} seconds", timed_out=True) from None
+            last = f" (last: {trouble.reason})" if trouble.reason else ""
+            raise GatewayError(f"no video after {seconds:g} seconds{last}", timed_out=True) from None
 
     async def _keep_video(
         self,
@@ -900,39 +796,43 @@ class MediaService:
         model: str,
         note: str | None,
         prompt: str | None,
-        job_id: str,
+        progress: Progress,
         video_id: str,
         tool: str,
         client: str | None,
     ) -> Done:
         try:
-            stored = await self._store.add(
-                scope,
-                video.path,
-                kind="video",
-                mime_type=video.mime_type,
-                model=model,
-                provenance=Provenance(
-                    prompt=prompt,
-                    job_id=job_id,
-                    cost=video.cost,
-                    gateway_video_id=video_id,
-                    tool=tool,
-                    caller=client,
-                ),
-            )
+            with progress.keeping():
+                stored = await self._store.add(
+                    scope,
+                    video.path,
+                    kind="video",
+                    mime_type=video.mime_type,
+                    model=model,
+                    provenance=Provenance(
+                        prompt=prompt,
+                        job_id=progress.job_id,
+                        cost=video.cost,
+                        gateway_video_id=video_id,
+                        tool=tool,
+                        caller=client,
+                    ),
+                )
         except StoreFullError:
             raise ToolFailure("The result video is too large to keep.", "storage") from None
         await self._store.poster(stored)
         return Done(stored.handle, note)
 
     async def _keep_image(
-        self, caller: Caller, result: ModelResult, *, prompt: str, job_id: str, tool: str
+        self, caller: Caller, result: ModelResult, progress: Progress, *, prompt: str, tool: str
     ) -> Done:
-        with self._store.temp_file() as temp:
-            self._store.make_room(len(result.data))
-            await anyio.to_thread.run_sync(temp.write_bytes, result.data)
-            try:
+        provenance = Provenance(
+            prompt=prompt, job_id=progress.job_id, cost=result.cost, tool=tool, caller=caller.client
+        )
+        try:
+            with self._store.temp_file() as temp:
+                self._store.make_room(len(result.data))
+                await anyio.to_thread.run_sync(temp.write_bytes, result.data)
                 stored = await self._store.add(
                     caller.scope,
                     temp,
@@ -940,19 +840,20 @@ class MediaService:
                     width=result.info.width,
                     height=result.info.height,
                     model=result.model,
-                    provenance=Provenance(
-                        prompt=prompt, job_id=job_id, cost=result.cost, tool=tool, caller=caller.client
-                    ),
+                    provenance=provenance,
                 )
-            except StoreFullError:
+        except BaseException as exc:
+            await progress.spent(result.model, result.cost)
+            if isinstance(exc, StoreFullError):
                 raise ToolFailure("The result image is too large to keep.", "storage") from None
+            raise
         return Done(stored.handle, result.note)
 
     def link(self, stored: StoredMedia) -> str | None:
         """A signed download link to a kept result, when the server has a public URL."""
         return None if self._links is None else self._links.url(stored)
 
-    async def render(self, user_id: str, tool: str, done: Done, *, gallery: bool = True) -> Rendered:
+    async def render(self, user_id: str, tool: str, done: Done) -> Rendered:
         """The answer of the tool `tool` for its result `done` of the user `user_id`: what the call
         answers, and check_job too."""
         stored = self._store.get_unscoped(done.handle)
@@ -966,38 +867,37 @@ class MediaService:
             line += "." + _cost_line(stored)
             if self._links is not None:
                 line += f" Video link for the user: {self._links.url(stored)}"
-            if gallery:
-                line += self.gallery_field(user_id)
             return Rendered([TextContent(type="text", text=line)], stored)
         try:
             data = await anyio.to_thread.run_sync(self._store.read, stored)
         except FileNotFoundError:
             return Rendered(_expired(done.handle))
-        return Rendered(await self._respond(stored, data, done.note, verb=verb, gallery=gallery), stored)
+        return Rendered(await self._respond(stored, data, done.note, verb=verb), stored)
 
     def _check_count(self, count: int) -> None:
         if count > self._settings.max_input_images:
             raise ToolFailure(f"Too many input images: at most {self._settings.max_input_images} per call.")
 
-    def _arguments(self, caller: Caller, **values: Any) -> dict[str, Any]:
-        last = self._store.last(caller.scope)
-        return _arguments(None if last is None else last.handle, **values)
+    def _named(self, caller: Caller, ref: str) -> str:
+        """An image reference, with `last` replaced by the handle it stands for now, so that the image that is
+        loaded, sent and recorded is the same one, whatever ends meanwhile."""
+        ref = (ref or "").strip()
+        if ref != "last":
+            return ref
+        stored = self._store.last(caller.scope)
+        if stored is None:
+            raise ToolFailure(
+                "There is no earlier image from this server in this chat (or it has expired). "
+                "Use an image handle or the file URL of an image in the chat.",
+                "not_found",
+            )
+        return stored.handle
 
     async def _load_all(self, caller: Caller, refs: list[tuple[str, str]]) -> list[bytes]:
-        """Load (reference, parameter name) pairs in order."""
+        """Load (reference, parameter name) pairs in order. `last` was replaced before (`_named`)."""
         return [await self._load(caller, ref, what) for ref, what in refs]
 
     async def _load(self, caller: Caller, ref: str, what: str) -> bytes:
-        ref = (ref or "").strip()
-        if ref == "last":
-            stored = self._store.last(caller.scope)
-            if stored is None:
-                raise ToolFailure(
-                    "There is no earlier image from this server in this chat (or it has expired). "
-                    "Use an image handle or the file URL of an image in the chat.",
-                    "not_found",
-                )
-            return await self._read(stored)
         if VIDEO_HANDLE.match(ref):
             raise ToolFailure(f"{what}: {ref} is a video. Only images can be used here.")
         if HANDLE.match(ref):
@@ -1067,21 +967,30 @@ class MediaService:
             ) from None
 
     async def _run_image(
-        self, tool: str, route: Route, call: Callable[[str], Awaitable[Image]]
+        self, tool: str, route: Route, call: Callable[[str], Awaitable[Image]], progress: Progress
     ) -> ModelResult:
-        (image, info), model, note = await self._run(
-            tool, "Image", route, lambda model: self._attempt(model, call)
-        )
+        async def attempt(model: str) -> tuple[Image, images.ImageInfo]:
+            try:
+                return await self._attempt(model, call, progress)
+            except GatewayError as exc:
+                await progress.spent(model, exc.cost)
+                raise
+
+        (image, info), model, note = await self._run(tool, "Image", route, attempt, progress.job_id)
         return ModelResult(image.data, info, model, note, image.cost)
 
     async def _run[T](
-        self, tool: str, kind: str, route: Route, call: Callable[[str], Awaitable[T]]
+        self, tool: str, kind: str, route: Route, call: Callable[[str], Awaitable[T]], job_id: str
     ) -> tuple[T, str, str | None]:
-        """Call the primary model, and the fallback once after a failure: (result, model, note)."""
+        """Call the primary model, and the fallback once after a failure: (result, model, note). A request
+        that the primary model refused for its content policy goes to no other one unless the user says so."""
         started = time.monotonic()
         try:
             result = await call(route.primary)
         except GatewayError as first:
+            if first.refused:
+                self._log(tool, route.primary, "refused", started, first)
+                raise ToolFailure(_refusal(kind, route, first, job_id), "refused") from None
             if route.fallback is None:
                 self._log(tool, route.primary, "failed", started, first)
                 raise ToolFailure(
@@ -1102,17 +1011,22 @@ class MediaService:
         return result, route.primary, None
 
     async def _attempt(
-        self, model: str, call: Callable[[str], Awaitable[Image]]
+        self, model: str, call: Callable[[str], Awaitable[Image]], progress: Progress
     ) -> tuple[Image, images.ImageInfo]:
         image = await call(model)
         try:
             info = await anyio.to_thread.run_sync(images.inspect, image.data)
         except images.InvalidImageError:
-            raise GatewayError("the model returned data that is not a readable image") from None
+            raise GatewayError(
+                "the model returned data that is not a readable image", cost=image.cost
+            ) from None
+        except anyio.get_cancelled_exc_class():
+            await progress.spent(model, image.cost)
+            raise
         return image, info
 
     async def _respond(
-        self, stored: StoredMedia, data: bytes, note: str | None, *, verb: str, gallery: bool
+        self, stored: StoredMedia, data: bytes, note: str | None, *, verb: str
     ) -> list[ContentBlock]:
         small = await anyio.to_thread.run_sync(
             lambda: images.preview(
@@ -1136,13 +1050,12 @@ class MediaService:
             )
             if self._links is not None:
                 line += f" Full image: {self._links.url(stored)}"
-        tail = self.gallery_field(stored.scope.user_id) if gallery else ""
         if len(shown.data) > self._settings.preview_max_bytes:
             line += " The image is too large to show."
-            return [TextContent(type="text", text=line + tail)]
+            return [TextContent(type="text", text=line)]
         return [
             ImageContent(type="image", data=base64.b64encode(shown.data).decode(), mime_type=shown.mime_type),
-            TextContent(type="text", text=line + tail),
+            TextContent(type="text", text=line),
         ]
 
     @staticmethod
@@ -1175,6 +1088,20 @@ def _check_prompt(prompt: str) -> str:
     return prompt
 
 
+def _refusal(kind: str, route: Route, error: GatewayError, job_id: str) -> str:
+    """What a call answers when the model refused its request, and what the user can decide."""
+    text = (
+        f"{kind} request refused: {route.primary} refused it for its content policy ({error.reason}). It was "
+        "not sent to another model."
+    )
+    if route.fallback is None:
+        return text + " Tell the user; do not send the same request again."
+    return text + (
+        f" Tell the user, and ask whether to send it to {route.fallback} instead. Only when the user says "
+        f"yes, call retry_with_fallback with job_id {job_id}."
+    )
+
+
 def _gateway_kind(error: GatewayError) -> Kind:
     """The kind of a failed model call: the gateway timed out, refused for its rate limit, or failed."""
     if error.timed_out:
@@ -1203,28 +1130,32 @@ def _expired(handle: str) -> list[ContentBlock]:
     ]
 
 
-def _reference(ref: str | None, last: str | None) -> str | None:
-    """An image reference as a job records it: a handle as given, `last` as the handle it stood for, a file
-    URL as its file id."""
-    if ref is None:
-        return None
-    ref = ref.strip()
-    if ref == "last":
-        return last or ref
+def _reference(ref: str) -> str:
+    """An image reference as a job records it: a handle as given, a file URL as its file id."""
     file_id = file_id_from_url(ref)
     return f"file:{file_id}" if file_id else ref[:200]
 
 
-def _arguments(last: str | None, **values: Any) -> dict[str, Any]:
+def _reference_of(recorded: str) -> str:
+    """The image reference that a job recorded as `recorded` (see `_reference`)."""
+    if recorded.startswith(UPLOAD_PREFIX):
+        raise ToolFailure(
+            "The request used an uploaded file, which is not kept. Make the request again.", "not_found"
+        )
+    file_id = recorded.removeprefix("file:")
+    return recorded if file_id == recorded else f"/api/v1/files/{file_id}/content"
+
+
+def _arguments(**values: Any) -> dict[str, Any]:
     """A tool call's arguments as its job records them: no image bytes and no tokens."""
     arguments: dict[str, Any] = {}
     for name, value in values.items():
         if value is None or value == []:
             continue
         if name in ("image", "mask", "last_frame"):
-            value = _reference(value, last)
+            value = _reference(value)
         elif name == "reference_images":
-            value = [_reference(ref, last) for ref in value]
+            value = [_reference(ref) for ref in value]
         arguments[name] = value
     return arguments
 

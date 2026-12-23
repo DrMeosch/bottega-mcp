@@ -1,6 +1,6 @@
 *
-!requirements.txt
-!requirements-dev.txt
+!requirements-uv.txt
+!uv.lock
 !pyproject.toml
 !README.md
 !examples/

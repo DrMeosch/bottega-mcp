@@ -12,20 +12,27 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin app
 
-# Runtime dependencies only, installed from pinned versions with verified hashes.
-FROM base AS deps
-COPY requirements.txt /tmp/requirements.txt
-RUN python -m venv /opt/venv \
-    && pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements.txt
+# uv, pinned with its hash. Only the stages that install dependencies have it, not the image that runs.
+FROM base AS uv
+COPY requirements-uv.txt /tmp/requirements-uv.txt
+RUN pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-uv.txt
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1
+WORKDIR /build
+COPY pyproject.toml uv.lock ./
+
+# Runtime dependencies only: the versions and hashes of uv.lock, from wheels.
+FROM uv AS deps
+RUN uv sync --frozen --no-dev --no-install-project --no-build
 
 # Test image: the runtime dependencies plus pytest and ruff, with the tests and skills. Not published.
-FROM base AS test
+FROM uv AS test
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
-COPY requirements-dev.txt /tmp/requirements-dev.txt
-RUN python -m venv /opt/venv \
-    && pip install --require-hashes --no-deps --only-binary=:all: -r /tmp/requirements-dev.txt
+RUN uv sync --frozen --no-install-project --no-build
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY examples ./examples

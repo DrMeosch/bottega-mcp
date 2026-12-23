@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import html
 import io
 import itertools
@@ -20,8 +21,9 @@ import psycopg
 import pytest
 from PIL import Image
 
-from media_mcp import gallery
-from media_mcp.service import LinkSigner
+from media_mcp import db as database
+from media_mcp import gallery, pages
+from media_mcp.links import LinkSigner
 from media_mcp.store import PinUsage, pin_refusal
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import (
@@ -225,7 +227,9 @@ def ok(result: ToolResult) -> ToolResult:
     return result
 
 
-def gallery_path(result: ToolResult) -> str:
+def gallery_path(client: McpClient) -> str:
+    """The user's gallery, as the user gets it: asked for."""
+    result = ok(client.call("gallery_link"))
     match = GALLERY_LINK.search(result.text)
     assert match, result.text
     return match.group(1)
@@ -292,43 +296,45 @@ def assert_page_headers(response: httpx2.Response) -> None:
 # --- the link in the answers ---------------------------------------------------------------------------
 
 
-def test_answers_naming_a_result_carry_the_gallery_link(started, alice, bob):
+def test_only_the_gallery_link_tool_gives_the_link(started, alice, bob):
     image = ok(alice.call("generate_image", prompt="a lighthouse"))
-    assert "Gallery of all your results: " + PUBLIC_URL + "/images/gallery/" in image.text
-    link = gallery_path(image)
-    assert gallery_path(ok(alice.call("edit_image", prompt="night", image="last"))) == link
-    video = ok(alice.call("generate_video", prompt="waves"))
-    assert gallery_path(video) == link
-    assert gallery_path(ok(alice.call("pin_result", handle=image.handle))) == link
-    assert gallery_path(ok(alice.call("unpin_result", handle=image.handle))) == link
-    assert listed(alice)["gallery"] == PUBLIC_URL + link
+    started_job = ok(alice.call("generate_image", prompt="a lighthouse", background=True))
+    [job_id] = re.findall(r"job_id (job_[A-Za-z0-9_-]{22})", started_job.text)
+    for answer in (
+        image,
+        ok(alice.call("edit_image", prompt="night", image="last")),
+        ok(alice.call("generate_video", prompt="waves")),
+        started_job,
+        ok(alice.call("check_job", job_id=job_id)),
+        ok(alice.call("pin_result", handle=image.handle)),
+        ok(alice.call("unpin_result", handle=image.handle)),
+        ok(alice.call("list_results")),
+        ok(alice.call("list_jobs")),
+    ):
+        assert "gallery" not in answer.text.lower()
     # each user has their own
-    other = gallery_path(ok(bob.call("generate_image", prompt="bob's")))
-    assert other != link
     signer = store_signer(started)
-    assert signer.gallery_user(token_of(PUBLIC_URL + link)) == ALICE_ID
-    assert signer.gallery_user(token_of(PUBLIC_URL + other)) == BOB_ID
+    assert signer.gallery_user(token_of(PUBLIC_URL + gallery_path(alice))) == ALICE_ID
+    assert signer.gallery_user(token_of(PUBLIC_URL + gallery_path(bob))) == BOB_ID
 
 
 def test_gallery_link_gives_a_fresh_link_and_the_earlier_ones_keep_working(started, alice):
-    current = gallery_path(ok(alice.call("generate_image", prompt="a lighthouse")))
     answer = ok(alice.call("gallery_link"))
-    fresh = gallery_path(answer)
-    assert fresh != current
-    assert expiry_of(token_of(PUBLIC_URL + fresh)) - time.time() == pytest.approx(
+    assert "personal" in answer.text
+    first = gallery_path(alice)
+    assert expiry_of(token_of(PUBLIC_URL + first)) - time.time() == pytest.approx(
         started.settings.gallery_link_days * DAY, abs=60
     )
-    assert "personal" in answer.text
-    for path in (current, fresh):
+    time.sleep(1.1)
+    second = gallery_path(alice)
+    assert second != first
+    for path in (first, second):
         assert get(started, path).status_code == 200
 
 
 def test_without_a_public_url_there_is_no_gallery(stack):
     stack.start()
     alice = connect(stack, ALICE_TOKEN)
-    image = ok(alice.call("generate_image", prompt="a lighthouse"))
-    assert "Gallery" not in image.text
-    assert "gallery" not in listed(alice)
     assert "gallery_link" not in {tool["name"] for tool in alice.list_tools()}
     token = LinkSigner(PUBLIC_URL, KEY).gallery_token(ALICE_ID, int(time.time()) + DAY)
     # not served: like every other unknown address, it needs the MCP bearer token
@@ -343,7 +349,7 @@ def test_the_gallery_lists_the_users_results_newest_first(started, alice, bob):
     video = video_of(ok(alice.call("generate_video", prompt="waves on rocks")))
     other_chat = ok(connect(started, ALICE_TOKEN, chat_id="chat-2").call("generate_image", prompt="a fox"))
     secret = ok(bob.call("generate_image", prompt="bob's secret"))
-    page = get(started, gallery_path(other_chat))
+    page = get(started, gallery_path(alice))
     assert page.status_code == 200
     assert_page_headers(page)
     handles = re.findall(r'<a href="((?:img|vid)_[0-9a-f]{10})">', page.text)
@@ -363,25 +369,27 @@ def test_the_gallery_lists_the_users_results_newest_first(started, alice, bob):
     assert f'src="{video}/thumb"' in page.text
     assert page.text.count('class="play"') == 1
     # the filter
-    images = get(started, gallery_path(first) + "?kind=image")
+    images = get(started, gallery_path(alice) + "?kind=image")
     assert re.findall(r'<a href="((?:img|vid)_[0-9a-f]{10})">', images.text) == [
         other_chat.handle,
         first.handle,
     ]
-    videos = get(started, gallery_path(first) + "?kind=video")
+    videos = get(started, gallery_path(alice) + "?kind=video")
     assert re.findall(r'<a href="((?:img|vid)_[0-9a-f]{10})">', videos.text) == [video]
     assert 'href="./?kind=video" aria-current=page' in videos.text
     # without its slash, the address is redirected to the gallery
-    bare = get(started, gallery_path(first).rstrip("/"))
+    path = gallery_path(alice).rstrip("/")
+    bare = get(started, path)
     assert bare.status_code == 303
-    assert bare.headers["location"] == gallery_path(first).rstrip("/").rsplit("/", 1)[1] + "/"
+    assert bare.headers["location"] == path.rsplit("/", 1)[1] + "/"
 
 
 def test_the_gallery_pages_its_results(started, alice, monkeypatch):
-    monkeypatch.setattr(gallery, "PAGE_SIZE", 2)
+    monkeypatch.setattr(pages, "PAGE_SIZE", 2)
     made = [ok(alice.call("generate_image", prompt=f"picture {number}")).handle for number in range(5)]
     newest_first = made[::-1]
-    path = gallery_path(ok(alice.call("pin_result", handle=made[0])))
+    ok(alice.call("pin_result", handle=made[0]))
+    path = gallery_path(alice)
 
     def page(query: str = "") -> tuple[list[str], dict[str, str]]:
         response = get(started, path + query)
@@ -419,7 +427,7 @@ def test_the_result_page_shows_the_image_and_its_details(started, alice):
     started.gateway.behaviours["model-default"] = Behaviour(cost="0.04", size=(640, 480))
     prompt = "a lighthouse on a cliff at dusk, <b>bold</b> & " + "very detailed " * 12 + "end"
     image = ok(alice.call("generate_image", prompt=prompt))
-    path = gallery_path(image)
+    path = gallery_path(alice)
     page = get(started, path + image.handle)
     assert page.status_code == 200
     assert_page_headers(page)
@@ -452,7 +460,7 @@ def test_the_result_page_shows_the_image_and_its_details(started, alice):
 def test_a_thumbnail_is_a_small_copy_of_the_image(started, alice):
     started.gateway.behaviours["model-default"] = Behaviour(size=(1200, 900), noise=True)
     image = ok(alice.call("generate_image", prompt="noise"))
-    path = gallery_path(image)
+    path = gallery_path(alice)
     full = get(started, path + image.handle + "/file").content
     for _ in range(2):  # made once, then kept
         thumb = get(started, path + image.handle + "/thumb")
@@ -465,7 +473,7 @@ def test_a_thumbnail_is_a_small_copy_of_the_image(started, alice):
 
 def test_the_video_page_plays_the_video_with_byte_ranges(started, alice):
     video = video_of(ok(alice.call("generate_video", prompt="waves")))
-    path = GALLERY_LINK.search(listed(alice)["gallery"]).group(1)  # type: ignore[union-attr]
+    path = gallery_path(alice)
     page = get(started, path + video)
     assert page.status_code == 200
     assert f'<video src="{video}/file" controls' in page.text
@@ -493,7 +501,7 @@ def test_the_video_page_plays_the_video_with_byte_ranges(started, alice):
 
 def test_a_bad_or_expired_link_shows_a_plain_403(started, alice):
     image = ok(alice.call("generate_image", prompt="a lighthouse"))
-    path = gallery_path(image)
+    path = gallery_path(alice)
     token = token_of(PUBLIC_URL + path)
     expired = store_signer(started).gallery_token(ALICE_ID, int(time.time()) - 5)
     for bad in [*tampered(token)[:4], expired]:
@@ -517,7 +525,8 @@ def test_a_bad_or_expired_link_shows_a_plain_403(started, alice):
 def test_another_users_results_are_not_found_on_every_gallery_route(started, alice, bob):
     image = ok(alice.call("generate_image", prompt="alice's"))
     video = video_of(ok(alice.call("generate_video", prompt="alice's video")))
-    bobs = gallery_path(ok(bob.call("generate_image", prompt="bob's")))
+    ok(bob.call("generate_image", prompt="bob's"))
+    bobs = gallery_path(bob)
     token = token_of(PUBLIC_URL + bobs)
     signer = store_signer(started)
     for handle in (image.handle, video):
@@ -533,18 +542,18 @@ def test_another_users_results_are_not_found_on_every_gallery_route(started, ali
         found = row(started, handle)
         assert found["pinned_at"] is None
         assert found["expired_at"] is None
-    assert get(started, gallery_path(image) + image.handle + "/file").status_code == 200
+    assert get(started, gallery_path(alice) + image.handle + "/file").status_code == 200
 
 
 def test_pin_and_delete_need_the_form_token_of_the_page(started, alice):
     image = ok(alice.call("generate_image", prompt="a lighthouse"))
     other = ok(alice.call("generate_image", prompt="another"))
-    path = gallery_path(other)
+    path = gallery_path(alice)
     token = token_of(PUBLIC_URL + path)
     page = get(started, path + image.handle)
     right = form(page, f"{image.handle}/pin")
-    fresh = token_of(PUBLIC_URL + gallery_path(ok(alice.call("gallery_link"))))
     signer = store_signer(started)
+    fresh = signer.gallery_token(ALICE_ID, expiry_of(token) + 60)  # another link of the same user
     for action in ("pin", "delete"):
         target = f"{path}{image.handle}/{action}"
         refused = [
@@ -581,7 +590,7 @@ def test_pin_and_delete_need_the_form_token_of_the_page(started, alice):
 
 def test_pin_and_unpin_on_the_result_page(started, alice):
     image = ok(alice.call("generate_image", prompt="a lighthouse"))
-    path = gallery_path(image)
+    path = gallery_path(alice)
     page = get(started, path + image.handle)
     assert "Pin (keep for good)" in page.text
     pinned = post(started, f"{path}{image.handle}/pin", {"form": form(page, f"{image.handle}/pin")})
@@ -622,7 +631,7 @@ def test_a_pinned_result_outlives_its_ttl_and_unpinning_restores_its_expiry(stac
     assert answer.text.startswith(f"Pinned {kept.handle}")
     expires_at = row(started, kept.handle)["expires_at"]
     time.sleep(ttl + 0.5)
-    path = gallery_path(answer)
+    path = gallery_path(alice)
     assert get(started, path + lost.handle + "/file").status_code == 404
     assert get(started, path + kept.handle + "/file").status_code == 200
     assert not alice.call("edit_image", prompt="night", image=kept.handle).is_error
@@ -660,16 +669,17 @@ def test_a_pin_over_the_limit_is_refused_on_the_result_page_and_the_usage_is_sho
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
     kept = ok(alice.call("generate_image", prompt="keep me"))
     other = ok(alice.call("generate_image", prompt="and me"))
-    path = gallery_path(ok(alice.call("pin_result", handle=kept.handle)))
+    ok(alice.call("pin_result", handle=kept.handle))
+    path = gallery_path(alice)
     pinned, needed = row(started, kept.handle)["size_bytes"], row(started, other.handle)["size_bytes"]
     # the next server lets pins take just what is pinned now
     started.start(public_url=PUBLIC_URL, pin_max_bytes=pinned)
     usage = PinUsage(pinned=pinned, limit=pinned, own=pinned)
     index = get(started, path)
-    assert html.unescape(index.text).count(html.unescape(gallery.pins_html(usage))) == 1
+    assert html.unescape(index.text).count(html.unescape(pages.pins_html(usage))) == 1
     assert "Over the limit" not in index.text
     page = get(started, path + other.handle)
-    assert gallery.pins_html(usage) in page.text
+    assert pages.pins_html(usage) in page.text
     refused = post(started, f"{path}{other.handle}/pin", {"form": form(page, f"{other.handle}/pin")})
     assert refused.status_code == 303
     assert refused.headers["location"] == f"../{other.handle}?refused=pin"
@@ -717,7 +727,8 @@ def test_pins_over_a_lowered_limit_stay_and_the_pages_say_so(stack):
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
     kept = ok(alice.call("generate_image", prompt="keep me"))
     other = ok(alice.call("generate_image", prompt="and me"))
-    path = gallery_path(ok(alice.call("pin_result", handle=kept.handle)))
+    ok(alice.call("pin_result", handle=kept.handle))
+    path = gallery_path(alice)
     started.start(public_url=PUBLIC_URL, pin_max_bytes=1)
     index = get(started, path)
     assert "Over the limit: new pins are refused until pinned results are unpinned or deleted." in index.text
@@ -741,7 +752,7 @@ def test_delete_removes_the_file_and_keeps_the_history(started, alice):
     pinned = video_of(ok(alice.call("generate_video", prompt="waves")))
     ok(alice.call("pin_result", handle=pinned))
     link = {item["handle"]: item["link"] for item in listed(alice)["results"]}
-    path = gallery_path(ok(alice.call("gallery_link")))
+    path = gallery_path(alice)
     for handle in (image.handle, pinned):
         confirm = get(started, f"{path}{handle}/delete")
         assert confirm.status_code == 200
@@ -768,12 +779,13 @@ def test_delete_removes_the_file_and_keeps_the_history(started, alice):
     page = get(started, path + image.handle)
     # One flex item, so the space before the time is kept.
     assert '<div class="media gone"><span>Deleted <time ' in page.text
-    assert "a lighthouse" in page.text  # the history stays
+    assert "a lighthouse" not in page.text  # the history stays, without the prompt
+    assert image.handle in page.text
     assert "/file" not in page.text
     index = get(started, path)
     assert index.text.count('<span class="badge deleted">Deleted</span>') == 2
     assert f'href="{image.handle}"' not in index.text
-    assert "a lighthouse" in index.text
+    assert "a lighthouse" not in index.text
     items = listed(alice)["results"]
     assert [item["deleted"] for item in items] == [True, True]
     assert all(item["expired"] and "link" not in item for item in items)
@@ -788,8 +800,9 @@ def test_links_and_pins_survive_a_restart_and_a_new_server_on_the_same_store(sta
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
     image = ok(alice.call("generate_image", prompt="keep me"))
     other = ok(alice.call("generate_image", prompt="let me go"))
-    path = gallery_path(ok(alice.call("pin_result", handle=image.handle)))
-    fresh = gallery_path(ok(alice.call("gallery_link")))
+    ok(alice.call("pin_result", handle=image.handle))
+    path = gallery_path(alice)
+    fresh = gallery_path(alice)
     started.stop()
     # the next server keeps results for a second only: the pin outlives that
     started.start(public_url=PUBLIC_URL, store_ttl_seconds=1)
@@ -801,7 +814,7 @@ def test_links_and_pins_survive_a_restart_and_a_new_server_on_the_same_store(sta
     assert get(started, path + image.handle + "/file").status_code == 200
     assert get(started, path + other.handle + "/file").status_code == 404
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
-    assert gallery_path(ok(alice.call("generate_image", prompt="new"))) == path
+    ok(alice.call("generate_image", prompt="new"))
     assert {item["handle"]: item["pinned"] for item in listed(alice)["results"]}[image.handle] is True
 
 
@@ -831,7 +844,7 @@ def test_a_video_gets_a_poster_frame_when_it_is_saved_and_it_goes_with_the_video
     poster_file = started.store_dir / f"{video}.poster.jpg"
     assert poster_file.exists()  # made at save, not at the first request
     assert row(started, video)["poster_bytes"] == poster_file.stat().st_size  # it counts in the store
-    path = gallery_path(ok(alice.call("gallery_link")))
+    path = gallery_path(alice)
     thumb = get(started, path + video + "/thumb")
     assert thumb.status_code == 200
     assert thumb.headers["content-type"] == "image/jpeg"
@@ -851,7 +864,7 @@ def test_an_older_video_without_a_poster_gets_one_on_first_use(stack, tmp_path):
     video = video_of(ok(alice.call("generate_video", prompt="waves")))
     poster_file = started.store_dir / f"{video}.poster.jpg"
     poster_file.unlink()  # a video saved before posters existed
-    path = gallery_path(ok(alice.call("gallery_link")))
+    path = gallery_path(alice)
     thumb = get(started, path + video + "/thumb")
     assert thumb.headers["content-type"] == "image/jpeg"
     assert poster_file.read_bytes() == thumb.content
@@ -859,7 +872,7 @@ def test_an_older_video_without_a_poster_gets_one_on_first_use(stack, tmp_path):
 
 def test_a_video_ffmpeg_cannot_read_shows_the_icon_and_is_logged_once(started, alice, caplog):
     video = video_of(ok(alice.call("generate_video", prompt="waves")))
-    path = gallery_path(ok(alice.call("gallery_link")))
+    path = gallery_path(alice)
     for _ in range(3):
         thumb = get(started, path + video + "/thumb")
         assert thumb.status_code == 200
@@ -875,9 +888,53 @@ def test_the_stub_streams_a_large_video_with_byte_ranges(stack):
     started = stack.start(public_url=PUBLIC_URL)
     alice = connect(started, ALICE_TOKEN, chat_id="chat-1")
     video = video_of(ok(alice.call("generate_video", prompt="waves")))
-    path = gallery_path(ok(alice.call("gallery_link")))
+    path = gallery_path(alice)
     whole = get(started, path + video + "/file")
     assert whole.content == mp4_part(size, "video-default", 0, size)
     tail = get(started, path + video + "/file", headers={"Range": f"bytes={size - 1000}-"})
     assert tail.status_code == 206
     assert tail.content == mp4_part(size, "video-default", size - 1000, size)
+
+
+# --- ending the earlier links -------------------------------------------------------------------------------
+
+
+def test_a_user_ends_all_their_earlier_links_and_nobody_elses(started, alice, bob):
+    image = ok(alice.call("generate_image", prompt="a lighthouse"))
+    old, bobs = gallery_path(alice), gallery_path(bob)
+    old_page = get(started, old + image.handle)
+    download = listed(alice)["results"][0]["link"].removeprefix(PUBLIC_URL)
+    answer = ok(alice.call("gallery_link", end_earlier_links=True))
+    assert "Earlier gallery links no longer work." in answer.text
+    new = GALLERY_LINK.search(answer.text).group(1)  # type: ignore[union-attr]
+    assert get(started, old).status_code == 403
+    # nor does a form of a page that was open
+    old_form = {"form": form(old_page, f"{image.handle}/pin")}
+    assert post(started, f"{old}{image.handle}/pin", old_form).status_code == 403
+    for path in (new, bobs, download):
+        assert get(started, path).status_code == 200
+    # also after a restart, and again
+    started.stop()
+    started.start(public_url=PUBLIC_URL)
+    assert get(started, old).status_code == 403
+    assert get(started, new).status_code == 200
+    ok(connect(started, ALICE_TOKEN).call("gallery_link", end_earlier_links=True))
+    assert get(started, new).status_code == 403
+
+
+def test_a_link_from_before_the_generations_is_signed_as_it_was():
+    expires = int(time.time()) + DAY
+    mac = hmac.new(KEY, f"gallery\0{ALICE_ID}\0{expires}".encode(), hashlib.sha256).digest()
+    token = LinkSigner(PUBLIC_URL, KEY).gallery_token(ALICE_ID, expires)
+    assert token.split(".")[2] == base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+
+
+def test_links_are_not_ended_while_the_database_is_away(stack, proxy, monkeypatch):
+    monkeypatch.setattr(database, "POOL_TIMEOUT_SECONDS", 0.5)
+    started = stack.start(public_url=PUBLIC_URL)
+    alice = connect(started, ALICE_TOKEN)
+    path = gallery_path(alice)
+    proxy.cut()
+    assert alice.call("gallery_link", end_earlier_links=True).is_error
+    # the page needs the database, but the link is still good (403 when it is not)
+    assert get(started, path).status_code == 503

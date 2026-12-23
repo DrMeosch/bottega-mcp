@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from media_mcp.tools import Registry
-from tests.rest_support import ALICE_PERSONAL_TOKEN, REST_SETTINGS, RestClient, text_of
+from tests.rest_support import ALICE_PERSONAL_TOKEN, REST_SETTINGS, RestClient
 from tests.stubs import ALICE_TOKEN
 
 CHAT = "chat-parity"
@@ -179,7 +179,7 @@ def test_every_tool_answers_the_same_over_mcp_and_rest(both):
 
 
 def test_pins_and_the_result_list_answer_the_same_over_mcp_and_rest(both):
-    """The result list (pinned, deleted, gallery link) after a pin and an unpin, over either surface."""
+    """The result list (pinned, deleted) after a pin and an unpin, over either surface."""
     _, mcp, rest = both
     handle = rest.ok("generate_image", prompt="parity pin")["result"]["handle"]
 
@@ -192,14 +192,12 @@ def test_pins_and_the_result_list_answer_the_same_over_mcp_and_rest(both):
         if surface == "mcp":
             answered = mcp.call(tool, handle=handle)
             assert not answered.is_error, answered.text
-            text = answered.text
         else:
-            text = text_of(rest.ok(tool, handle=handle))
+            rest.ok(tool, handle=handle)
         over_mcp, over_rest = listed()
         assert over_mcp == over_rest
         [item] = over_rest["results"]
         assert item["pinned"] is (tool == "pin_result")
-        assert over_rest["gallery"] in text
     assert normalized(mcp.call("pin_result", handle="vid_0000000000").text) == normalized(
         rest.call("pin_result", handle="vid_0000000000").json()["error"]
     )
@@ -216,6 +214,8 @@ def test_the_parity_tests_cover_every_tool_the_server_can_offer(both):
         "gallery_link",
         "pin_result",
         "unpin_result",
+        "delete_result",
+        "retry_with_fallback",
     } <= names
     video = next(tool for tool in mcp.list_tools() if tool["name"] == "generate_video")
     assert {"last_frame", "reference_images"} <= set(video["inputSchema"]["properties"])

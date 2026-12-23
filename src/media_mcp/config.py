@@ -6,19 +6,21 @@ Model names have no defaults in code: the deployment chooses them.
 
 from __future__ import annotations
 
+import difflib
 import logging
 import math
 import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal, get_args, overload
 
 import psycopg
 from argon2 import extract_parameters
 from argon2.exceptions import InvalidHashError
 from psycopg.conninfo import conninfo_to_dict
 
-from .access import ClientToken, TokenConfigError, parse_tokens
+from .access import TOKEN_VARIABLES, ClientToken, TokenConfigError, parse_tokens
 from .store import MIB, largest_result_bytes
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,9 @@ MIN_LINK_KEY_CHARS = 32
 MIN_JWT_SECRET_CHARS = 16
 # A route is a model and at most one fallback.
 MAX_ROUTE_MODELS = 2
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+# Read by the tests, not by the server.
+OTHER_VARIABLES = frozenset({"TEST_DATABASE_URL"})
 # The admin account's username: printable, without spaces, at most this long.
 ADMIN_USERNAME = re.compile(r"[^\s\x00-\x1f\x7f]{1,64}")
 
@@ -93,10 +98,14 @@ class Settings:
     # At shutdown, calls in flight that cannot be resumed get this long to end (keep it below the
     # container's stop grace period); videos the gateway already runs are resumed at the next start.
     shutdown_grace_seconds: float = 8.0
+    # How many jobs one user may have running at once (0: no limit)
+    max_running_jobs_per_user: int = 10
 
     # Result store: one file per result in store_dir, with an optional size cap and free-space reserve
     store_dir: str = field(default_factory=default_store_dir)
     store_ttl_seconds: float = 604800.0
+    # How long the prompts of gone results and the arguments of ended jobs are kept, in days (0: for good)
+    history_days: float = 0.0
     store_max_bytes: int = 0
     store_min_free_bytes: int = 5120 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
@@ -130,7 +139,7 @@ class Settings:
 
     # Server
     port: int = 8000
-    log_level: str = "INFO"
+    log_level: LogLevel = "INFO"
 
     def __post_init__(self) -> None:
         if self.preview_max_bytes > MAX_PREVIEW_BYTES:
@@ -195,8 +204,10 @@ class Settings:
             database_url=reader.database_url("DATABASE_URL"),
             job_wait_seconds=reader.optional_number("JOB_WAIT_SECONDS", minimum=0),
             shutdown_grace_seconds=reader.number("SHUTDOWN_GRACE_SECONDS", 8.0, minimum=0),
+            max_running_jobs_per_user=int(reader.number("MAX_RUNNING_JOBS_PER_USER", 10, minimum=0)),
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
+            history_days=reader.number("HISTORY_DAYS", 0, minimum=0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 0, minimum=0),
             store_min_free_bytes=reader.megabytes("STORE_MIN_FREE_MB", 5120, minimum=0),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),
@@ -215,9 +226,10 @@ class Settings:
             admin_username=reader.text("ADMIN_USERNAME"),
             admin_password_hash=reader.text("ADMIN_PASSWORD_HASH"),
             admin_session_hours=reader.number("ADMIN_SESSION_HOURS", 12.0, minimum=0.1, maximum=8760),
-            port=int(reader.number("PORT", 8000, minimum=1)),
-            log_level=(reader.text("LOG_LEVEL") or "INFO").upper(),
+            port=int(reader.number("PORT", 8000, minimum=1, maximum=65535)),
+            log_level=reader.log_level("LOG_LEVEL"),
         )
+        reader.warn_unknown()
         if settings.link_signing_key is not None and len(settings.link_signing_key) < MIN_LINK_KEY_CHARS:
             raise ConfigError(f"{PREFIX}LINK_SIGNING_KEY must have at least {MIN_LINK_KEY_CHARS} characters")
         if (
@@ -293,8 +305,28 @@ def _check_admin(settings: Settings) -> None:
 class _Reader:
     def __init__(self, env: Mapping[str, str]) -> None:
         self._env = env
+        # Every setting asked for, which are all there are once the settings were read.
+        self._known = {*TOKEN_VARIABLES.values(), *OTHER_VARIABLES}
+
+    def warn_unknown(self) -> None:
+        """Name the variables that look like settings but are none (never their values: a misspelt secret is
+        still a secret). They do not stop the server: an old variable must not break an upgrade."""
+        for variable in sorted(self._env):
+            name = variable.removeprefix(PREFIX)
+            if name == variable or name in self._known:
+                continue
+            close = difflib.get_close_matches(name, self._known, n=1)
+            hint = f" (did you mean {PREFIX}{close[0]}?)" if close else ""
+            logger.warning("%s is not a setting of this server%s", variable, hint)
+
+    @overload
+    def text(self, name: str, *, required: Literal[True]) -> str: ...
+
+    @overload
+    def text(self, name: str, *, required: bool = False) -> str | None: ...
 
     def text(self, name: str, *, required: bool = False) -> str | None:
+        self._known.add(name)
         value = self._env.get(PREFIX + name, "").strip()
         if not value:
             if required:
@@ -311,6 +343,20 @@ class _Reader:
         if limit is not None and len(models) > limit:
             raise ConfigError(f"{PREFIX}{name} names a model and at most one fallback, separated by a comma")
         return models
+
+    def log_level(self, name: str) -> LogLevel:
+        value = (self.text(name) or "INFO").upper()
+        levels: tuple[LogLevel, ...] = get_args(LogLevel)
+        for level in levels:
+            if value == level:
+                return level
+        raise ConfigError(f"{PREFIX}{name} must be one of {', '.join(levels)}")
+
+    @overload
+    def url(self, name: str, *, required: Literal[True]) -> str: ...
+
+    @overload
+    def url(self, name: str, *, required: bool = False) -> str | None: ...
 
     def url(self, name: str, *, required: bool = False) -> str | None:
         value = self.text(name, required=required)

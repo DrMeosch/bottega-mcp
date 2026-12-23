@@ -39,9 +39,10 @@ from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
 import anyio
+import psycopg
 
 from . import posters
-from .db import Database, DatabaseUnavailable, epoch, utc
+from .db import CLEAR_ROWS, FORGOTTEN, Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
 
@@ -300,6 +301,8 @@ class MediaStore:
         self._marks: dict[str, tuple[ExpiredReason, float]] = {}
         # Poster sizes not written to their rows yet: handle -> bytes.
         self._poster_sizes: dict[str, int] = {}
+        # The results whose row the database refused: logged in full once.
+        self._refused: set[str] = set()
         self._flush_lock = anyio.Lock()
         # Videos whose poster could not be made: logged once, not tried again until a restart.
         self._poster_failed: set[str] = set()
@@ -390,7 +393,9 @@ class MediaStore:
             raise
         self._index(entry)
         self._unrecorded[handle] = (entry, provenance)
-        await self.flush()
+        # A cancel must not end a call whose result is already kept: the caller would count its cost twice.
+        with anyio.CancelScope(shield=True):
+            await self.flush()
         return entry
 
     async def write_input(self, name: str, data: bytes) -> None:
@@ -495,8 +500,12 @@ class MediaStore:
 
     def last(self, scope: Scope, kind: Kind = "image") -> StoredMedia | None:
         """The most recent result of this kind in `scope`."""
-        handle = self._last.get((scope, kind))
-        return None if handle is None else self.get(scope, handle)
+        while (handle := self._last.get((scope, kind))) is not None:
+            entry = self.get(scope, handle)
+            if entry is not None:
+                return entry
+            # Its time was up: `get` dropped it, and the one before it is the last now.
+        return None
 
     def get_unscoped(self, handle: str) -> StoredMedia | None:
         """For signed download links, whose signature is the authorization."""
@@ -787,21 +796,33 @@ class MediaStore:
         )
 
     async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
-        """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark
-        its row deleted by `by`; the row stays for the history. None when it is not kept.
-        DatabaseUnavailable when the row cannot be written, and then nothing is deleted."""
+        """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark its
+        row deleted by `by`; the row stays for the history, without its prompt. The job that made it,
+        and the refused job that one repeated, lose their prompt and the notes and errors that may quote it.
+        None when it is not kept. DatabaseUnavailable when the row cannot be written, and then nothing is
+        deleted."""
         entry = self.owned(owner, handle)
         if entry is None:
             return None
         await self._recorded(handle)
-        async with self._db.connection() as connection:
+        async with self._db.connection() as connection, connection.transaction():
             cursor = await connection.execute(
                 "UPDATE result SET expired_at = %s, expired_reason = 'deleted', deleted_by = %s, "
-                "pinned_at = NULL, pinned_by = NULL "
-                "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING handle",
+                "pinned_at = NULL, pinned_by = NULL, prompt = NULL "
+                "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING job_id",
                 (utc(self._clock()), by, handle, entry.scope.user_id),
             )
-            written = await cursor.fetchone() is not None
+            row = await cursor.fetchone()
+            written = row is not None
+            if row is not None and row[0] is not None:
+                await connection.execute(
+                    "UPDATE job SET arguments = arguments - 'prompt', result_note = NULL, "
+                    "primary_error = NULL, error = CASE WHEN error IS NOT NULL THEN %(forgotten)s END "
+                    "WHERE id = %(job)s "
+                    "OR (user_id = %(user)s "
+                    "AND id = (SELECT arguments->>'retry_of' FROM job WHERE id = %(job)s))",
+                    {"job": row[0], "user": entry.scope.user_id, "forgotten": FORGOTTEN},
+                )
         if handle in self._entries:
             self._forget(handle)
         if not written:  # evicted or expired meanwhile
@@ -809,10 +830,27 @@ class MediaStore:
         logger.info("deleted %s", handle)
         return entry
 
+    async def forget_prompts(self, before: float) -> int:
+        """Clear the prompts of the results whose files have been gone since before `before` (Unix time);
+        the rows stay. Returns how many. DatabaseUnavailable when the database is away."""
+        cleared = 0
+        while True:
+            async with self._db.connection() as connection:
+                cursor = await connection.execute(
+                    "UPDATE result SET prompt = NULL WHERE handle IN (SELECT handle FROM result "
+                    "WHERE prompt IS NOT NULL AND expired_at < %s LIMIT %s)",
+                    (utc(before), CLEAR_ROWS),
+                )
+            cleared += cursor.rowcount
+            if cursor.rowcount < CLEAR_ROWS:
+                return cleared
+
     async def _recorded(self, handle: str) -> None:
         """Write the result's row if it still waits for the database; DatabaseUnavailable when it cannot."""
-        if handle in self._unrecorded and not await self.flush():
-            raise DatabaseUnavailable()
+        if handle in self._unrecorded:
+            await self.flush()
+            if handle in self._unrecorded:
+                raise DatabaseUnavailable()
 
     async def costs(self, handles: list[str]) -> dict[str, Decimal | None]:
         """What the gateway reported each of these results cost (None: it did not say). A handle without a
@@ -826,11 +864,14 @@ class MediaStore:
             return {handle: cost for handle, cost in await cursor.fetchall()}
 
     async def spend(self) -> list[tuple[str, str, Decimal]]:
-        """What the gateway reported all results cost together, per tool and model: (tool, model, total).
-        A result whose tool is not known counts under `unknown`. DatabaseUnavailable when it is away."""
+        """What the gateway reported all calls cost together, per tool and model: (tool, model, total): those
+        of the results, and those that gave no result to keep. A result whose tool is not known counts under
+        `unknown`. DatabaseUnavailable when it is away."""
         async with self._db.connection() as connection:
             cursor = await connection.execute(
-                "SELECT coalesce(tool, 'unknown'), model, sum(cost) FROM result WHERE cost IS NOT NULL "
+                "SELECT coalesce(tool, 'unknown'), model, sum(cost) FROM ("
+                "SELECT tool, model, cost FROM result WHERE cost IS NOT NULL "
+                "UNION ALL SELECT tool, model, cost FROM unkept_spend) AS spent "
                 "GROUP BY 1, 2 ORDER BY 1, 2"
             )
             return [(tool, model, total) for tool, model, total in await cursor.fetchall()]
@@ -892,11 +933,17 @@ class MediaStore:
                 self._drop(handle, "retention")
 
     async def flush(self) -> bool:
-        """Write the rows that wait for the database; True when none waits any more."""
+        """Write the rows that wait for the database; False when it is away. A row the database refuses keeps
+        waiting (its record file stays), and the others are written."""
         async with self._flush_lock:
             try:
                 for handle, (entry, provenance) in list(self._unrecorded.items()):
-                    await self._insert(entry, provenance)
+                    try:
+                        await self._insert(entry, provenance)
+                    except psycopg.Error as exc:
+                        self._refuse(handle, exc)
+                        continue
+                    self._refused.discard(handle)
                     self._unrecorded.pop(handle, None)
                     self._remove(handle + META_SUFFIX)
                 if self._marks:
@@ -920,6 +967,11 @@ class MediaStore:
                 logger.warning("%d result rows wait for the database", self.unwritten)
                 return False
         return True
+
+    def _refuse(self, handle: str, exc: psycopg.Error) -> None:
+        first = handle not in self._refused
+        self._refused.add(handle)
+        logger.error("the database refuses the row of %s", handle, exc_info=exc if first else None)
 
     async def _insert(self, entry: StoredMedia, provenance: Provenance) -> None:
         """Insert the row of `entry` unless it is there already."""
@@ -978,6 +1030,10 @@ class MediaStore:
         self._poster_sizes.pop(handle, None)
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
+            for other in reversed(self._entries.values()):
+                if (other.scope, other.kind) == (entry.scope, entry.kind):
+                    self._last[entry.scope, entry.kind] = other.handle
+                    break
         self._poster_failed.discard(handle)
         self._remove(handle)
 
@@ -1087,7 +1143,7 @@ class MediaStore:
         # Content that no live row names: an orphan, or the leftover of an expired result.
         for name in names:
             owner = name.removesuffix(POSTER_SUFFIX)
-            if _HANDLE.fullmatch(owner) and owner not in live and owner not in self._unrecorded:
+            if _HANDLE.fullmatch(owner) and owner not in {*live, *self._unrecorded, *self._refused}:
                 self._remove(name)
         # A byte limit lowered since the results were made applies to them too (pins stay).
         while self._max_bytes and self._bytes > self._max_bytes:
@@ -1124,7 +1180,8 @@ class MediaStore:
 
     async def _import_records(self, names: set[str], now: float) -> None:
         """Insert the row of every record file that has none: results made before the database existed, and
-        results whose rows the database did not take. The record file is removed once its row is written."""
+        results whose rows the database did not take. The record file is removed once its row is written; one
+        the database refuses stays, with its content, for the next start."""
         records: list[tuple[int, StoredMedia, Provenance]] = []
         for name in names:
             if not name.endswith(META_SUFFIX) or not _HANDLE.fullmatch(
@@ -1140,7 +1197,11 @@ class MediaStore:
         for _, entry, provenance in sorted(records, key=lambda item: (item[0], item[1].created_at)):
             missing = not _complete(entry)
             expired = min(entry.expires_at, entry.created_at + self._ttl) <= now
-            await self._insert(entry, provenance)
+            try:
+                await self._insert(entry, provenance)
+            except psycopg.Error as exc:
+                self._refuse(entry.handle, exc)
+                continue
             if missing or expired:
                 self._remove(entry.handle)
                 self._marks[entry.handle] = ("missing" if missing else "retention", now)

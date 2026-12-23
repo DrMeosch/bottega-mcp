@@ -28,9 +28,10 @@ from pydantic.json_schema import SkipJsonSchema
 from .config import Settings
 from .db import DatabaseUnavailable
 from .errors import ToolFailure, kind_named, kind_of
-from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
+from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, TooManyJobs, iso
 from .metrics import Metrics
 from .openwebui import USER_ID
+from .routing import has_fallback
 from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
 from .store import MediaStore, PinLimitError, ResultRow, StoredMedia, StoreWriteError
 
@@ -119,6 +120,12 @@ finished job answers with the result exactly as the tool would have: the image i
 with its link. A running job answers `running`: wait and check again. Results stay available until they \
 expire, also after the server restarts."""
 
+RETRY_DESCRIPTION = """Send a request that a model refused for its content policy to the other model.
+
+A refused request is never sent on by itself: the error names the other model and the job id. Tell the user \
+about the refusal and ask. Call this only after the user said yes to sending it to the other model, with \
+that job id: one call for each yes. It answers like the tool that was refused."""
+
 CANCEL_JOB_DESCRIPTION = """Cancel a job that is still running.
 
 Use this only when the user asks to stop a generation. A video the model had already started may still \
@@ -145,13 +152,13 @@ reported it cost (null when it did not say), whether it is pinned, and a link wh
 Expired and deleted results stay listed, without a link. Pass `before` (the last handle of a page) for \
 the next page."""
 
-GALLERY_LINK_DESCRIPTION = """Get a fresh link to the user's personal gallery of results.
+GALLERY_LINK_DESCRIPTION = """Get a link to the user's personal gallery of results.
 
-The gallery is a web page with all of the user's images and videos from every chat, newest first, \
-where the user can watch, download, pin and delete them, also when the chat is not available. Use this \
-when the user asks for their gallery, for all their results, or says their gallery link expired. Give \
-the link to the user as a markdown link. It is personal: whoever has it sees and can delete the \
-user's results, so it should not be shared."""
+The gallery is a web page with all of the user's images and videos from every chat, newest first, where \
+the user can watch, download, pin and delete them, also when the chat is not available. Use this only when \
+the user asks for their gallery, for all their results, or says their gallery link expired; no other \
+answer carries the link. Give it to the user as a markdown link. It is personal: whoever has it sees and \
+can delete the user's results, so it should not be shared."""
 
 PIN_DESCRIPTION = """Pin a result so that it is kept until it is unpinned or deleted.
 
@@ -164,6 +171,12 @@ UNPIN_DESCRIPTION = """Unpin a result: it expires again at its original expiry t
 
 When that time has already passed, the result is deleted within a minute. Use this only when the user \
 asks to unpin a result or no longer needs to keep it."""
+
+DELETE_RESULT_DESCRIPTION = """Delete one of the user's results for good.
+
+Use this only when the user asks to delete this image or video, never to clean up on your own. Its file \
+and prompt are removed at once, also when it is pinned, and its links stop working; it cannot be undone. \
+When it is not clear which result the user means, ask first. Each call deletes one result."""
 
 # How long check_job waits for a running job by default, and at most.
 CHECK_WAIT_SECONDS = 20.0
@@ -287,6 +300,7 @@ class Registry:
         started = time.monotonic()
         outcome = "internal"
         try:
+            _check_text(arguments)
             answer = await tool.fn(caller, **arguments)
             outcome = "ok"
             return answer
@@ -425,7 +439,9 @@ def build_registry(
                 )
             ),
         ]
-        HiddenReferencesArg = list[ImageRef] | None
+        # Which of the two each argument is depends on the settings, which no type checker can follow.
+        LastFrame = LastFrameArg if offers_last_frame else SkipJsonSchema[LastFrameArg]  # type: ignore[misc]
+        References = ReferencesArg if offers_references else SkipJsonSchema[list[ImageRef] | None]  # type: ignore[misc]
 
         @tools.tool(title="Generate video", description=video_description(settings), open_world=True)
         async def generate_video(
@@ -440,10 +456,8 @@ def build_registry(
                     )
                 ),
             ] = None,
-            last_frame: LastFrameArg if offers_last_frame else SkipJsonSchema[LastFrameArg] = None,
-            reference_images: ReferencesArg
-            if offers_references
-            else SkipJsonSchema[HiddenReferencesArg] = None,
+            last_frame: LastFrame = None,  # type: ignore[valid-type]
+            reference_images: References = None,  # type: ignore[valid-type]
             aspect: Annotated[
                 VideoAspect | None,
                 Field(description="Aspect ratio, width:height. Default: the model's default (usually 16:9)"),
@@ -499,22 +513,48 @@ def build_registry(
                 caller, lambda: service.remix_video(caller, video=video, prompt=prompt), background
             )
 
+    if has_fallback(settings):
+
+        @tools.tool(title="Retry with the other model", description=RETRY_DESCRIPTION, open_world=True)
+        async def retry_with_fallback(
+            caller: Caller,
+            job_id: Annotated[str, Field(description="The id of the refused job (job_...)")],
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
+        ) -> Answer:
+            # The new job is made and paid for as the caller, so only the caller's own job counts, also for
+            # an admin.
+            job_id = job_id.strip()
+            job = await _database(runner.get(caller.user_id, job_id))
+            if job is None:
+                raise ToolFailure(_no_job(job_id), "not_found")
+            return await run(caller, lambda: service.retry_refused(caller, job), background)
+
     async def run(caller: Caller, planning: Callable[[], Awaitable[Plan]], background: bool) -> Answer:
         """Run a checked tool call as a job, and answer with its result or, when it takes long, its id."""
         user_id = caller.user_id  # a call that acts for no user is refused before anything else
-        plan = await planning()
-        job_id = await _database(
-            runner.create(
-                user_id=user_id,
-                chat_id=caller.chat_id,
-                tool=plan.tool,
-                arguments=plan.arguments,
-                inputs=plan.inputs,
-                caller=caller.client,
+        try:
+            runner.reserve(user_id)
+        except TooManyJobs as exc:
+            raise ToolFailure(str(exc), "rate_limited") from None
+        launched = False
+        try:
+            plan = await planning()
+            job_id = await _database(
+                runner.create(
+                    user_id=user_id,
+                    chat_id=caller.chat_id,
+                    tool=plan.tool,
+                    arguments=plan.arguments,
+                    inputs=plan.inputs,
+                    caller=caller.client,
+                )
             )
-        )
-        # The job is the runner's: a client that goes away stops waiting for it, not the job.
-        runner.launch(job_id, user_id, plan.work)
+            # The job is the runner's: a client that goes away stops waiting for it, not the job.
+            runner.launch(job_id, user_id, plan.work, reserved=True)
+            launched = True
+        finally:
+            if not launched:
+                runner.release(user_id)
         running = {"job_id": job_id, "tool": plan.tool, "state": "running"}
         if background:
             return _text_answer(
@@ -588,10 +628,7 @@ def build_registry(
         if not job.finished:
             return _text_answer(f"{status} Check again in a minute.", job=info)
         if job.state == "succeeded" and job.result_handle:
-            own = caller.user is not None and caller.user.id == job.user_id
-            rendered = await service.render(
-                job.user_id, job.tool, Done(job.result_handle, job.result_note), gallery=own
-            )
+            rendered = await service.render(job.user_id, job.tool, Done(job.result_handle, job.result_note))
             return _result_answer([TextContent(type="text", text=status), *rendered.content], rendered, info)
         if job.state == "cancelled":
             return _text_answer(status, job=info)
@@ -676,9 +713,6 @@ def build_registry(
             "results": items,
             "next_before": items[-1]["handle"] if len(items) == limit else None,
         }
-        links = service.links
-        if links is not None and caller.user is not None and owner == caller.user.id:
-            page["gallery"] = links.gallery_url(caller.user.id)[0]
         return _data_answer(page)
 
     def result_item(row: ResultRow, *, with_user: bool) -> dict[str, Any]:
@@ -705,15 +739,26 @@ def build_registry(
         return item
 
     if service.links is not None:
-        signer = service.links
 
-        @tools.tool(title="Gallery link", description=GALLERY_LINK_DESCRIPTION, read_only=True)
-        async def gallery_link(caller: Caller) -> Answer:
-            url, expires = signer.gallery_url(caller.user_id, fresh=True)
+        @tools.tool(title="Gallery link", description=GALLERY_LINK_DESCRIPTION, destructive=True)
+        async def gallery_link(
+            caller: Caller,
+            end_earlier_links: Annotated[
+                bool,
+                Field(
+                    description="true: every gallery link the user got before stops working. Only when the "
+                    "user asks for that, for example because a link got into the wrong hands"
+                ),
+            ] = False,
+        ) -> Answer:
+            url, expires = await _database(
+                service.gallery_link(caller.user_id, end_earlier=end_earlier_links)
+            )
+            earlier = "no longer work" if end_earlier_links else "keep working until they expire"
             return _text_answer(
                 f"Gallery link for the user (all their results from every chat), valid until {iso(expires)}: "
-                f"{url} It is personal: anyone with it sees the user's results. Earlier gallery links keep "
-                "working until they expire.",
+                f"{url} It is personal: anyone with it sees the user's results. Earlier gallery links "
+                f"{earlier}.",
                 data={"gallery": url, "expires_at": iso(expires)},
             )
 
@@ -727,7 +772,7 @@ def build_registry(
         if entry is None:
             raise _no_result(handle)
         return _text_answer(
-            f"Pinned {handle}: it is kept until it is unpinned or deleted." + _gallery_field(caller, entry),
+            f"Pinned {handle}: it is kept until it is unpinned or deleted.",
             data={"handle": handle, "pinned": True},
         )
 
@@ -742,17 +787,41 @@ def build_registry(
         else:
             when = f"It expires at {iso(entry.expires_at)}."
         return _text_answer(
-            f"Unpinned {handle}. {when}" + _gallery_field(caller, entry),
+            f"Unpinned {handle}. {when}",
             data={"handle": handle, "pinned": False, "expires_at": iso(entry.expires_at)},
         )
 
-    def _gallery_field(caller: Caller, entry: StoredMedia) -> str:
-        """The gallery link of the result's owner, only for a call that acts for that user."""
-        if caller.user is None or caller.user.id != entry.scope.user_id:
-            return ""
-        return service.gallery_field(caller.user.id)
+    @tools.tool(title="Delete result", description=DELETE_RESULT_DESCRIPTION, destructive=True)
+    async def delete_result(caller: Caller, handle: ResultHandle) -> Answer:
+        handle = handle.strip()
+        entry = await _database(store.delete(caller.owner(None), handle, by=_actor(caller)))
+        if entry is None:
+            raise _no_result(handle)
+        return _text_answer(
+            f"Deleted {handle}: its file and its prompt are gone, and its links no longer work.",
+            data={"handle": handle, "deleted": True},
+        )
 
     return tools
+
+
+# What PostgreSQL and the gateway cannot take in a text: NUL, and half of a surrogate pair.
+_NOT_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def _check_text(value: Any) -> None:
+    """Refuse arguments with a character that is not valid text, also inside lists."""
+    if isinstance(value, str):
+        if _NOT_TEXT.search(value):
+            raise ToolFailure(
+                "The arguments hold a character that is not valid text (NUL or a lone surrogate)."
+            )
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_text(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _check_text(item)
 
 
 def _text_answer(
@@ -766,7 +835,7 @@ def _data_answer(data: dict[str, Any]) -> Answer:
 
 
 def _actor(caller: Caller) -> str:
-    """Who pins or unpins, as the row records it: the user, or an admin client acting for no user."""
+    """Who pins, unpins or deletes, as the row records it: the user, or an admin client acting for no user."""
     return caller.user.id if caller.user is not None else caller.client
 
 
