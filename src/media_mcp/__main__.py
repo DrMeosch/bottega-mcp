@@ -18,6 +18,9 @@ from .config import ConfigError, Settings
 from .db import StartupError, prepare
 from .store import StoreDirectoryError
 
+# How long a server that another one took over from waits for its open connections.
+TAKEN_OVER_CLOSE_SECONDS = 5
+
 
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
@@ -44,6 +47,8 @@ def main(argv: list[str] | None = None) -> None:
     def stop() -> None:
         nonlocal taken_over
         taken_over = True
+        # Nothing else ends this process, and a client that stopped reading would keep it open.
+        server.config.timeout_graceful_shutdown = TAKEN_OVER_CLOSE_SECONDS
         server.should_exit = True
 
     try:

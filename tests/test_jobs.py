@@ -935,7 +935,7 @@ def server_process(stack, log: Path) -> Iterator[tuple[subprocess.Popen[bytes], 
         MEDIA_MCP_GATEWAY_API_KEY=TEST_GATEWAY_KEY,
         MEDIA_MCP_DEFAULT_MODEL="model-default",
         MEDIA_MCP_VIDEO_MODEL="video-default",
-        MEDIA_MCP_VIDEO_POLL_INTERVAL="0.1",
+        MEDIA_MCP_VIDEO_POLL_SECONDS="1",
         MEDIA_MCP_OPENWEBUI_URL=stack.openwebui_url,
         MEDIA_MCP_DATABASE_URL=database_url,
         MEDIA_MCP_STORE_DIR=str(stack.store_dir),
@@ -961,15 +961,24 @@ def is_ready(url: str) -> bool:
 
 
 def test_a_server_that_another_one_took_over_from_stops_and_leaves_it_the_jobs(stack, tmp_path):
+    stack.gateway.behaviours["video-default"] = Behaviour(video_bytes=32 * 1024 * 1024)
     video = Behaviour(mode="stuck")
-    stack.gateway.behaviours["video-default"] = video
     first_log, second_log = tmp_path / "first.log", tmp_path / "second.log"
     with server_process(stack, first_log) as (first, first_url):
         eventually(lambda: is_ready(first_url), 30)
         with contextlib.closing(McpClient(first_url, token=ALICE_TOKEN)) as alice:
+            made = alice.call("generate_video", prompt="a large one")
+            link = re.search(re.escape(PUBLIC_URL) + r"(/images/\S+)", made.text)
+            assert link, made.text
+            stack.gateway.behaviours["video-default"] = video
             job_id = job_of(alice.call("generate_video", prompt="waves", background=True))
         video_id = video_started(stack, job_id)
-        with server_process(stack, second_log) as (_, second_url):
+        # A download whose client stops reading stays open for as long as the client does.
+        with (
+            httpx2.stream("GET", first_url + link.group(1)) as download,
+            server_process(stack, second_log) as (_, second_url),
+        ):
+            assert download.status_code == 200
             eventually(lambda: "waiting for another media-mcp server" in second_log.read_text(), 30)
             query(
                 stack,
@@ -983,7 +992,7 @@ def test_a_server_that_another_one_took_over_from_stops_and_leaves_it_the_jobs(s
             eventually(lambda: is_ready(second_url), 30)
             video.mode = "ok"
             assert ended_row(stack, job_id)["state"] == "succeeded"
-    assert len(stack.gateway.video_calls("create")) == 1
+    assert len(stack.gateway.video_calls("create")) == 2
 
 
 def test_a_server_keeps_running_while_the_database_is_away(stack, proxy, tmp_path):
