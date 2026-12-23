@@ -17,6 +17,7 @@ Kind = Literal[
     "not_found",
     "conflict",
     "too_large",
+    "refused",
     "rate_limited",
     "internal",
     "gateway",
@@ -32,6 +33,8 @@ STATUS: dict[Kind, int] = {
     "not_found": 404,
     "conflict": 409,
     "too_large": 413,
+    # A model refused the request for its content policy.
+    "refused": 422,
     "rate_limited": 429,
     "internal": 500,
     "gateway": 502,

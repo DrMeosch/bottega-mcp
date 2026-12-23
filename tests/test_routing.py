@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import time
 
 import anyio
 import anyio.abc
 import httpx2
+import psycopg
 import pytest
 from PIL import Image
 
 from media_mcp.gateway import Gateway, GatewayError
-from tests.stubs import ALICE_FILE, ALICE_MASK_FILE, ALICE_TEXT_FILE, ALICE_TOKEN, Behaviour
+from tests.stubs import ALICE_FILE, ALICE_MASK_FILE, ALICE_TEXT_FILE, ALICE_TOKEN, BOB_TOKEN, Behaviour
 
 FAILURES = [
     pytest.param(Behaviour(mode="http", status=402), "HTTP 402", id="402"),
@@ -201,3 +203,109 @@ async def test_the_timeout_limits_the_whole_call_not_each_wait():
         assert time.monotonic() - begun < 2
         assert error.value.timed_out
         tasks.cancel_scope.cancel()
+
+
+# --- a request refused for the content policy ---------------------------------------------------------------
+
+JOB_ID = re.compile(r"job_[A-Za-z0-9_-]{22}")
+
+
+@pytest.mark.parametrize("code", ["content_policy_violation", "moderation_blocked", "content_filter"])
+def test_a_refused_image_goes_to_the_other_model_only_when_the_user_says_so(started, alice, code):
+    started.gateway.behaviours["model-quality"] = Behaviour(mode="http", status=400, code=code)
+    source = alice.call("generate_image", prompt="a fox").handle
+    started.gateway.requests.clear()
+    refused = alice.call(
+        "generate_image", prompt="a kite", quality="high", aspect="16:9", reference_images=["last"]
+    )
+    assert refused.is_error
+    assert models(started) == ["model-quality"]
+    assert "model-quality refused it for its content policy" in refused.text
+    assert "ask whether to send it to model-fallback instead" in refused.text
+    [job_id] = JOB_ID.findall(refused.text)
+    # the same when it is asked for later
+    assert "retry_with_fallback" in alice.call("check_job", job_id=job_id).text
+
+    answer = alice.call("retry_with_fallback", job_id=job_id)
+    assert not answer.is_error, answer.text
+    assert "with model-fallback" in answer.text
+    first, second = started.gateway.requests
+    assert second["model"] == "model-fallback"
+    for field in ("path", "prompt", "size", "images", "user"):
+        assert second[field] == first[field], field
+    assert len(second["images"]) == 1
+    assert source
+
+
+def test_a_refused_edit_keeps_its_chat_file_and_its_mask(started, alice):
+    started.gateway.behaviours["model-mask"] = Behaviour(mode="http", status=400, code="moderation_blocked")
+    files = {
+        "image": f"/api/v1/files/{ALICE_FILE}/content",
+        "mask": f"/api/v1/files/{ALICE_MASK_FILE}/content",
+    }
+    refused = alice.call("edit_image", prompt="x", **files)
+    answer = alice.call("retry_with_fallback", job_id=JOB_ID.findall(refused.text)[0])
+    assert not answer.is_error, answer.text
+    first, second = started.gateway.requests
+    assert [first["model"], second["model"]] == ["model-mask", "model-mask-fallback"]
+    assert (second["images"], second["mask"]) == (first["images"], first["mask"])
+
+
+@pytest.mark.parametrize("mode", ["http", "failed"])
+def test_a_refused_video_goes_to_the_other_model_only_when_the_user_says_so(stack, mode):
+    started = stack.start(public_url="https://media.example.org")
+    alice = started.client(ALICE_TOKEN)
+    refusal = Behaviour(mode=mode, status=400, code="content_policy_violation")
+    started.gateway.behaviours["video-default"] = refusal
+    refused = alice.call("generate_video", prompt="waves", seconds=4, aspect="9:16")
+    assert refused.is_error
+    assert [call["model"] for call in started.gateway.video_calls("create")] == ["video-default"]
+    answer = alice.call("retry_with_fallback", job_id=JOB_ID.findall(refused.text)[0])
+    assert "with video-fallback" in answer.text
+    first, second = started.gateway.video_calls("create")
+    assert [second[field] for field in ("prompt", "seconds", "size")] == ["waves", "4", "720x1280"]
+    assert first["prompt"] == second["prompt"]
+
+
+def test_when_the_other_model_refuses_too_there_is_nothing_left_to_ask(started, alice):
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours.update({"model-default": refusal, "model-fallback": refusal})
+    refused = alice.call("generate_image", prompt="x")
+    again = alice.call("retry_with_fallback", job_id=JOB_ID.findall(refused.text)[0])
+    assert again.is_error
+    assert "model-fallback refused it" in again.text
+    assert "retry_with_fallback" not in again.text.partition(": ")[2]
+    [(second_id,)] = _query(started, "SELECT id FROM job WHERE arguments ? 'retry_of'")
+    assert (
+        "The other model refused the request too" in alice.call("retry_with_fallback", job_id=second_id).text
+    )
+    assert models(started) == ["model-default", "model-fallback"]
+
+
+def test_only_the_users_own_refused_request_is_sent_on(started, alice):
+    # An error without such a code falls back as ever, whatever its words are.
+    started.gateway.behaviours["model-default"] = Behaviour(mode="http", status=400, code="invalid_size")
+    assert "fallback after model-default failed" in alice.call("generate_image", prompt="x").text
+    [(done,)] = _query(started, "SELECT id FROM job")
+    assert "was not refused for a content policy" in alice.call("retry_with_fallback", job_id=done).text
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours["model-default"] = refusal
+    [job_id] = JOB_ID.findall(alice.call("generate_image", prompt="x").text)
+    bob = started.client(BOB_TOKEN)
+    assert "You have no job" in bob.call("retry_with_fallback", job_id=job_id).text
+
+
+def test_without_a_fallback_a_refusal_offers_nothing(stack):
+    stack.start(fallback_model=None, mask_fallback_model=None, video_fallback_model=None)
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    stack.gateway.behaviours["model-default"] = refusal
+    alice = stack.client(ALICE_TOKEN)
+    refused = alice.call("generate_image", prompt="x")
+    assert "do not send the same request again" in refused.text
+    assert "retry_with_fallback" not in refused.text
+    assert "retry_with_fallback" not in {tool["name"] for tool in alice.list_tools()}
+
+
+def _query(stack, sql: str) -> list[tuple]:
+    with psycopg.connect(stack.database_url) as connection:
+        return connection.execute(sql).fetchall()

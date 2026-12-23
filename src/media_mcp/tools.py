@@ -31,7 +31,7 @@ from .errors import ToolFailure, kind_named, kind_of
 from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, TooManyJobs, iso
 from .metrics import Metrics
 from .openwebui import USER_ID
-from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
+from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect, has_fallback
 from .store import MediaStore, PinLimitError, ResultRow, StoredMedia, StoreWriteError
 
 CALLER_KEY = "media_mcp_caller"
@@ -118,6 +118,12 @@ answered with instead of a result (called with background=true, or when the call
 finished job answers with the result exactly as the tool would have: the image is shown, a video comes \
 with its link. A running job answers `running`: wait and check again. Results stay available until they \
 expire, also after the server restarts."""
+
+RETRY_DESCRIPTION = """Send a request that a model refused for its content policy to the other model.
+
+A refused request is never sent on by itself: the error names the other model and the job id. Tell the user \
+about the refusal and ask. Call this only after the user said yes to sending it to the other model, with \
+that job id: one call for each yes. It answers like the tool that was refused."""
 
 CANCEL_JOB_DESCRIPTION = """Cancel a job that is still running.
 
@@ -505,6 +511,22 @@ def build_registry(
             return await run(
                 caller, lambda: service.remix_video(caller, video=video, prompt=prompt), background
             )
+
+    if has_fallback(settings):
+
+        @tools.tool(title="Retry with the other model", description=RETRY_DESCRIPTION, open_world=True)
+        async def retry_with_fallback(
+            caller: Caller,
+            job_id: Annotated[str, Field(description="The id of the refused job (job_...)")],
+            background: Annotated[bool, Field(description=BACKGROUND_HELP)] = False,
+        ) -> Answer:
+            # The new job is made and paid for as the caller, so only the caller's own job counts, also for
+            # an admin.
+            job_id = job_id.strip()
+            job = await _database(runner.get(caller.user_id, job_id))
+            if job is None:
+                raise ToolFailure(_no_job(job_id), "not_found")
+            return await run(caller, lambda: service.retry_refused(caller, job), background)
 
     async def run(caller: Caller, planning: Callable[[], Awaitable[Plan]], background: bool) -> Answer:
         """Run a checked tool call as a job, and answer with its result or, when it takes long, its id."""

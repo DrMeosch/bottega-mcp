@@ -1,6 +1,6 @@
 ---
 name: media-jobs
-description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), asks for the gallery of all their results, asks to keep (pin), unpin or delete a result, or asks to stop, list or clean up generations, and the check_job, cancel_job, list_jobs, delete_jobs, list_results, gallery_link, pin_result, unpin_result or delete_result tools of the media MCP server are available.
+description: Use when a media tool answered with a job id instead of its result or ended without an answer, when the user asks about an earlier image or video (also from another chat or day), asks for the gallery of all their results, asks to keep (pin), unpin or delete a result, or asks to stop, list or clean up generations, or says yes to sending a refused request to another model, and the check_job, cancel_job, retry_with_fallback, list_jobs, delete_jobs, list_results, gallery_link, pin_result, unpin_result or delete_result tools of the media MCP server are available.
 ---
 
 # Jobs and earlier results of the media tools
@@ -22,6 +22,10 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 - Use `background` set to true when the user wants to go on chatting while a video is made, or asks for several things at once. Otherwise leave it out.
 
 - "You already have ... jobs running" means that this call was not started. Tell the user, and offer to wait for one of the running jobs (`list_jobs` with `state` set to `running`) or to cancel one. Do not send the call again until one has ended.
+
+## A refused request
+
+When a model refuses a request for its content policy, the job fails and the request is sent to no other model. The error names the model, and the other one that could be asked. Tell the user, and ask. Only when the user says yes, call `retry_with_fallback` with the `job_id` from the error: it sends that one request to the other model and answers like the tool that was refused. When the other model refuses too, there is nothing left to try: say so.
 
 ## Stopping a job
 

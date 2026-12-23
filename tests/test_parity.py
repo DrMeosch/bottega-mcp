@@ -215,6 +215,7 @@ def test_the_parity_tests_cover_every_tool_the_server_can_offer(both):
         "pin_result",
         "unpin_result",
         "delete_result",
+        "retry_with_fallback",
     } <= names
     video = next(tool for tool in mcp.list_tools() if tool["name"] == "generate_video")
     assert {"last_frame", "reference_images"} <= set(video["inputSchema"]["properties"])

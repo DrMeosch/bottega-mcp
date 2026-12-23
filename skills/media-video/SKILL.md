@@ -55,6 +55,7 @@ Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://medi
 
 Errors are tool errors with a message.
 
+- "... request refused: ... for its content policy" means that nothing was made and that the request went to no other model. Tell the user which model refused it. When the error names another model, ask whether to send the request there, and call `retry_with_fallback` with the job id from the error only after the user said yes. Never decide that for the user, and do not send the same request again.
 - "Video request failed: ..." names the model that failed and why (a failed job, no video before the server's time limit, a result that is not a video), and the fallback's reason when there is one. Tell the user; do not call again on your own.
 - An input error (`seconds` out of range, an `aspect` not in the list, an unknown handle, a file that is not an image) says what is wrong: fix that argument and call again once.
 - "This server does not offer ...": the operator did not configure a model for that argument or tool. Tell the user; do not try another way.

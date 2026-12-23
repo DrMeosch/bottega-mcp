@@ -120,6 +120,7 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 |---|---|
 | `check_job(job_id, wait_seconds?)` | The state of the job. A finished job answers with the result exactly as the tool would have (the image shown, the video link), after a status line; a failed job with the tool's error. Waits up to `wait_seconds` (default 20, at most 60) for a running job. |
 | `cancel_job(job_id)` | Stops a running job and marks it cancelled. Says so when the gateway had already started a video, which it may bill. |
+| `retry_with_fallback(job_id, background?)` | Sends a request that a model refused for its content policy to the fallback model, after the user said yes (offered only when a fallback model is configured; see "Routing"). |
 | `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
 | `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
 | `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
@@ -444,6 +445,10 @@ pages' `Content-Security-Policy` plus their own style, `img-src 'self' blob:` (t
 it is sent) and `script-src 'self'`: no inline script, no `eval`, no other origin, and no `connect-src`
 (so the script cannot send anything). Every other admin page keeps its policy without scripts.
 
+**Refused requests.** When a model refuses a request for its content policy, the job's page has a button that
+sends it to the fallback model (see "Routing"). A request with an uploaded file cannot be sent again, since the
+file is not kept.
+
 ## Skills
 
 [`skills/`](skills/) holds agent skills that teach a chat model how to use the tools: when to call which
@@ -454,7 +459,7 @@ tool, which arguments to pick and how to read the results. Each skill is a folde
 |---|---|
 | [`media-images`](skills/media-images/SKILL.md) | `generate_image` and `edit_image`: handles, `last`, references and masks |
 | [`media-video`](skills/media-video/SKILL.md) | `generate_video`, `extend_video` and `remix_video` |
-| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result`, `unpin_result` and `delete_result` |
+| [`media-jobs`](skills/media-jobs/SKILL.md) | `check_job`, `cancel_job`, `retry_with_fallback`, `list_jobs`, `delete_jobs`, `list_results`, `gallery_link`, `pin_result`, `unpin_result` and `delete_result` |
 
 Open WebUI distributions that register this server may bundle them; a client without skill support can
 paste them into the model's system prompt. They are versioned with the server and checked by
@@ -474,7 +479,13 @@ All model names come from configuration:
 | video with `reference_images` | the first model in `MEDIA_MCP_VIDEO_REFERENCE_MODELS` (the argument is not offered when unset) | the second model there, if any |
 | `extend_video`, `remix_video` | the model that made the video, when `MEDIA_MCP_VIDEO_EXTEND_MODELS` or `MEDIA_MCP_VIDEO_REMIX_MODELS` lists it | none |
 
-A request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
+A request that a model refuses for its content policy is **not** sent to the fallback by itself. The answer says
+so, names the other model, and asks the chat model to ask the user; when the user says yes,
+`retry_with_fallback` sends that one request to the fallback model. A refusal is recognised by the error's code or
+type (`content_policy_violation`, `moderation_blocked` or `content_filter`, as in the OpenAI API), never by its
+text; an error without such a code counts like any other.
+
+Any other request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
 result, or a result that is not a readable image (for videos: a failed job, no video after
 `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, or a result that is not an MP4, QuickTime or WebM file). The result text
 names the model that answered and why the first one was not used. When both fail, the tool returns an
@@ -568,7 +579,7 @@ curl -sS http://media-mcp:8000/api/v1/tools/list_results \
 - Errors answer `{"error": <the text MCP answers>}` with a status: `400` invalid arguments or a request
   the tool refuses, `401` no valid client token or an invalid `X-OpenWebUI-User-Jwt`, `403` a call that
   acts for no user, or names another user's items without an admin token, `404` an unknown tool, job or
-  handle, `413` an input too large, `429` too many running jobs of the user or the gateway's rate limit, `500` an unexpected error, `502` the
+  handle, `413` an input too large, `422` the model refused the request for its content policy, `429` too many running jobs of the user or the gateway's rate limit, `500` an unexpected error, `502` the
   gateway (or Open WebUI) failed, `503` the database is not available, `504` the gateway timed out, `507`
   the result could not be stored.
 - A long call is answered when it ends, like over MCP: pass `"background": true` to get a job id at once,

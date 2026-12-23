@@ -13,7 +13,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -194,6 +194,8 @@ INPUT_IMAGE = INPUT_ROLE
 INPUT_LAST_FRAME = "last_frame"
 INPUT_REFERENCE = "reference-"
 REFERENCE_IMAGES = "reference_images"
+# In the arguments of a job that retry_with_fallback started: the refused job it repeats.
+RETRY_OF = "retry_of"
 
 
 @dataclass(frozen=True)
@@ -397,6 +399,26 @@ def route_for(settings: Settings, *, quality: str | None, masked: bool) -> Route
     return Route(primary, _other(settings.fallback_model, primary))
 
 
+def has_fallback(settings: Settings) -> bool:
+    """Whether any request has a fallback model, so that a refused one can be sent to it."""
+    return any(
+        (
+            settings.fallback_model,
+            settings.mask_model and settings.mask_fallback_model,
+            settings.video_model and settings.video_fallback_model,
+            len(settings.video_last_frame_models) > 1,
+            len(settings.video_reference_models) > 1,
+        )
+    )
+
+
+def _only_fallback(route: Route) -> Route:
+    """The route of a request that the first model refused: its fallback alone."""
+    if route.fallback is None:
+        raise ToolFailure("No other model is configured for this request.")
+    return Route(route.fallback, None)
+
+
 def video_route(settings: Settings) -> Route:
     if not settings.video_model:
         raise ToolFailure("Video generation is not enabled on this server.")
@@ -523,6 +545,7 @@ class MediaService:
         aspect: str | None = None,
         quality: str | None = None,
         reference_images: list[str] | None = None,
+        only_fallback: bool = False,
     ) -> Plan:
         prompt = _check_prompt(prompt)
         size = ASPECT_SIZES.get(aspect) if aspect else None
@@ -533,6 +556,8 @@ class MediaService:
         refs = [self._named(caller, ref) for ref in refs]
         references = await self._load_all(caller, [(ref, "reference_images") for ref in refs])
         route = route_for(self._settings, quality=quality, masked=False)
+        if only_fallback:
+            route = _only_fallback(route)
         arguments = _arguments(prompt=prompt, aspect=aspect, quality=quality, reference_images=refs)
         user_id = caller.user_id
 
@@ -562,6 +587,7 @@ class MediaService:
         image: str,
         reference_images: list[str] | None = None,
         mask: str | None = None,
+        only_fallback: bool = False,
     ) -> Plan:
         prompt = _check_prompt(prompt)
         if not image or not image.strip():
@@ -569,6 +595,8 @@ class MediaService:
         refs = reference_images or []
         self._check_count(1 + len(refs))
         route = route_for(self._settings, quality=None, masked=bool(mask))
+        if only_fallback:
+            route = _only_fallback(route)
         image = self._named(caller, image)
         refs = [self._named(caller, ref) for ref in refs]
         mask = self._named(caller, mask) if mask else None
@@ -616,6 +644,7 @@ class MediaService:
         reference_images: list[str] | None = None,
         aspect: str | None = None,
         seconds: int | None = None,
+        only_fallback: bool = False,
     ) -> Plan:
         self._check_video_links()
         prompt = _check_prompt(prompt)
@@ -627,6 +656,8 @@ class MediaService:
         last_frame = last_frame if last_frame and last_frame.strip() else None
         refs = [ref for ref in reference_images or [] if ref and ref.strip()]
         route = generation_route(self._settings, last_frame=bool(last_frame), references=bool(refs))
+        if only_fallback:
+            route = _only_fallback(route)
         if last_frame and not image:
             raise ToolFailure("last_frame needs image too: the clip goes from the first frame to the last.")
         if refs and (image or last_frame):
@@ -675,6 +706,34 @@ class MediaService:
         return self._video_plan(
             GENERATE_VIDEO, caller, route, prompt, start, arguments, {k: v.data for k, v in inputs.items()}
         )
+
+    async def retry_refused(self, caller: Caller, job: Job) -> Plan:
+        """The request of a job that a model refused for its content policy, once more, for the fallback model
+        alone. The user asked for that: nothing sends a refused request on by itself."""
+        arguments = dict(job.arguments)
+        if job.state != "failed" or job.error_kind != "refused":
+            raise ToolFailure(
+                f"Job {job.id} was not refused for a content policy, so it cannot be sent to another model.",
+                "conflict",
+            )
+        if RETRY_OF in arguments:
+            raise ToolFailure(f"The other model refused the request too (job {job.id}).", "conflict")
+        make = {
+            "generate_image": self.generate,
+            "edit_image": self.edit,
+            GENERATE_VIDEO: self.generate_video,
+        }.get(job.tool)
+        if make is None:
+            raise ToolFailure("No other model can do this: only the model that made a video changes it.")
+        if not arguments.get("prompt"):
+            raise ToolFailure(f"The request of job {job.id} is no longer kept. Make it again.", "not_found")
+        for name, value in arguments.items():
+            if name in ("image", "mask", INPUT_LAST_FRAME):
+                arguments[name] = _reference_of(value)
+            elif name == REFERENCE_IMAGES:
+                arguments[name] = [_reference_of(ref) for ref in value]
+        plan = await make(caller, **arguments, only_fallback=True)
+        return replace(plan, arguments={**plan.arguments, RETRY_OF: job.id})
 
     async def extend_video(self, caller: Caller, *, video: str, prompt: str) -> Plan:
         return await self._from_video(caller, EXTEND_VIDEO, video, prompt)
@@ -929,7 +988,7 @@ class MediaService:
             held_note = None
             if resumed and resumed.primary_error and resumed.primary_model:
                 held_note = f"fallback after {resumed.primary_model} failed: {resumed.primary_error}"
-            (video, video_id), model, note = await self._run(tool, "Video", route, attempt)
+            (video, video_id), model, note = await self._run(tool, "Video", route, attempt, progress.job_id)
             with progress.keeping():
                 return await self._keep_video(
                     scope, video, model, note or held_note, prompt, progress.job_id, video_id, tool, client
@@ -1132,17 +1191,21 @@ class MediaService:
                 await progress.spent(model, exc.cost)
                 raise
 
-        (image, info), model, note = await self._run(tool, "Image", route, attempt)
+        (image, info), model, note = await self._run(tool, "Image", route, attempt, progress.job_id)
         return ModelResult(image.data, info, model, note, image.cost)
 
     async def _run[T](
-        self, tool: str, kind: str, route: Route, call: Callable[[str], Awaitable[T]]
+        self, tool: str, kind: str, route: Route, call: Callable[[str], Awaitable[T]], job_id: str
     ) -> tuple[T, str, str | None]:
-        """Call the primary model, and the fallback once after a failure: (result, model, note)."""
+        """Call the primary model, and the fallback once after a failure: (result, model, note). A request
+        that the primary model refused for its content policy goes to no other one unless the user says so."""
         started = time.monotonic()
         try:
             result = await call(route.primary)
         except GatewayError as first:
+            if first.refused:
+                self._log(tool, route.primary, "refused", started, first)
+                raise ToolFailure(_refusal(kind, route, first, job_id), "refused") from None
             if route.fallback is None:
                 self._log(tool, route.primary, "failed", started, first)
                 raise ToolFailure(
@@ -1237,6 +1300,20 @@ def _check_prompt(prompt: str) -> str:
     return prompt
 
 
+def _refusal(kind: str, route: Route, error: GatewayError, job_id: str) -> str:
+    """What a call answers when the model refused its request, and what the user can decide."""
+    text = (
+        f"{kind} request refused: {route.primary} refused it for its content policy ({error.reason}). It was "
+        "not sent to another model."
+    )
+    if route.fallback is None:
+        return text + " Tell the user; do not send the same request again."
+    return text + (
+        f" Tell the user, and ask whether to send it to {route.fallback} instead. Only when the user says "
+        f"yes, call retry_with_fallback with job_id {job_id}."
+    )
+
+
 def _gateway_kind(error: GatewayError) -> Kind:
     """The kind of a failed model call: the gateway timed out, refused for its rate limit, or failed."""
     if error.timed_out:
@@ -1269,6 +1346,16 @@ def _reference(ref: str) -> str:
     """An image reference as a job records it: a handle as given, a file URL as its file id."""
     file_id = file_id_from_url(ref)
     return f"file:{file_id}" if file_id else ref[:200]
+
+
+def _reference_of(recorded: str) -> str:
+    """The image reference that a job recorded as `recorded` (see `_reference`)."""
+    if recorded.startswith(UPLOAD_PREFIX):
+        raise ToolFailure(
+            "The request used an uploaded file, which is not kept. Make the request again.", "not_found"
+        )
+    file_id = recorded.removeprefix("file:")
+    return recorded if file_id == recorded else f"/api/v1/files/{file_id}/content"
 
 
 def _arguments(**values: Any) -> dict[str, Any]:

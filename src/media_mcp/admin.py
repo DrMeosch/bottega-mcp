@@ -299,7 +299,7 @@ class AdminPages(ResultPages):
             return ""
         return self._studio.actions_for(viewer.root, row)
 
-    async def _checked_post(self, request: Request) -> AdminViewer | Response:
+    async def checked_post(self, request: Request) -> AdminViewer | Response:
         """The admin of a post that is not cross-site and carries the session's form token; else the
         refusal."""
         refused = await self.refused_post(request)
@@ -409,7 +409,7 @@ class AdminPages(ResultPages):
         return response
 
     async def sign_out(self, request: Request) -> Response:
-        viewer = await self._checked_post(request)
+        viewer = await self.checked_post(request)
         if isinstance(viewer, Response):
             return viewer
         if viewer.session is None:
@@ -614,7 +614,7 @@ class AdminPages(ResultPages):
         return _page(_document(f"Job {job.id}", body))
 
     async def cancel_job(self, request: Request) -> Response:
-        viewer = await self._checked_post(request)
+        viewer = await self.checked_post(request)
         if isinstance(viewer, Response):
             return viewer
         job_id = request.path_params["job_id"]
@@ -655,7 +655,7 @@ class AdminPages(ResultPages):
         return _page(_document(f"Delete {job.id}", body))
 
     async def delete_job(self, request: Request) -> Response:
-        viewer = await self._checked_post(request)
+        viewer = await self.checked_post(request)
         if isinstance(viewer, Response):
             return viewer
         job_id = request.path_params["job_id"]

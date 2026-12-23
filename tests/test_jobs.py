@@ -810,7 +810,7 @@ async def test_a_refused_record_holds_up_neither_heartbeats_nor_other_records(da
 
 
 def test_a_fallback_note_with_a_nul_does_not_keep_the_job_running(started, alice, monkeypatch):
-    def failure(model: str, status: int) -> JSONResponse:
+    def failure(model: str, status: int, code: str | None = None) -> JSONResponse:
         return JSONResponse({"error": {"message": "bad \0 thing"}}, status_code=status)
 
     monkeypatch.setattr(stubs, "_failure", failure)

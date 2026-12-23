@@ -64,5 +64,6 @@ Edited image img_8d01e47a2c with model-b (fallback after model-a failed: HTTP 40
 
 Errors are tool errors with a message.
 
+- "... request refused: ... for its content policy" means that nothing was made and that the request went to no other model. Tell the user which model refused it. When the error names another model, ask whether to send the request there, and call `retry_with_fallback` with the job id from the error only after the user said yes. Never decide that for the user, and do not send the same request again.
 - "Image request failed: ..." names the model that failed and why, and the fallback's reason when there is one. Tell the user in a sentence; call again at most once, and only when the reason looks temporary (a timeout, HTTP 5xx). Do not loop.
 - An input error (an unknown or expired handle, no earlier image for `last`, a file that is not an image, an `aspect` not in the list, too many input images) says what is wrong: fix that argument and call again once, or ask the user for the image.

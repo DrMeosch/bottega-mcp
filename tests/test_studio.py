@@ -673,6 +673,32 @@ def test_a_failed_jobs_page_shows_the_error(started, signed_in):
     assert signed_in.get(STUDIO + "jobs/not-a-job").status_code == 404
 
 
+def test_the_admin_sends_a_refused_request_to_the_other_model_with_a_button(started, signed_in, alice):
+    refusal = Behaviour(mode="http", status=400, code="content_policy_violation")
+    started.gateway.behaviours[started.settings.default_model] = refusal
+    job_id = job_of(send(signed_in, "generate_image", {"prompt": "a kite"}))
+    page = finished(signed_in, job_id)
+    action, token = form_of(page, "/retry")
+    assert action == f"{job_id}/retry"
+    path = STUDIO + f"jobs/{job_id}/retry"
+    assert signed_in.post(path, {"form": token}, site="cross-site").status_code == 403
+    assert signed_in.post(path, {"form": "wrong"}).status_code == 403
+    assert len(started.gateway.requests) == 1
+    again = job_of(signed_in.submit(page, "/retry"))
+    assert job_row(started, again)["user_id"] == job_row(started, job_id)["user_id"]
+    finished(signed_in, again)
+    assert job_row(started, again)["state"] == "succeeded"
+    assert [call["model"] for call in started.gateway.requests] == [
+        started.settings.default_model,
+        started.settings.fallback_model,
+    ]
+    # Not for a user's request: that is the user's to decide.
+    refused = alice.call("generate_image", prompt="x")
+    [theirs] = re.findall(r"job_[A-Za-z0-9_-]{22}", refused.text)
+    assert "/retry" not in signed_in.get(STUDIO + f"jobs/{theirs}").text
+    assert signed_in.post(STUDIO + f"jobs/{theirs}/retry", {"form": token}).status_code == 404
+
+
 # --- headers and the script ----------------------------------------------------------------------------
 
 

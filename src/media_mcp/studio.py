@@ -60,13 +60,14 @@ from .gallery import (
     _unavailable,
     page_of,
 )
-from .jobs import ID_PATTERN
+from .jobs import ID_PATTERN, Job
 from .openwebui import User
 from .service import (
     EXTEND_VIDEO,
     HANDLE,
     MAX_PROMPT_CHARS,
     REMIX_VIDEO,
+    RETRY_OF,
     UPLOAD_PREFIX,
     VIDEO_HANDLE,
     Caller,
@@ -206,6 +207,8 @@ PICK_LISTS = {
     REMIX_VIDEO: ("video",),
 }
 SHOW_FIELD = "show"
+# The tool that sends a refused request to the fallback model.
+RETRY_TOOL = "retry_with_fallback"
 PAGE_FIELD = "{}_page"
 # The file fields that take one file each, and the argument (and upload name) of each.
 MASK_FILE = "mask_file"
@@ -293,6 +296,7 @@ class Studio:
             Route(STUDIO_PATH + "/jobs/{job_id}", self.job, methods=["GET"]),
             # The admin's own cancel: it leads back to the job's page, here the studio's.
             Route(STUDIO_PATH + "/jobs/{job_id}/cancel", self._admin.cancel_job, methods=["POST"]),
+            Route(STUDIO_PATH + "/jobs/{job_id}/retry", self.retry, methods=["POST"]),
             Route(STUDIO_PATH + "/{tool}", self.form, methods=["GET"]),
             Route(STUDIO_PATH + "/{tool}", self.submit, methods=["POST"]),
         ]
@@ -500,7 +504,8 @@ class Studio:
         elif job.state == "failed":
             parts.append(f'<p class="alert" role="alert">{_e(job.error or "The request failed.")}</p>')
             parts.append(
-                f'<div class="actions"><a class="button primary" href="../{_e(job.tool)}">Try again</a></div>'
+                f'<div class="actions"><a class="button primary" href="../{_e(job.tool)}">Try again</a>'
+                f"{self._retry_form(viewer, job)}</div>"
             )
         elif job.state == "cancelled":
             parts.append('<p class="hint">The request was cancelled.</p>')
@@ -519,6 +524,35 @@ class Studio:
             + "</main>"
         )
         return _studio_page(f"{title} - media-mcp studio", body, refresh=refresh)
+
+    def _retry_form(self, viewer: AdminViewer, job: Job) -> str:
+        """For a request of the admin that a model refused for its content policy: the button that sends it to
+        the other model, which only the admin decides."""
+        offered = self._registry.get(RETRY_TOOL) is not None and RETRY_OF not in job.arguments
+        if job.error_kind != "refused" or job.user_id != viewer.user_id or not offered:
+            return ""
+        return (
+            f'<form method="post" action="{job.id}/retry">{self._admin.form_field(viewer, "")}'
+            '<button type="submit">Send to the other model</button></form>'
+        )
+
+    async def retry(self, request: Request) -> Response:
+        viewer = await self._admin.checked_post(request)
+        if isinstance(viewer, Response):
+            return viewer
+        job_id = request.path_params["job_id"]
+        tool = self._registry.get(RETRY_TOOL)
+        if tool is None or not ID_PATTERN.fullmatch(job_id):
+            return _job_not_found()
+        caller = Caller(user=User(viewer.user_id, "admin"), client=STUDIO_CLIENT, any_result=True)
+        try:
+            answer = await self._registry.call(
+                tool, caller, {"job_id": job_id, "background": True}, STUDIO_CLIENT
+            )
+        except ToolError as exc:
+            return _notice(STATUS[kind_of(exc)], "Not sent to the other model", str(exc))
+        new_id = (answer.job or {}).get("job_id")
+        return _redirect(f"../{new_id}")
 
     async def script(self, request: Request) -> Response:
         viewer = await self._viewer(request)

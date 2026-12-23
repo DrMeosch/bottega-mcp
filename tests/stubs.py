@@ -238,6 +238,8 @@ class Behaviour:
 
     mode: str = "ok"
     status: int = 500
+    # The code of the error of a failed request or video job (None: no code, or the stub's own for a job).
+    code: str | None = None
     size: tuple[int, int] | None = None
     as_url: bool = False
     noise: bool = False
@@ -521,7 +523,7 @@ class GatewayStub:
     def _start(self, model: str) -> Response:
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return _failure(model, behaviour.status)
+            return _failure(model, behaviour.status, behaviour.code)
         # Opaque ids with characters that must be escaped in a path, like LiteLLM's base64 ids.
         video_id = f"video_{uuid.uuid4().hex}+{len(self.jobs)}=="
         self.jobs[video_id] = VideoJob(model, behaviour)
@@ -541,7 +543,7 @@ class GatewayStub:
 
     def _video_object(self, video_id: str) -> dict[str, object]:
         job = self.jobs[video_id]
-        error = {"code": "stub_failed", "message": f"stub failure for {job.model}"}
+        error = {"code": job.behaviour.code or "stub_failed", "message": f"stub failure for {job.model}"}
         return {
             "id": video_id,
             "object": "video",
@@ -560,7 +562,7 @@ class GatewayStub:
         model = str(record["model"])
         behaviour = self.behaviours.get(model, Behaviour())
         if behaviour.mode == "http":
-            return _failure(model, behaviour.status)
+            return _failure(model, behaviour.status, behaviour.code)
         if behaviour.mode == "empty":
             return JSONResponse({"created": 0, "data": []}, headers=_cost_header(behaviour))
         if behaviour.mode == "garbage":
@@ -599,8 +601,9 @@ def _cost_header(behaviour: Behaviour) -> dict[str, str]:
     return {} if behaviour.cost is None else {"x-litellm-response-cost": behaviour.cost}
 
 
-def _failure(model: str, status: int) -> Response:
-    return JSONResponse({"error": {"message": f"stub failure for {model}"}}, status_code=status)
+def _failure(model: str, status: int, code: str | None = None) -> Response:
+    error = {"message": f"stub failure for {model}", **({"code": code} if code else {})}
+    return JSONResponse({"error": error}, status_code=status)
 
 
 def _parse_size(value: object) -> tuple[int, int] | None:

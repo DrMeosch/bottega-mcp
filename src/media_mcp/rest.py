@@ -85,6 +85,7 @@ STATUS_TEXT = {
     404: "No such tool, job, or image (handle)",
     409: "The call conflicts with the server's state: a pin would take pins over their limit",
     413: "An input is too large",
+    422: "The model refused the request for its content policy; retry_with_fallback sends it to another one",
     429: "The user has too many jobs running, or the gateway refused the call for its rate limit",
     500: "An unexpected error",
     502: "The gateway, or Open WebUI, failed",
