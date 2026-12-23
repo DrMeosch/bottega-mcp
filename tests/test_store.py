@@ -1404,3 +1404,23 @@ async def test_a_row_the_database_refuses_does_not_hold_up_the_others(directory,
     assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
     with pytest.raises(DatabaseUnavailable):
         await store.delete("alice", refused.handle, by="alice")
+
+
+async def test_last_goes_back_to_the_one_before_a_deleted_result(directory, db):
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock, ttl=60)
+    first = await put(store, ALICE)
+    clock.now += 30
+    second = await put(store, ALICE)
+    video = await put_video(store, ALICE)
+    other = await put(store, BOB)
+    newest = await put(store, ALICE)
+    assert await store.delete("alice", newest.handle, by="alice")
+    assert store.last(ALICE) == second
+    assert store.last(ALICE, "video") == video
+    assert store.last(BOB) == other
+    # and not to one whose time is up
+    clock.now += 31
+    assert await store.delete("alice", second.handle, by="alice")
+    assert store.last(ALICE) is None
+    assert store.get(ALICE, first.handle) is None

@@ -8,6 +8,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import Any
 
@@ -21,6 +22,7 @@ from media_mcp import db, jobs
 from media_mcp.app import create_app
 from media_mcp.db import UNAVAILABLE, Database, StartupError
 from media_mcp.jobs import JobRunner
+from media_mcp.openwebui import OpenWebUI
 from media_mcp.store import StoreWriteError
 from tests import stubs
 from tests.mcp_client import McpClient, ToolResult
@@ -815,3 +817,23 @@ def test_a_fallback_note_with_a_nul_does_not_keep_the_job_running(started, alice
     started.gateway.behaviours["model-default"] = Behaviour(mode="http", status=500)
     assert not alice.call("generate_image", prompt="a lighthouse").is_error
     assert query(started, "SELECT state FROM job") == [("succeeded",)]
+
+
+def test_a_job_records_the_image_that_last_stood_for_when_the_call_came(started, alice, monkeypatch):
+    first = alice.call("generate_image", prompt="one")
+    fetch = OpenWebUI.fetch_file
+
+    async def slow(self: OpenWebUI, token: str, file_id: str) -> bytes:
+        await anyio.sleep(1)
+        return await fetch(self, token, file_id)
+
+    monkeypatch.setattr(OpenWebUI, "fetch_file", slow)
+    other = connect(started, ALICE_TOKEN, chat_id="chat-1")
+    with ThreadPoolExecutor(1) as pool:
+        file_url = f"/api/v1/files/{ALICE_FILE}/content"
+        editing = pool.submit(alice.call, "edit_image", prompt="x", image="last", reference_images=[file_url])
+        time.sleep(0.3)
+        assert other.call("generate_image", prompt="two").handle != first.handle
+        assert not editing.result().is_error
+    recorded = query(started, "SELECT arguments->>'image' FROM job WHERE tool = 'edit_image'")
+    assert recorded == [(first.handle,)]

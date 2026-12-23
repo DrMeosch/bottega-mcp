@@ -498,8 +498,12 @@ class MediaStore:
 
     def last(self, scope: Scope, kind: Kind = "image") -> StoredMedia | None:
         """The most recent result of this kind in `scope`."""
-        handle = self._last.get((scope, kind))
-        return None if handle is None else self.get(scope, handle)
+        while (handle := self._last.get((scope, kind))) is not None:
+            entry = self.get(scope, handle)
+            if entry is not None:
+                return entry
+            # Its time was up: `get` dropped it, and the one before it is the last now.
+        return None
 
     def get_unscoped(self, handle: str) -> StoredMedia | None:
         """For signed download links, whose signature is the authorization."""
@@ -994,6 +998,10 @@ class MediaStore:
         self._poster_sizes.pop(handle, None)
         if self._last.get((entry.scope, entry.kind)) == handle:
             del self._last[entry.scope, entry.kind]
+            for other in reversed(self._entries.values()):
+                if (other.scope, other.kind) == (entry.scope, entry.kind):
+                    self._last[entry.scope, entry.kind] = other.handle
+                    break
         self._poster_failed.discard(handle)
         self._remove(handle)
 

@@ -483,11 +483,10 @@ class MediaService:
             raise ToolFailure(f"aspect must be one of {', '.join(ASPECT_SIZES)}")
         refs = reference_images or []
         self._check_count(len(refs))
+        refs = [self._named(caller, ref) for ref in refs]
         references = await self._load_all(caller, [(ref, "reference_images") for ref in refs])
         route = route_for(self._settings, quality=quality, masked=False)
-        arguments = self._arguments(
-            caller, prompt=prompt, aspect=aspect, quality=quality, reference_images=refs
-        )
+        arguments = _arguments(prompt=prompt, aspect=aspect, quality=quality, reference_images=refs)
         user_id = caller.user_id
 
         async def work(progress: Progress) -> Done:
@@ -525,6 +524,9 @@ class MediaService:
         refs = reference_images or []
         self._check_count(1 + len(refs))
         route = route_for(self._settings, quality=None, masked=bool(mask))
+        image = self._named(caller, image)
+        refs = [self._named(caller, ref) for ref in refs]
+        mask = self._named(caller, mask) if mask else None
         loaded = await self._load_all(
             caller,
             [
@@ -545,7 +547,7 @@ class MediaService:
                 )
             except images.InvalidImageError as exc:
                 raise ToolFailure(f"mask: {exc}") from None
-        arguments = self._arguments(caller, prompt=prompt, image=image, reference_images=refs, mask=mask)
+        arguments = _arguments(prompt=prompt, image=image, reference_images=refs, mask=mask)
         user_id = caller.user_id
 
         async def work(progress: Progress) -> Done:
@@ -592,6 +594,9 @@ class MediaService:
         limit = self._settings.video_max_reference_images
         if len(refs) > limit:
             raise ToolFailure(f"Too many reference_images: at most {limit} per video.")
+        image = self._named(caller, image) if image else None
+        last_frame = self._named(caller, last_frame) if last_frame else None
+        refs = [self._named(caller, ref) for ref in refs]
         named = [
             *([(INPUT_IMAGE, image, "image")] if image else []),
             *([(INPUT_LAST_FRAME, last_frame, "last_frame")] if last_frame else []),
@@ -601,8 +606,7 @@ class MediaService:
         for role, ref, what in named:
             data = await self._load(caller, ref, what)
             inputs[role] = await _video_frame(data, what)
-        arguments = self._arguments(
-            caller,
+        arguments = _arguments(
             prompt=prompt,
             image=image,
             last_frame=last_frame,
@@ -643,7 +647,7 @@ class MediaService:
         prompt = _check_prompt(prompt)
         source, video_id = await self._load_video(caller, video, tool)
         route = source_route(self._settings, tool, source)
-        arguments = self._arguments(caller, video=source.handle, prompt=prompt)
+        arguments = _arguments(video=source.handle, prompt=prompt)
         user_id = caller.user_id
         call = self._gateway.extend_video if tool == EXTEND_VIDEO else self._gateway.remix_video
 
@@ -982,25 +986,26 @@ class MediaService:
         if count > self._settings.max_input_images:
             raise ToolFailure(f"Too many input images: at most {self._settings.max_input_images} per call.")
 
-    def _arguments(self, caller: Caller, **values: Any) -> dict[str, Any]:
-        last = self._store.last(caller.scope)
-        return _arguments(None if last is None else last.handle, **values)
+    def _named(self, caller: Caller, ref: str) -> str:
+        """An image reference, with `last` replaced by the handle it stands for now, so that the image that is
+        loaded, sent and recorded is the same one, whatever ends meanwhile."""
+        ref = (ref or "").strip()
+        if ref != "last":
+            return ref
+        stored = self._store.last(caller.scope)
+        if stored is None:
+            raise ToolFailure(
+                "There is no earlier image from this server in this chat (or it has expired). "
+                "Use an image handle or the file URL of an image in the chat.",
+                "not_found",
+            )
+        return stored.handle
 
     async def _load_all(self, caller: Caller, refs: list[tuple[str, str]]) -> list[bytes]:
-        """Load (reference, parameter name) pairs in order."""
+        """Load (reference, parameter name) pairs in order. `last` was replaced before (`_named`)."""
         return [await self._load(caller, ref, what) for ref, what in refs]
 
     async def _load(self, caller: Caller, ref: str, what: str) -> bytes:
-        ref = (ref or "").strip()
-        if ref == "last":
-            stored = self._store.last(caller.scope)
-            if stored is None:
-                raise ToolFailure(
-                    "There is no earlier image from this server in this chat (or it has expired). "
-                    "Use an image handle or the file URL of an image in the chat.",
-                    "not_found",
-                )
-            return await self._read(stored)
         if VIDEO_HANDLE.match(ref):
             raise ToolFailure(f"{what}: {ref} is a video. Only images can be used here.")
         if HANDLE.match(ref):
@@ -1206,28 +1211,22 @@ def _expired(handle: str) -> list[ContentBlock]:
     ]
 
 
-def _reference(ref: str | None, last: str | None) -> str | None:
-    """An image reference as a job records it: a handle as given, `last` as the handle it stood for, a file
-    URL as its file id."""
-    if ref is None:
-        return None
-    ref = ref.strip()
-    if ref == "last":
-        return last or ref
+def _reference(ref: str) -> str:
+    """An image reference as a job records it: a handle as given, a file URL as its file id."""
     file_id = file_id_from_url(ref)
     return f"file:{file_id}" if file_id else ref[:200]
 
 
-def _arguments(last: str | None, **values: Any) -> dict[str, Any]:
+def _arguments(**values: Any) -> dict[str, Any]:
     """A tool call's arguments as its job records them: no image bytes and no tokens."""
     arguments: dict[str, Any] = {}
     for name, value in values.items():
         if value is None or value == []:
             continue
         if name in ("image", "mask", "last_frame"):
-            value = _reference(value, last)
+            value = _reference(value)
         elif name == "reference_images":
-            value = [_reference(ref, last) for ref in value]
+            value = [_reference(ref) for ref in value]
         arguments[name] = value
     return arguments
 
