@@ -1088,11 +1088,21 @@ def _check_prompt(prompt: str) -> str:
     return prompt
 
 
+# Ends what a refusal says happened; what follows it tells the chat model what to do.
+NOT_SENT_ON = " It was not sent to another model."
+
+
+def refusal_for_a_person(error: str) -> str:
+    """The error of a refused job without the instructions for the chat model."""
+    happened, end, _ = error.rpartition(NOT_SENT_ON)
+    return happened + end if end else error
+
+
 def _refusal(kind: str, route: Route, error: GatewayError, job_id: str) -> str:
     """What a call answers when the model refused its request, and what the user can decide."""
     text = (
-        f"{kind} request refused: {route.primary} refused it for its content policy ({error.reason}). It was "
-        "not sent to another model."
+        f"{kind} request refused: {route.primary} refused it for its content policy ({error.reason})."
+        f"{NOT_SENT_ON}"
     )
     if route.fallback is None:
         return text + " Tell the user; do not send the same request again."

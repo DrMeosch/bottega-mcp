@@ -303,6 +303,8 @@ class MediaStore:
         self._poster_sizes: dict[str, int] = {}
         # The results whose row the database refused: logged in full once.
         self._refused: set[str] = set()
+        # Records refused at the start, which have no row to index them: handle -> when their content goes.
+        self._held: dict[str, float] = {}
         self._flush_lock = anyio.Lock()
         # Videos whose poster could not be made: logged once, not tried again until a restart.
         self._poster_failed: set[str] = set()
@@ -931,6 +933,11 @@ class MediaStore:
         for handle, entry in list(self._entries.items()):
             if entry.expires_at <= now and not entry.pinned:
                 self._drop(handle, "retention")
+        for handle, expires_at in list(self._held.items()):
+            if expires_at <= now:
+                # The record stays: its row is written once the database takes it.
+                del self._held[handle]
+                self._remove(handle)
 
     async def flush(self) -> bool:
         """Write the rows that wait for the database; False when it is away. A row the database refuses keeps
@@ -1140,10 +1147,14 @@ class MediaStore:
                 ", ".join(missing[:MISSING_LOGGED]),
                 ", ..." if len(missing) > MISSING_LOGGED else "",
             )
+        # A row the database does have rules its content (pins, expiry), whatever became of the record.
+        for handle in live:
+            self._held.pop(handle, None)
+        self._expire_now()
         # Content that no live row names: an orphan, or the leftover of an expired result.
         for name in names:
             owner = name.removesuffix(POSTER_SUFFIX)
-            if _HANDLE.fullmatch(owner) and owner not in {*live, *self._unrecorded, *self._refused}:
+            if _HANDLE.fullmatch(owner) and owner not in {*live, *self._unrecorded, *self._held}:
                 self._remove(name)
         # A byte limit lowered since the results were made applies to them too (pins stay).
         while self._max_bytes and self._bytes > self._max_bytes:
@@ -1181,7 +1192,7 @@ class MediaStore:
     async def _import_records(self, names: set[str], now: float) -> None:
         """Insert the row of every record file that has none: results made before the database existed, and
         results whose rows the database did not take. The record file is removed once its row is written; one
-        the database refuses stays, with its content, for the next start."""
+        the database refuses stays for the next start, its content until the result's time is up."""
         records: list[tuple[int, StoredMedia, Provenance]] = []
         for name in names:
             if not name.endswith(META_SUFFIX) or not _HANDLE.fullmatch(
@@ -1196,15 +1207,17 @@ class MediaStore:
         imported = 0
         for _, entry, provenance in sorted(records, key=lambda item: (item[0], item[1].created_at)):
             missing = not _complete(entry)
-            expired = min(entry.expires_at, entry.created_at + self._ttl) <= now
+            expires_at = min(entry.expires_at, entry.created_at + self._ttl)
+            expired = expires_at <= now
             try:
                 await self._insert(entry, provenance)
             except psycopg.Error as exc:
                 self._refuse(entry.handle, exc)
+                self._held[entry.handle] = expires_at
                 continue
             if missing or expired:
                 self._remove(entry.handle)
-                self._marks[entry.handle] = ("missing" if missing else "retention", now)
+                self._marks[entry.handle] = ("retention" if expired else "missing", now)
             self._remove(entry.handle + META_SUFFIX)
             imported += 1
         if imported:

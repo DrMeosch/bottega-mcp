@@ -58,7 +58,15 @@ from .pages import (
     unavailable_page,
 )
 from .routing import EXTEND_VIDEO, REMIX_VIDEO, capability_models
-from .service import HANDLE, MAX_PROMPT_CHARS, UPLOAD_PREFIX, VIDEO_HANDLE, Caller, retry_arguments
+from .service import (
+    HANDLE,
+    MAX_PROMPT_CHARS,
+    UPLOAD_PREFIX,
+    VIDEO_HANDLE,
+    Caller,
+    refusal_for_a_person,
+    retry_arguments,
+)
 from .store import ResultRow
 from .tools import Registry, Tool
 from .uploads import Form, FormLimits, UploadRefused, read_form
@@ -487,7 +495,10 @@ class Studio:
                 "</form></div>"
             )
         elif job.state == "failed":
-            parts.append(f'<p class="alert" role="alert">{esc(job.error or "The request failed.")}</p>')
+            error = job.error or "The request failed."
+            if job.error_kind == "refused":
+                error = refusal_for_a_person(error)
+            parts.append(f'<p class="alert" role="alert">{esc(error)}</p>')
             parts.append(
                 f'<div class="actions"><a class="button primary" href="../{esc(job.tool)}">Try again</a>'
                 f"{self._retry_form(viewer, job)}</div>"
