@@ -85,7 +85,7 @@ STATUS_TEXT = {
     404: "No such tool, job, or image (handle)",
     409: "The call conflicts with the server's state: a pin would take pins over their limit",
     413: "An input is too large",
-    429: "The gateway refused the call for its rate limit",
+    429: "The user has too many jobs running, or the gateway refused the call for its rate limit",
     500: "An unexpected error",
     502: "The gateway, or Open WebUI, failed",
     503: "The database is not available right now",

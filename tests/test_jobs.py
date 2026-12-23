@@ -851,3 +851,58 @@ def test_the_cost_of_a_video_is_kept_across_a_restart(started, alice):
     )
     assert "Cost reported by the gateway: 1.25." in checked.text
     assert query(started, "SELECT cost FROM result") == [(Decimal("1.25"),)]
+
+
+# --- how many jobs a user may run ---------------------------------------------------------------------------
+
+
+def test_a_user_runs_only_so_many_jobs_at_once(stack):
+    started = stack.start(public_url=PUBLIC_URL, max_running_jobs_per_user=2)
+    started.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
+    alice, bob = connect(started, ALICE_TOKEN), connect(started, BOB_TOKEN)
+    clients = [connect(started, ALICE_TOKEN) for _ in range(5)]
+    with ThreadPoolExecutor(5) as pool:
+        calls = [
+            pool.submit(client.call, "generate_video", prompt="x", background=True) for client in clients
+        ]
+        answers = [call.result() for call in calls]
+    running = [job_of(answer) for answer in answers if not answer.is_error]
+    assert len(running) == 2
+    refused = [error_of(answer) for answer in answers if answer.is_error]
+    assert len(refused) == 3
+    assert all(text.startswith("You already have 2 jobs running") for text in refused)
+    eventually(lambda: len(started.gateway.video_calls("create")) == 2)
+    # an image counts too, and another user is not affected
+    assert alice.call("generate_image", prompt="x").is_error
+    assert not bob.call("generate_image", prompt="x").is_error
+    # a place is free again after a cancel
+    alice.call("cancel_job", job_id=running[0])
+    assert not alice.call("generate_image", prompt="x").is_error
+
+
+@pytest.mark.parametrize(
+    ("arguments", "behaviour"),
+    [
+        ({"prompt": ""}, Behaviour()),
+        ({"prompt": "x", "reference_images": ["img_0000000000"]}, Behaviour()),
+        ({"prompt": "x"}, Behaviour(mode="empty")),
+        ({"prompt": "x"}, Behaviour()),
+    ],
+    ids=["refused", "missing-input", "failed", "succeeded"],
+)
+def test_a_call_that_ends_in_any_way_gives_its_place_back(stack, arguments, behaviour):
+    started = stack.start(max_running_jobs_per_user=1, fallback_model=None)
+    alice = connect(started, ALICE_TOKEN)
+    started.gateway.behaviours["model-default"] = behaviour
+    for _ in range(3):
+        alice.call("generate_image", **arguments)
+    started.gateway.behaviours.clear()
+    assert not alice.call("generate_image", prompt="x").is_error
+
+
+def test_no_limit_when_it_is_zero(stack):
+    started = stack.start(public_url=PUBLIC_URL, max_running_jobs_per_user=0)
+    started.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
+    alice = connect(started, ALICE_TOKEN)
+    for _ in range(12):
+        job_of(alice.call("generate_video", prompt="x", background=True))

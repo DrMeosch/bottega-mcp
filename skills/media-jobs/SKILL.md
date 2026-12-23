@@ -21,6 +21,8 @@ Started job job_3vQk9xYb2LmNpR7tWcZd1A (generate_video) in the background. Call 
 - A call that ended without any answer (a connection error or a timeout, for example while the server restarted) usually still runs as a job. Call `list_jobs` with `state` set to `running`, then `check_job` with its id, instead of starting the same request again.
 - Use `background` set to true when the user wants to go on chatting while a video is made, or asks for several things at once. Otherwise leave it out.
 
+- "You already have ... jobs running" means that this call was not started. Tell the user, and offer to wait for one of the running jobs (`list_jobs` with `state` set to `running`) or to cancel one. Do not send the call again until one has ended.
+
 ## Stopping a job
 
 `cancel_job` stops a job that is still running, only when the user asks to stop it. A video the model had already started may still be billed; the answer says so, and then tell the user.

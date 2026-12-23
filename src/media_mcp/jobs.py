@@ -19,6 +19,7 @@ admin client token on REST) reaches every user's jobs.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import logging
 import re
@@ -86,6 +87,16 @@ class JobFailed(Exception):
     def __init__(self, message: str, kind: Kind = "internal") -> None:
         super().__init__(message)
         self.kind: Kind = kind
+
+
+class TooManyJobs(Exception):
+    """The user has as many jobs running as one user may. The message is safe to show."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(
+            f"You already have {limit} job{'' if limit == 1 else 's'} running, as many as one user may. Wait "
+            "for one to end (check_job) or cancel one (cancel_job)."
+        )
 
 
 @dataclass(frozen=True)
@@ -257,12 +268,21 @@ class InputFiles(Protocol):
 
 class JobRunner:
     def __init__(
-        self, db: Database, *, clock: Callable[[], float] = time.time, files: InputFiles | None = None
+        self,
+        db: Database,
+        *,
+        clock: Callable[[], float] = time.time,
+        files: InputFiles | None = None,
+        max_per_user: int = 0,
     ) -> None:
+        """`max_per_user` is how many jobs one user may have running at once (0: no limit)."""
         self._db = db
         self._files = files
         self._clock = clock
         self._active: dict[str, _Active] = {}
+        self._max_per_user = max_per_user
+        # The places users hold: a job's from before its inputs are read until it ends.
+        self._places: collections.Counter[str] = collections.Counter()
         # Outcomes and gateway ids not written yet (the database was away).
         self._outcomes: dict[str, Outcome] = {}
         self._gateway: dict[str, GatewayStart] = {}
@@ -307,6 +327,19 @@ class JobRunner:
             logger.warning("%d jobs were stopped by the shutdown before they ended", len(left))
 
     # --- starting and waiting --------------------------------------------------------------------------
+
+    def reserve(self, user_id: str) -> None:
+        """Take a place for a new job of the user, before anything is loaded or paid for. TooManyJobs when the
+        user has none left. The caller passes it on with `launch(..., reserved=True)` or gives it back with
+        `release`."""
+        if self._max_per_user and self._places[user_id] >= self._max_per_user:
+            raise TooManyJobs(self._max_per_user)
+        self._places[user_id] += 1
+
+    def release(self, user_id: str) -> None:
+        self._places[user_id] -= 1
+        if self._places[user_id] <= 0:
+            del self._places[user_id]
 
     async def create(
         self,
@@ -390,10 +423,21 @@ class JobRunner:
             if path.name.split(".", 1)[0] not in kept:
                 path.unlink(missing_ok=True)
 
-    def launch(self, job_id: str, user_id: str, work: Work, *, gateway: GatewayStart | None = None) -> None:
-        """Run `work` as the job `job_id`, in the runner's task group (not the caller's)."""
+    def launch(
+        self,
+        job_id: str,
+        user_id: str,
+        work: Work,
+        *,
+        gateway: GatewayStart | None = None,
+        reserved: bool = False,
+    ) -> None:
+        """Run `work` as the job `job_id`, in the runner's task group (not the caller's). It gives the user's
+        place back when it ends; without a `reserved` one (a resumed job) it takes one, over the limit too."""
         if self._tasks is None or self._stopping:
             raise RuntimeError("the job runner is not running")
+        if not reserved:
+            self._places[user_id] += 1
         active = _Active(job_id, user_id, gateway=gateway)
         self._active[job_id] = active
         self._tasks.start_soon(self._run, active, work, name=f"job {job_id[:12]}")
@@ -421,6 +465,7 @@ class JobRunner:
                     await self._finish(active.job_id, outcome)
         finally:
             self._active.pop(active.job_id, None)
+            self.release(active.user_id)
             active.ended.set()
 
     async def wait(self, job_id: str, seconds: float) -> Outcome | None:

@@ -570,7 +570,7 @@ curl -sS http://media-mcp:8000/api/v1/tools/list_results \
 - Errors answer `{"error": <the text MCP answers>}` with a status: `400` invalid arguments or a request
   the tool refuses, `401` no valid client token or an invalid `X-OpenWebUI-User-Jwt`, `403` a call that
   acts for no user, or names another user's items without an admin token, `404` an unknown tool, job or
-  handle, `413` an input too large, `429` the gateway's rate limit, `500` an unexpected error, `502` the
+  handle, `413` an input too large, `429` too many running jobs of the user or the gateway's rate limit, `500` an unexpected error, `502` the
   gateway (or Open WebUI) failed, `503` the database is not available, `504` the gateway timed out, `507`
   the result could not be stored.
 - A long call is answered when it ends, like over MCP: pass `"background": true` to get a job id at once,
@@ -789,6 +789,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
 | `MEDIA_MCP_DATABASE_URL` | required | PostgreSQL URL, `postgresql://<role>:<password>@<host>:5432/<database>` (see "Database"). Keep it in your secret store. |
 | `MEDIA_MCP_JOB_WAIT_SECONDS` | twice the longer of the video and gateway timeouts, plus 60 | How long a call waits for its job before it answers with the job id (see "Jobs"). `0` answers every call with a job id. |
+| `MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER` | `10` | How many jobs one user may have running at once, the admin's studio included. A call over it is refused before it loads or pays for anything. `0` means no limit. |
 | `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` | `8` | At shutdown, how long calls that cannot be resumed may still run. Keep it below the container's stop grace period. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |

@@ -88,7 +88,7 @@ def create_app(settings: Settings) -> Starlette:
         pin_max_bytes=settings.pin_max_bytes,
         headroom_bytes=settings.largest_result_bytes,
     )
-    runner = JobRunner(db, files=store)
+    runner = JobRunner(db, files=store, max_per_user=settings.max_running_jobs_per_user)
     openwebui_client = httpx2.AsyncClient(
         base_url=settings.openwebui_url, timeout=settings.openwebui_timeout, follow_redirects=False
     )

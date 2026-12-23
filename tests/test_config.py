@@ -129,6 +129,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_LOG_LEVEL": "debug",
         "MEDIA_MCP_JOB_WAIT_SECONDS": "45",
         "MEDIA_MCP_SHUTDOWN_GRACE_SECONDS": "3",
+        "MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER": "4",
         "MEDIA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
         "MEDIA_MCP_USER_TOKENS": "alice-laptop:dummy-personal-token-01:user-alice",
         "MEDIA_MCP_ADMIN_TOKENS": "ops:dummy-admin-token-000001",
@@ -138,6 +139,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.database_url == MINIMAL["MEDIA_MCP_DATABASE_URL"]
     assert settings.job_wait == 45
     assert settings.shutdown_grace_seconds == 3
+    assert settings.max_running_jobs_per_user == 4
     assert settings.gateway_timeout == 30
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")

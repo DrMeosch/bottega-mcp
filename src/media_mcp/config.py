@@ -93,6 +93,8 @@ class Settings:
     # At shutdown, calls in flight that cannot be resumed get this long to end (keep it below the
     # container's stop grace period); videos the gateway already runs are resumed at the next start.
     shutdown_grace_seconds: float = 8.0
+    # How many jobs one user may have running at once (0: no limit)
+    max_running_jobs_per_user: int = 10
 
     # Result store: one file per result in store_dir, with an optional size cap and free-space reserve
     store_dir: str = field(default_factory=default_store_dir)
@@ -195,6 +197,7 @@ class Settings:
             database_url=reader.database_url("DATABASE_URL"),
             job_wait_seconds=reader.optional_number("JOB_WAIT_SECONDS", minimum=0),
             shutdown_grace_seconds=reader.number("SHUTDOWN_GRACE_SECONDS", 8.0, minimum=0),
+            max_running_jobs_per_user=int(reader.number("MAX_RUNNING_JOBS_PER_USER", 10, minimum=0)),
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 0, minimum=0),

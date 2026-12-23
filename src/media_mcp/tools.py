@@ -28,7 +28,7 @@ from pydantic.json_schema import SkipJsonSchema
 from .config import Settings
 from .db import DatabaseUnavailable
 from .errors import ToolFailure, kind_named, kind_of
-from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, iso
+from .jobs import ID_PATTERN, Done, Job, JobRunner, Outcome, TooManyJobs, iso
 from .metrics import Metrics
 from .openwebui import USER_ID
 from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
@@ -503,19 +503,29 @@ def build_registry(
     async def run(caller: Caller, planning: Callable[[], Awaitable[Plan]], background: bool) -> Answer:
         """Run a checked tool call as a job, and answer with its result or, when it takes long, its id."""
         user_id = caller.user_id  # a call that acts for no user is refused before anything else
-        plan = await planning()
-        job_id = await _database(
-            runner.create(
-                user_id=user_id,
-                chat_id=caller.chat_id,
-                tool=plan.tool,
-                arguments=plan.arguments,
-                inputs=plan.inputs,
-                caller=caller.client,
+        try:
+            runner.reserve(user_id)
+        except TooManyJobs as exc:
+            raise ToolFailure(str(exc), "rate_limited") from None
+        launched = False
+        try:
+            plan = await planning()
+            job_id = await _database(
+                runner.create(
+                    user_id=user_id,
+                    chat_id=caller.chat_id,
+                    tool=plan.tool,
+                    arguments=plan.arguments,
+                    inputs=plan.inputs,
+                    caller=caller.client,
+                )
             )
-        )
-        # The job is the runner's: a client that goes away stops waiting for it, not the job.
-        runner.launch(job_id, user_id, plan.work)
+            # The job is the runner's: a client that goes away stops waiting for it, not the job.
+            runner.launch(job_id, user_id, plan.work, reserved=True)
+            launched = True
+        finally:
+            if not launched:
+                runner.release(user_id)
         running = {"job_id": job_id, "tool": plan.tool, "state": "running"}
         if background:
             return _text_answer(
