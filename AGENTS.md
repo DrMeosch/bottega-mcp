@@ -71,7 +71,8 @@ nothing.
 - Write the failing test first, and see it fail for the right reason.
 - Every warning is an error. An HTTP client that is not closed fails the run, often in the test after it: use
   `stack.client()`, or close it.
-- Wait for a state (`eventually(...)`), not for a time.
+- Wait for a state (`eventually(...)`), not for a time. A job's end is answered before its row is written: read the
+  row with `ended_row(...)`.
 
 ## Pull requests
 

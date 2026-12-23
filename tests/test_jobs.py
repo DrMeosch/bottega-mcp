@@ -98,6 +98,15 @@ def eventually[T](check: Callable[[], T], seconds: float = 15) -> T:
         time.sleep(0.05)
 
 
+def ended_row(stack, job_id: str, seconds: float = 20.0) -> dict[str, Any]:
+    """The job's row once it says that the job ended: the server answers with the end before it is written."""
+    deadline = time.monotonic() + seconds
+    while (row := job_row(stack, job_id))["state"] == "running":
+        assert time.monotonic() < deadline, f"the end of job {job_id} was not written"
+        time.sleep(0.02)
+    return row
+
+
 def video_started(stack, job_id: str) -> str:
     """Wait until the job recorded the gateway's video id, and return it."""
     return eventually(lambda: job_row(stack, job_id)["gateway_video_id"])
@@ -173,6 +182,7 @@ def test_a_failed_job_reports_its_error_through_check_job(started, alice):
     job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
     checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
     assert error_of(checked) == f"Job {job_id} (generate_image) failed: {error_of(direct)}"
+    ended_row(started, job_id)
     [failed, _] = listed(alice, "list_jobs", state="failed")["jobs"]
     assert failed["job_id"] == job_id
     assert failed["error"] == error_of(direct)
@@ -300,6 +310,7 @@ def test_delete_jobs_by_id_and_by_age_keeps_running_jobs(started, alice):
     done = [job_of(alice.call("generate_image", prompt=f"picture {n}", background=True)) for n in range(3)]
     for job_id in done:
         alice.call("check_job", job_id=job_id, wait_seconds=30)
+        ended_row(started, job_id)
     started.gateway.behaviours["model-default"] = Behaviour(delay=30)
     running = job_of(alice.call("generate_image", prompt="slow", background=True))
 

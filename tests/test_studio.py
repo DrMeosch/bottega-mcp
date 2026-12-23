@@ -143,13 +143,22 @@ def job_row(stack, job_id: str) -> dict[str, Any]:
     return row
 
 
+def ended_row(stack, job_id: str, seconds: float = 20.0) -> dict[str, Any]:
+    """The job's row once it says that the job ended: the server answers with the end before it is written."""
+    deadline = time.monotonic() + seconds
+    while (row := job_row(stack, job_id))["state"] == "running":
+        assert time.monotonic() < deadline, f"the end of job {job_id} was not written"
+        time.sleep(0.02)
+    return row
+
+
 def made(
     browser: Browser, stack, tool: str, fields: dict[str, Any], files=None
 ) -> tuple[dict[str, Any], str]:
     """Run `tool` from its form to the end: the job's row and the handle of its result."""
     job_id = job_of(send(browser, tool, fields, files))
     page = finished(browser, job_id)
-    row = job_row(stack, job_id)
+    row = ended_row(stack, job_id)
     assert row["state"] == "succeeded", (row["state"], row["error"])
     assert row["result_handle"] in page.text
     return row, row["result_handle"]
@@ -290,7 +299,7 @@ def test_generate_image_from_the_form_is_a_job_of_the_admin_with_the_forms_argum
     job_id = job_of(response)
     page = finished(signed_in, job_id)
     assert_studio_headers(page)
-    row = job_row(started, job_id)
+    row = ended_row(started, job_id)
     assert (row["user_id"], row["caller"], row["tool"], row["state"]) == (
         ACTOR,
         "studio",
@@ -665,7 +674,7 @@ def test_a_failed_jobs_page_shows_the_error(started, signed_in):
         started.gateway.behaviours[model] = Behaviour(mode="http")
     job_id = job_of(send(signed_in, "generate_image", {"prompt": "fails"}))
     page = finished(signed_in, job_id)
-    row = job_row(started, job_id)
+    row = ended_row(started, job_id)
     assert row["state"] == "failed"
     assert html.escape(row["error"]) in page.text
     assert 'href="../generate_image"' in page.text
@@ -687,7 +696,7 @@ def test_the_admin_sends_a_refused_request_to_the_other_model_with_a_button(star
     again = job_of(signed_in.submit(page, "/retry"))
     assert job_row(started, again)["user_id"] == job_row(started, job_id)["user_id"]
     finished(signed_in, again)
-    assert job_row(started, again)["state"] == "succeeded"
+    assert ended_row(started, again)["state"] == "succeeded"
     assert [call["model"] for call in started.gateway.requests] == [
         started.settings.default_model,
         started.settings.fallback_model,
