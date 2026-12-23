@@ -779,12 +779,13 @@ def test_delete_removes_the_file_and_keeps_the_history(started, alice):
     page = get(started, path + image.handle)
     # One flex item, so the space before the time is kept.
     assert '<div class="media gone"><span>Deleted <time ' in page.text
-    assert "a lighthouse" in page.text  # the history stays
+    assert "a lighthouse" not in page.text  # the history stays, without the prompt
+    assert image.handle in page.text
     assert "/file" not in page.text
     index = get(started, path)
     assert index.text.count('<span class="badge deleted">Deleted</span>') == 2
     assert f'href="{image.handle}"' not in index.text
-    assert "a lighthouse" in index.text
+    assert "a lighthouse" not in index.text
     items = listed(alice)["results"]
     assert [item["deleted"] for item in items] == [True, True]
     assert all(item["expired"] and "link" not in item for item in items)

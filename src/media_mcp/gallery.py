@@ -388,8 +388,8 @@ class ResultPages:
             + _header(f"Delete this {what}?", back=f"../{handle}", back_label="Back")
             + '<main><div class="notice confirm">'
             + preview
-            + f"<p>The {what} {handle}{whose} is deleted for good: its file is removed and its links stop "
-            "working. It stays listed in the gallery as deleted.</p>"
+            + f"<p>The {what} {handle}{whose} is deleted for good: its file and its prompt are removed and "
+            "its links stop working. It stays listed in the gallery as deleted.</p>"
             + '<div class="actions">'
             + f'<form method="post" action="delete">{self.form_field(viewer, handle)}'
             + '<button class="danger solid" type="submit">Delete</button></form>'

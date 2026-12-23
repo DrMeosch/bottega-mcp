@@ -126,7 +126,7 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 | `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
-| `delete_result(handle)` | Deletes one of the caller's results for good, pinned or not: the file at once, the row stays as history (see "Delete"). |
+| `delete_result(handle)` | Deletes one of the caller's results for good, pinned or not: the file and the prompt at once, the row stays as history (see "Delete"). |
 | `gallery_link(end_earlier_links?)` | A link to the caller's gallery, for a user who asks for it. With `end_earlier_links: true`, every link the user got before stops working (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
@@ -281,7 +281,7 @@ cap (without a cap nothing changes).
 ### Delete
 
 The Delete button (after its confirmation page) and the tool `delete_result`, which works without a public URL
-too, delete the result's file at once and mark its row
+too, delete the result's file and its prompt (also from the job that made it) at once and mark its row
 `deleted`, with the time and who deleted it. The result stays in the gallery and in `list_results` as
 deleted history, without its content; its file, thumbnail and download routes answer 404 like any result
 that is no longer kept.
@@ -803,6 +803,7 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
 | `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` | `8` | At shutdown, how long calls that cannot be resumed may still run. Keep it below the container's stop grace period. |
 | `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
 | `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
+| `MEDIA_MCP_HISTORY_DAYS` | `0` | How many days the prompt of a result is kept after its file is gone, and what a job was asked (with its errors and notes) after it ended. The rows stay, so the statistics do not change. `0` keeps them for good. |
 | `MEDIA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
 | `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
 | `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
@@ -873,11 +874,12 @@ reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit 
   signing key, all readable by the server's user only. They are bounded by the free-space reserve (and an
   optional size cap), kept on disk for the retention period (7 days by default), also across a restart,
   and deleted when they expire or are evicted; a result that expired while the server was stopped is
-  deleted at the next startup. The database keeps, without an end date, a row per result (owner, chat,
+  deleted at the next startup. The database keeps a row per result (owner, chat,
   model, **prompt**, size, times, cost) and per tool call (its arguments, including the prompt, its state
   and error); the server never deletes these rows, except the jobs a user deletes with `delete_jobs`.
-  Prompts and history are therefore kept: protect the database and its backups like the chats themselves,
-  and delete old rows with SQL if your retention rules require it. No image or video data and no token is
+  Without `MEDIA_MCP_HISTORY_DAYS` the prompts in them are kept without an end date, apart from those of the
+  results a user deletes; set it if your retention rules require an end. Protect the database and its backups
+  like the chats themselves. No image or video data and no token is
   stored in the database. Anyone who can read the store directory can read the results and make download
   links, so keep its volume private to the server.
   Logs record the tool, model, outcome and duration, never prompts, images, videos, tokens or forwarded

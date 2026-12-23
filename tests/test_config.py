@@ -113,6 +113,7 @@ def test_every_setting_is_read_and_documented():
         "MEDIA_MCP_VIDEO_REMIX_MODELS": " r1 , r1 ",
         "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
         "MEDIA_MCP_STORE_DIR": "/srv/media-store",
+        "MEDIA_MCP_HISTORY_DAYS": "90",
         "MEDIA_MCP_STORE_TTL_SECONDS": "60",
         "MEDIA_MCP_STORE_MAX_MB": "64",
         "MEDIA_MCP_STORE_MIN_FREE_MB": "512",
@@ -144,6 +145,7 @@ def test_every_setting_is_read_and_documented():
     assert settings.high_quality_model == "q"
     assert (settings.mask_model, settings.mask_fallback_model, settings.fallback_model) == ("m", "mf", "f")
     assert settings.store_dir == "/srv/media-store"
+    assert settings.history_days == 90
     assert settings.store_max_bytes == 64 * 1024 * 1024
     assert settings.store_min_free_bytes == 512 * 1024 * 1024
     assert settings.max_image_bytes == 8 * 1024 * 1024

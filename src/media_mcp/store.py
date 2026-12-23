@@ -42,7 +42,7 @@ import anyio
 import psycopg
 
 from . import posters
-from .db import Database, DatabaseUnavailable, epoch, utc
+from .db import CLEAR_ROWS, Database, DatabaseUnavailable, epoch, utc
 
 logger = logging.getLogger(__name__)
 
@@ -794,27 +794,48 @@ class MediaStore:
         )
 
     async def delete(self, owner: str | None, handle: str, *, by: str) -> StoredMedia | None:
-        """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark
-        its row deleted by `by`; the row stays for the history. None when it is not kept.
-        DatabaseUnavailable when the row cannot be written, and then nothing is deleted."""
+        """Delete the file of the result `handle` of `owner` (None: any user), also a pinned one, and mark its
+        row deleted by `by`; the row stays for the history, without its prompt (nor has the job that
+        made it one any more). None when it is not kept. DatabaseUnavailable when the row cannot be
+        written, and then nothing is deleted."""
         entry = self.owned(owner, handle)
         if entry is None:
             return None
         await self._recorded(handle)
-        async with self._db.connection() as connection:
+        async with self._db.connection() as connection, connection.transaction():
             cursor = await connection.execute(
                 "UPDATE result SET expired_at = %s, expired_reason = 'deleted', deleted_by = %s, "
-                "pinned_at = NULL, pinned_by = NULL "
-                "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING handle",
+                "pinned_at = NULL, pinned_by = NULL, prompt = NULL "
+                "WHERE handle = %s AND user_id = %s AND expired_at IS NULL RETURNING job_id",
                 (utc(self._clock()), by, handle, entry.scope.user_id),
             )
-            written = await cursor.fetchone() is not None
+            row = await cursor.fetchone()
+            written = row is not None
+            if row is not None and row[0] is not None:
+                await connection.execute(
+                    "UPDATE job SET arguments = arguments - 'prompt' WHERE id = %s", (row[0],)
+                )
         if handle in self._entries:
             self._forget(handle)
         if not written:  # evicted or expired meanwhile
             return None
         logger.info("deleted %s", handle)
         return entry
+
+    async def forget_prompts(self, before: float) -> int:
+        """Clear the prompts of the results whose files have been gone since before `before` (Unix time);
+        the rows stay. Returns how many. DatabaseUnavailable when the database is away."""
+        cleared = 0
+        while True:
+            async with self._db.connection() as connection:
+                cursor = await connection.execute(
+                    "UPDATE result SET prompt = NULL WHERE handle IN (SELECT handle FROM result "
+                    "WHERE prompt IS NOT NULL AND expired_at < %s LIMIT %s)",
+                    (utc(before), CLEAR_ROWS),
+                )
+            cleared += cursor.rowcount
+            if cursor.rowcount < CLEAR_ROWS:
+                return cleared
 
     async def _recorded(self, handle: str) -> None:
         """Write the result's row if it still waits for the database; DatabaseUnavailable when it cannot."""

@@ -36,7 +36,7 @@ import psycopg
 from anyio.abc import TaskGroup
 from psycopg.types.json import Jsonb
 
-from .db import Database, DatabaseUnavailable, epoch, utc
+from .db import CLEAR_ROWS, Database, DatabaseUnavailable, epoch, utc
 from .errors import Kind
 from .store import StoreWriteError
 
@@ -68,6 +68,7 @@ MAX_LIST_LIMIT = 100
 INTERRUPTED = "interrupted by a restart of the media server; start it again"
 LOST = "the media server stopped answering while this job ran; start it again"
 NOT_STARTED = "the call ended before its job started; start it again"
+FORGOTTEN = "the details of this job are no longer kept"
 UNEXPECTED = (
     "the job failed with an unexpected error; start it again, and tell the operator if it keeps failing"
 )
@@ -648,6 +649,22 @@ class JobRunner:
         for job_id in deleted:
             self._outcomes.pop(job_id, None)
         return deleted, kept
+
+    async def forget_arguments(self, before: float) -> int:
+        """Clear what the jobs that ended before `before` (Unix time) were asked, and their notes and errors,
+        which may quote it; the rows stay. Returns how many. DatabaseUnavailable when the database is away."""
+        cleared = 0
+        while True:
+            async with self._db.connection() as connection:
+                cursor = await connection.execute(
+                    "UPDATE job SET arguments = '{}', result_note = NULL, primary_error = NULL, "
+                    "error = CASE WHEN error IS NOT NULL THEN %s END WHERE id IN (SELECT id FROM job "
+                    "WHERE state = ANY(%s) AND finished_at < %s AND arguments <> '{}'::jsonb LIMIT %s)",
+                    (FORGOTTEN, list(FINISHED), utc(before), CLEAR_ROWS),
+                )
+            cleared += cursor.rowcount
+            if cursor.rowcount < CLEAR_ROWS:
+                return cleared
 
     # --- writing ---------------------------------------------------------------------------------------
 

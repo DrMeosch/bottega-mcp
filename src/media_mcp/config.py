@@ -99,6 +99,8 @@ class Settings:
     # Result store: one file per result in store_dir, with an optional size cap and free-space reserve
     store_dir: str = field(default_factory=default_store_dir)
     store_ttl_seconds: float = 604800.0
+    # How long the prompts of gone results and the arguments of ended jobs are kept, in days (0: for good)
+    history_days: float = 0.0
     store_max_bytes: int = 0
     store_min_free_bytes: int = 5120 * 1024 * 1024
     max_image_bytes: int = 20 * 1024 * 1024
@@ -200,6 +202,7 @@ class Settings:
             max_running_jobs_per_user=int(reader.number("MAX_RUNNING_JOBS_PER_USER", 10, minimum=0)),
             store_dir=reader.text("STORE_DIR") or default_store_dir(),
             store_ttl_seconds=reader.number("STORE_TTL_SECONDS", 604800.0),
+            history_days=reader.number("HISTORY_DAYS", 0, minimum=0),
             store_max_bytes=reader.megabytes("STORE_MAX_MB", 0, minimum=0),
             store_min_free_bytes=reader.megabytes("STORE_MIN_FREE_MB", 5120, minimum=0),
             max_image_bytes=reader.megabytes("MAX_IMAGE_MB", 20),

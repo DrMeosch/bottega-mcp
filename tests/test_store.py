@@ -16,6 +16,7 @@ import psycopg
 import pytest
 
 from media_mcp import posters
+from media_mcp import store as store_module
 from media_mcp.db import Database, DatabaseUnavailable
 from media_mcp.store import (
     MIB,
@@ -909,7 +910,7 @@ async def test_delete_removes_the_file_and_keeps_the_row(directory, db):
         assert found[entry.handle]["pinned_at"] is None
     history = {row.handle: row for row in await store.find("alice")}
     assert history[image.handle].deleted
-    assert history[image.handle].prompt == "a lighthouse"
+    assert history[image.handle].prompt is None
     assert history[image.handle].lapsed(clock.now)
     assert not history[image.handle].pinned
     # the deletion survives a restart
@@ -1424,3 +1425,28 @@ async def test_last_goes_back_to_the_one_before_a_deleted_result(directory, db):
     assert await store.delete("alice", second.handle, by="alice")
     assert store.last(ALICE) is None
     assert store.get(ALICE, first.handle) is None
+
+
+# --- prompts ------------------------------------------------------------------------------------------------
+
+
+async def test_old_prompts_are_cleared_and_the_rows_stay(directory, db, monkeypatch):
+    monkeypatch.setattr(store_module, "CLEAR_ROWS", 2)  # in several statements
+    clock = Clock()
+    store = await new_store(directory, db, clock=clock, ttl=60)
+    old = [await put(store, ALICE, prompt=f"old {number}", cost=Decimal(1)) for number in range(5)]
+    pinned = await put(store, ALICE, prompt="pinned")
+    assert await store.pin("alice", pinned.handle, by="alice")
+    clock.now += 100
+    await store.expire()  # their files are gone now
+    recent = await put(store, ALICE, prompt="recent")
+    assert await store.forget_prompts(clock.now - 1) == 0
+    assert await store.forget_prompts(clock.now + 1) == 5
+    assert await store.forget_prompts(clock.now + 1) == 0
+    found = {handle: row["prompt"] for handle, row in (await rows(db)).items()}
+    assert found == {
+        **dict.fromkeys((entry.handle for entry in old), None),
+        pinned.handle: "pinned",
+        recent.handle: "recent",
+    }
+    assert await store.spend() == [("unknown", "m", Decimal(5))]

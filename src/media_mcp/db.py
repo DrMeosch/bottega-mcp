@@ -78,6 +78,10 @@ def epoch(value: datetime | None) -> float | None:
     return None if value is None else value.timestamp()
 
 
+# How many rows one statement that clears old text changes at most, so that none holds its locks for long.
+CLEAR_ROWS = 1000
+
+
 def migration_files() -> list[Path]:
     """The migrations, in the order of their numbers."""
     return sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9][0-9]_*.sql"))

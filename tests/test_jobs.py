@@ -18,6 +18,7 @@ import psycopg
 import pytest
 from starlette.responses import JSONResponse
 
+from media_mcp import app as app_module
 from media_mcp import db, jobs
 from media_mcp.app import create_app
 from media_mcp.db import UNAVAILABLE, Database, StartupError
@@ -906,3 +907,35 @@ def test_no_limit_when_it_is_zero(stack):
     alice = connect(started, ALICE_TOKEN)
     for _ in range(12):
         job_of(alice.call("generate_video", prompt="x", background=True))
+
+
+# --- what is kept -------------------------------------------------------------------------------------------
+
+
+def test_deleting_a_result_deletes_its_prompt_everywhere(started, alice):
+    result = alice.call("generate_image", prompt="a private thing", aspect="1:1")
+    assert not alice.call("delete_result", handle=result.handle).is_error
+    assert query(started, "SELECT prompt FROM result") == [(None,)]
+    assert query(started, "SELECT arguments FROM job") == [({"aspect": "1:1"},)]
+    [item] = listed(alice, "list_results")["results"]
+    assert item["prompt"] is None
+
+
+def test_old_arguments_are_cleared_hourly_but_not_those_of_running_jobs(stack, monkeypatch):
+    monkeypatch.setattr(app_module, "MAINTENANCE_SECONDS", 0.1)
+    monkeypatch.setattr(app_module, "SWEEP_SECONDS", 0.3)
+    started = stack.start(public_url=PUBLIC_URL, history_days=1)
+    alice = connect(started, ALICE_TOKEN)
+    for model in ("model-default", "model-fallback"):
+        started.gateway.behaviours[model] = Behaviour(mode="empty")
+    alice.call("generate_image", prompt="old")
+    started.gateway.behaviours["video-default"] = Behaviour(mode="stuck")
+    running = job_of(alice.call("generate_video", prompt="running", background=True))
+    query(started, "UPDATE job SET created_at = created_at - interval '2 days'")
+    query(started, "UPDATE job SET finished_at = finished_at - interval '2 days' WHERE state = 'failed'")
+    # The first round after a start clears; the next comes an hour later.
+    started.stop()
+    started.start(public_url=PUBLIC_URL, history_days=1)
+    sql = "SELECT arguments, error FROM job WHERE state = 'failed'"
+    eventually(lambda: query(started, sql) == [({}, jobs.FORGOTTEN)])
+    assert job_row(started, running)["arguments"] == {"prompt": "running"}

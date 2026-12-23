@@ -270,7 +270,14 @@ def create_app(settings: Settings) -> Starlette:
             except Exception:
                 logger.exception("maintenance failed (%s); it is tried again", what)
 
+        async def forget() -> None:
+            before = time.time() - settings.history_days * 86400
+            cleared = await store.forget_prompts(before) + await runner.forget_arguments(before)
+            if cleared:
+                logger.info("cleared the old prompts of %d results and jobs", cleared)
+
         swept = time.monotonic()
+        forgot: float | None = None
         while True:
             await anyio.sleep(MAINTENANCE_SECONDS)
             await step("instance lock", db.hold)
@@ -280,6 +287,9 @@ def create_app(settings: Settings) -> Starlette:
                 await step("retention", store.expire)
                 if admin is not None:
                     await step("admin sessions", admin.account.purge)
+                if settings.history_days and (forgot is None or swept - forgot >= FORGET_SECONDS):
+                    forgot = swept
+                    await step("history", forget)
             elif store.unwritten:
                 await step("results", store.flush)
 
@@ -336,6 +346,8 @@ def create_app(settings: Settings) -> Starlette:
 
 # How often expired results are deleted, in seconds.
 SWEEP_SECONDS = 60.0
+# How often old prompts are cleared, in seconds (MEDIA_MCP_HISTORY_DAYS).
+FORGET_SECONDS = 3600.0
 
 
 def video_instructions(tools: list[str]) -> str:

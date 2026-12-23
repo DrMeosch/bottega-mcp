@@ -173,9 +173,9 @@ asks to unpin a result or no longer needs to keep it."""
 
 DELETE_RESULT_DESCRIPTION = """Delete one of the user's results for good.
 
-Use this only when the user asks to delete this image or video, never to clean up on your own. Its file is \
-removed at once, also when it is pinned, and its links stop working; it cannot be undone. When it is not \
-clear which result the user means, ask first. Each call deletes one result."""
+Use this only when the user asks to delete this image or video, never to clean up on your own. Its file \
+and prompt are removed at once, also when it is pinned, and its links stop working; it cannot be undone. \
+When it is not clear which result the user means, ask first. Each call deletes one result."""
 
 # How long check_job waits for a running job by default, and at most.
 CHECK_WAIT_SECONDS = 20.0
@@ -797,7 +797,7 @@ def build_registry(
         if entry is None:
             raise _no_result(handle)
         return _text_answer(
-            f"Deleted {handle}: its file is gone and its links no longer work.",
+            f"Deleted {handle}: its file and its prompt are gone, and its links no longer work.",
             data={"handle": handle, "deleted": True},
         )
 
