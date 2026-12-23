@@ -16,7 +16,7 @@ import psycopg
 import pytest
 
 from media_mcp import posters
-from media_mcp.db import Database
+from media_mcp.db import Database, DatabaseUnavailable
 from media_mcp.store import (
     MIB,
     POSTER_SUFFIX,
@@ -1392,3 +1392,15 @@ async def test_a_fresh_install_pins_up_to_a_share_of_the_room_and_keeps_the_room
     # a volume with no more than the room of one new result: no pin may take it
     free = reserve + headroom
     assert store.pin_limit() == 0
+
+
+async def test_a_row_the_database_refuses_does_not_hold_up_the_others(directory, db):
+    store = await new_store(directory, db)
+    refused = await put(store, ALICE, prompt="a\0b")
+    kept = await put(store, BOB, prompt="plain")
+    assert set(await rows(db)) == {kept.handle}
+    # the refused one is usable, and its record waits next to it
+    assert store.get(ALICE, refused.handle) == refused
+    assert files(directory) == {refused.handle, refused.handle + ".json", kept.handle}
+    with pytest.raises(DatabaseUnavailable):
+        await store.delete("alice", refused.handle, by="alice")

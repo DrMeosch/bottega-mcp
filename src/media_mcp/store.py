@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
 import anyio
+import psycopg
 
 from . import posters
 from .db import Database, DatabaseUnavailable, epoch, utc
@@ -300,6 +301,8 @@ class MediaStore:
         self._marks: dict[str, tuple[ExpiredReason, float]] = {}
         # Poster sizes not written to their rows yet: handle -> bytes.
         self._poster_sizes: dict[str, int] = {}
+        # The results whose row the database refused: logged in full once.
+        self._refused: set[str] = set()
         self._flush_lock = anyio.Lock()
         # Videos whose poster could not be made: logged once, not tried again until a restart.
         self._poster_failed: set[str] = set()
@@ -811,8 +814,10 @@ class MediaStore:
 
     async def _recorded(self, handle: str) -> None:
         """Write the result's row if it still waits for the database; DatabaseUnavailable when it cannot."""
-        if handle in self._unrecorded and not await self.flush():
-            raise DatabaseUnavailable()
+        if handle in self._unrecorded:
+            await self.flush()
+            if handle in self._unrecorded:
+                raise DatabaseUnavailable()
 
     async def costs(self, handles: list[str]) -> dict[str, Decimal | None]:
         """What the gateway reported each of these results cost (None: it did not say). A handle without a
@@ -892,11 +897,17 @@ class MediaStore:
                 self._drop(handle, "retention")
 
     async def flush(self) -> bool:
-        """Write the rows that wait for the database; True when none waits any more."""
+        """Write the rows that wait for the database; False when it is away. A row the database refuses keeps
+        waiting (its record file stays), and the others are written."""
         async with self._flush_lock:
             try:
                 for handle, (entry, provenance) in list(self._unrecorded.items()):
-                    await self._insert(entry, provenance)
+                    try:
+                        await self._insert(entry, provenance)
+                    except psycopg.Error as exc:
+                        self._refuse(handle, exc)
+                        continue
+                    self._refused.discard(handle)
                     self._unrecorded.pop(handle, None)
                     self._remove(handle + META_SUFFIX)
                 if self._marks:
@@ -920,6 +931,11 @@ class MediaStore:
                 logger.warning("%d result rows wait for the database", self.unwritten)
                 return False
         return True
+
+    def _refuse(self, handle: str, exc: psycopg.Error) -> None:
+        first = handle not in self._refused
+        self._refused.add(handle)
+        logger.error("the database refuses the row of %s", handle, exc_info=exc if first else None)
 
     async def _insert(self, entry: StoredMedia, provenance: Provenance) -> None:
         """Insert the row of `entry` unless it is there already."""

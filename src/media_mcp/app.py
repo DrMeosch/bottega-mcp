@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import anyio
@@ -250,23 +250,28 @@ def create_app(settings: Settings) -> Starlette:
     async def maintain() -> None:
         """Renew the jobs' heartbeats, write what waited for the database, and delete expired results on
         time, also while nobody uses the server."""
-        swept = time.monotonic()
-        while True:
-            await anyio.sleep(MAINTENANCE_SECONDS)
+
+        async def step(what: str, work: Callable[[], Awaitable[object]]) -> None:
+            """One part of a round: when it fails, the others still run, and it is tried again."""
             try:
-                await db.hold()
-                await runner.maintain()
-                if time.monotonic() - swept >= SWEEP_SECONDS:
-                    swept = time.monotonic()
-                    await store.expire()
-                    if admin is not None:
-                        await admin.account.purge()
-                elif store.unwritten:
-                    await store.flush()
+                await work()
             except DatabaseUnavailable:
                 pass
             except Exception:
-                logger.exception("a maintenance round failed; it is tried again")
+                logger.exception("maintenance failed (%s); it is tried again", what)
+
+        swept = time.monotonic()
+        while True:
+            await anyio.sleep(MAINTENANCE_SECONDS)
+            await step("instance lock", db.hold)
+            await step("jobs", runner.maintain)
+            if time.monotonic() - swept >= SWEEP_SECONDS:
+                swept = time.monotonic()
+                await step("retention", store.expire)
+                if admin is not None:
+                    await step("admin sessions", admin.account.purge)
+            elif store.unwritten:
+                await step("results", store.flush)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:

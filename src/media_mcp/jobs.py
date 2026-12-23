@@ -11,7 +11,7 @@ stay `running`, and the next start resumes them: it polls the gateway job and do
 never starts it again. Other calls in flight get a grace period to end; the next start marks those that
 did not as failed. A running job whose heartbeat is older than STALE_SECONDS (its server is gone) is
 marked failed. An outcome that could not be written (the database was away) is kept in memory and
-written again by the maintenance.
+written again by the maintenance; one that the database refuses does not hold up the others.
 
 A job belongs to the user who started it; another user is told that there is no such job. An admin (an
 admin client token on REST) reaches every user's jobs.
@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import anyio
+import psycopg
 from anyio.abc import TaskGroup
 from psycopg.types.json import Jsonb
 
@@ -257,6 +258,8 @@ class JobRunner:
         # Outcomes and gateway ids not written yet (the database was away).
         self._outcomes: dict[str, Outcome] = {}
         self._gateway: dict[str, GatewayStart] = {}
+        # The jobs whose record the database refused: logged in full once.
+        self._refused: set[str] = set()
         self._tasks: TaskGroup | None = None
         self._stopping = False
 
@@ -286,7 +289,7 @@ class JobRunner:
                 await active.ended.wait()
         for active in list(self._active.values()):
             active.scope.cancel()
-        with anyio.move_on_after(CLOSE_WRITE_SECONDS):
+        with anyio.move_on_after(CLOSE_WRITE_SECONDS), contextlib.suppress(DatabaseUnavailable):
             await self.flush()
         left = [job_id for job_id, active in self._active.items() if active.gateway is None]
         resumable = len(self._active) - len(left)
@@ -392,7 +395,9 @@ class JobRunner:
             with active.scope:
                 try:
                     done = await work(Progress(self, active.job_id))
-                    outcome = Outcome("succeeded", self._clock(), handle=done.handle, note=done.note)
+                    outcome = Outcome(
+                        "succeeded", self._clock(), handle=done.handle, note=done.note and _clip(done.note)
+                    )
                 except JobFailed as exc:
                     outcome = Outcome("failed", self._clock(), error=_clip(str(exc)), error_kind=exc.kind)
                 except Exception:
@@ -584,6 +589,7 @@ class JobRunner:
             )
         self._remove_frames([job_id])
         self._outcomes.pop(job_id, None)
+        self._refused.discard(job_id)
 
     async def _gateway_started(self, job_id: str, start: GatewayStart) -> None:
         active = self._active.get(job_id)
@@ -618,28 +624,47 @@ class JobRunner:
     # --- maintenance -----------------------------------------------------------------------------------
 
     async def flush(self) -> None:
-        """Write the gateway ids and outcomes that wait for the database; DatabaseUnavailable if away."""
+        """Write the gateway ids and outcomes that wait for the database; DatabaseUnavailable if away. A
+        record the database refuses keeps waiting, and the others are written."""
         for job_id, start in list(self._gateway.items()):
-            await self._write_gateway(job_id, start)
+            try:
+                await self._write_gateway(job_id, start)
+            except psycopg.Error as exc:
+                self._refuse(job_id, "video id", exc)
         now = self._clock()
         for job_id, outcome in list(self._outcomes.items()):
             if now - outcome.finished_at > OUTCOME_KEEP_SECONDS:
                 logger.error("dropping the end of job %s: the database was away for too long", job_id[:12])
                 self._outcomes.pop(job_id, None)
+                self._refused.discard(job_id)
                 continue
-            await self._write_outcome(job_id, outcome)
+            try:
+                await self._write_outcome(job_id, outcome)
+            except psycopg.Error as exc:
+                self._refuse(job_id, "end", exc)
+
+    def _refuse(self, job_id: str, what: str, exc: psycopg.Error) -> None:
+        first = job_id not in self._refused
+        self._refused.add(job_id)
+        logger.error(
+            "the database refuses the %s of job %s", what, job_id[:12], exc_info=exc if first else None
+        )
 
     async def maintain(self) -> None:
         """Renew this process's heartbeats, write what waits, and fail the jobs whose server is gone."""
         try:
-            await self.flush()
-            async with self._db.connection() as connection:
-                own = list(self._active)
-                if own:
+            own = list(self._active)
+            if own:
+                # First, so that nothing that waits can hold it up.
+                async with self._db.connection() as connection:
                     await connection.execute(
                         "UPDATE job SET heartbeat_at = now() WHERE id = ANY(%s) AND state = ANY(%s)",
                         (own, list(ACTIVE)),
                     )
+            await self.flush()
+            async with self._db.connection() as connection:
+                # Not the jobs of this process, also when their end still waits to be written.
+                own = [*self._active, *self._outcomes]
                 cursor = await connection.execute(
                     "UPDATE job SET state = 'failed', error = %s, error_kind = 'unavailable', "
                     "finished_at = now() WHERE state = ANY(%s) "

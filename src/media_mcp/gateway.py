@@ -313,7 +313,12 @@ def _started(response: httpx2.Response) -> StartedVideo:
     """The id of a video job the gateway answered a start with, and its cost."""
     job = _json_object(response)
     video_id = job.get("id")
-    if not isinstance(video_id, str) or not video_id.strip(".") or len(video_id) > MAX_VIDEO_ID_CHARS:
+    if (
+        not isinstance(video_id, str)
+        or not video_id.strip(".")
+        or len(video_id) > MAX_VIDEO_ID_CHARS
+        or not video_id.isprintable()
+    ):
         raise GatewayError("the gateway answered without a video id")
     if job.get("status") in VIDEO_FAILED:
         raise GatewayError(_failure_text(job))

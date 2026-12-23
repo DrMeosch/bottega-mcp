@@ -15,12 +15,14 @@ import anyio
 import httpx2
 import psycopg
 import pytest
+from starlette.responses import JSONResponse
 
 from media_mcp import db, jobs
 from media_mcp.app import create_app
 from media_mcp.db import UNAVAILABLE, Database, StartupError
 from media_mcp.jobs import JobRunner
 from media_mcp.store import StoreWriteError
+from tests import stubs
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, TEST_GATEWAY_KEY, Behaviour
 
@@ -758,3 +760,56 @@ def test_a_second_server_leaves_the_running_jobs_of_the_first_alone(stack, monke
     assert job_row(started, job_id)["state"] == "running"
     checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
     assert len(checked.images) == 1
+
+
+# --- a record the database refuses ------------------------------------------------------------------------
+
+
+async def running_job(runner: JobRunner, user_id: str = "alice") -> str:
+    """A job of `runner` that runs until it is cancelled."""
+    job_id = await runner.create(user_id=user_id, chat_id=None, tool="generate_image", arguments={})
+
+    async def work(_: jobs.Progress) -> jobs.Done:
+        await anyio.sleep_forever()
+        raise AssertionError
+
+    runner.launch(job_id, user_id, work)
+    return job_id
+
+
+@pytest.mark.anyio
+async def test_a_refused_record_holds_up_neither_heartbeats_nor_other_records(database_url, caplog):
+    database = Database(database_url)
+    await database.open()
+    runner = JobRunner(database)
+    async with runner.running(grace_seconds=0):
+        refused, ended, alive = [await running_job(runner) for _ in range(3)]
+        # PostgreSQL takes no NUL in a text.
+        runner._outcomes[refused] = jobs.Outcome("failed", time.time(), error="a\0b")
+        runner._outcomes[ended] = jobs.Outcome("failed", time.time(), error="plain")
+        async with database.connection() as connection:
+            await connection.execute("UPDATE job SET heartbeat_at = now() - interval '50 seconds'")
+        await runner.maintain()
+        await runner.maintain()
+        async with database.connection() as connection:
+            cursor = await connection.execute(
+                "SELECT id, state, heartbeat_at > now() - interval '5 seconds' FROM job"
+            )
+            rows = {job_id: (state, fresh) for job_id, state, fresh in await cursor.fetchall()}
+        assert rows[ended][0] == "failed"
+        assert rows[alive] == ("running", True)
+        assert rows[refused][0] == "running"
+    # The traceback once, then one line each time; and the stop above was clean.
+    records = [record for record in caplog.records if "refuses the end" in record.getMessage()]
+    assert [bool(record.exc_info) for record in records][:2] == [True, False]
+    await database.close()
+
+
+def test_a_fallback_note_with_a_nul_does_not_keep_the_job_running(started, alice, monkeypatch):
+    def failure(model: str, status: int) -> JSONResponse:
+        return JSONResponse({"error": {"message": "bad \0 thing"}}, status_code=status)
+
+    monkeypatch.setattr(stubs, "_failure", failure)
+    started.gateway.behaviours["model-default"] = Behaviour(mode="http", status=500)
+    assert not alice.call("generate_image", prompt="a lighthouse").is_error
+    assert query(started, "SELECT state FROM job") == [("succeeded",)]
