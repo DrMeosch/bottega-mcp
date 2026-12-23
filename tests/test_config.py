@@ -5,9 +5,11 @@ import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
+from media_mcp import __version__
 from media_mcp.config import ConfigError, Settings
 from media_mcp.store import MIB
 
@@ -337,3 +339,8 @@ def test_a_bad_log_level_or_port_is_one_clear_line(name, value, reason):
     )
     assert run.returncode == 2
     assert run.stderr.strip() == f"media-mcp: configuration error: MEDIA_MCP_{name} {reason}"
+
+
+def test_the_version_is_the_same_everywhere():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["version"] == __version__

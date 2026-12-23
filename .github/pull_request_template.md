@@ -8,4 +8,4 @@
 
 ## Changelog
 
-<!-- One or two user-facing lines, or `none`. -->
+<!-- One or two user-facing lines, or `none`. Add them to CHANGELOG.md under "Unreleased" too. -->

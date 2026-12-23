@@ -47,25 +47,24 @@ jobs:
           # which fails apt-get update. ffmpeg comes from the Ubuntu archive.
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - name: Install dependencies (pinned, hash-checked)
-        run: python -m pip install --require-hashes --no-deps -r requirements-dev.txt
-      - name: Lint
-        run: |
-          ruff check .
-          ruff format --check .
-      - name: Test
-        run: python -m pytest -p no:cacheprovider
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.1"
           enable-cache: false
-      - name: Requirements files match pyproject.toml
+      - name: The lock file matches pyproject.toml
+        run: uv lock --check
+      - name: Install dependencies (locked, hash-checked)
         run: |
-          uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.14 -q \
-            -o requirements.txt
-          uv pip compile pyproject.toml --group dev --generate-hashes --universal --python-version 3.14 -q \
-            -c requirements.txt -o requirements-dev.txt
-          git diff --exit-code -- requirements.txt requirements-dev.txt
+          uv sync --frozen --no-build
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Types
+        run: mypy
+      - name: Test
+        run: python -m pytest -p no:cacheprovider -n 6
 
   image:
     name: container image
@@ -81,30 +80,19 @@ jobs:
           docker run -d --name media-mcp-db --network media-mcp-ci \
             -e POSTGRES_USER=media -e POSTGRES_PASSWORD=test-only-password -e POSTGRES_DB=media \
             postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-      - name: Run the test suite in the test image
+      # The whole suite runs in the job above. Here only what depends on the image: ffmpeg, the user, the
+      # installed packages and the database driver.
+      - name: Run the tests that depend on the image in the test image
         run: |
           docker build --target test -t media-mcp-test .
           docker run --rm --network media-mcp-ci -e CI=1 \
             -e MEDIA_MCP_TEST_DATABASE_URL=postgresql://media:test-only-password@media-mcp-db:5432/media \
-            media-mcp-test
+            media-mcp-test python -m pytest -p no:cacheprovider \
+            tests/test_db.py tests/test_gallery.py tests/test_images.py tests/test_tools.py
       - name: Build the runtime image and check its health
         run: |
           docker build --target runtime -t media-mcp .
-          docker run -d --name media-mcp-check --network media-mcp-ci \
-            -e MEDIA_MCP_GATEWAY_URL=http://127.0.0.1:9/v1 \
-            -e MEDIA_MCP_DEFAULT_MODEL=check \
-            -e MEDIA_MCP_OPENWEBUI_URL=http://127.0.0.1:9 \
-            -e MEDIA_MCP_DATABASE_URL=postgresql://media:test-only-password@media-mcp-db:5432/media \
-            media-mcp
-          for _ in $(seq 60); do
-            status=$(docker inspect --format '{{.State.Health.Status}}' media-mcp-check)
-            [ "$status" = healthy ] && break
-            sleep 2
-          done
-          docker logs media-mcp-check
-          test "$status" = healthy
-          test "$(docker inspect --format '{{.Config.User}}' media-mcp)" = app
-          docker rm -f media-mcp-check
+          .github/scripts/check-image.sh media-mcp
 
   publish:
     name: publish image
@@ -119,13 +107,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Image name and tags
+      - name: Image name
         id: names
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           {
             echo "image=${image}"
-            echo "tags=${image}:latest,${image}:${GITHUB_SHA::7}"
+            echo "candidate=${image}:candidate-${GITHUB_SHA::7}"
+            echo "commit=${image}:${GITHUB_SHA::7}"
           } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -140,7 +129,27 @@ jobs:
           target: runtime
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.names.outputs.tags }}
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.names.outputs.candidate }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+      # The image that was pushed is the one that is started, on each platform. Only then does it get the tags
+      # that people use, by its digest, without another build.
+      - name: Start the published image on each platform
+        env:
+          CANDIDATE: ${{ steps.names.outputs.candidate }}
+        run: |
+          docker network create media-mcp-ci
+          docker run -d --name media-mcp-db --network media-mcp-ci \
+            -e POSTGRES_USER=media -e POSTGRES_PASSWORD=test-only-password -e POSTGRES_DB=media \
+            postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+          .github/scripts/check-image.sh "$CANDIDATE" linux/amd64
+          .github/scripts/check-image.sh "$CANDIDATE" linux/arm64
+      - name: Tag it as the commit and as latest
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          CANDIDATE: ${{ steps.names.outputs.candidate }}
+          COMMIT: ${{ steps.names.outputs.commit }}
+        run: docker buildx imagetools create -t "$COMMIT" -t "$IMAGE:latest" "$CANDIDATE"

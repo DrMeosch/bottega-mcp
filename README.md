@@ -729,7 +729,9 @@ docker run -d --name media-mcp --network <open-webui-network> \
   ghcr.io/drmeosch/media-mcp:latest
 ```
 
-[`examples/media-mcp.env`](examples/media-mcp.env) is an example configuration. The image runs as a
+`latest` follows `main`. Once there are releases, use a version tag instead, so that an upgrade is a decision, and
+read [`CHANGELOG.md`](CHANGELOG.md) before each one. [`examples/media-mcp.env`](examples/media-mcp.env) is an
+example configuration. The image runs as a
 non-root user and listens on port 8000. `GET /healthz` answers 200 while the process serves HTTP
 (liveness); `GET /readyz` answers 200 once the database is migrated and the results are loaded, while the
 database and the gateway answer, and 503 otherwise (readiness; see "Readiness"). The image's health check
@@ -894,11 +896,13 @@ Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 ## Development
 
 ```sh
-python -m venv .venv && . .venv/bin/activate
-pip install --require-hashes --no-deps -r requirements-dev.txt
+uv sync && . .venv/bin/activate
 ruff check . && ruff format --check .
-python -m pytest
+mypy
+python -m pytest -n 6
 ```
+
+[uv](https://docs.astral.sh/uv/) installs the dependencies as `uv.lock` pins them, with verified hashes.
 
 The tests are offline: they run the server against a stub gateway and a stub Open WebUI
 ([`tests/stubs.py`](tests/stubs.py)) and never call a real model. The tests that need the database run
@@ -920,16 +924,16 @@ server against them with that model as `MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_MA
 generate a video, then stream its `/images/...` link whole and with a range near the end
 (`curl -r <start>- -o /dev/null <link>`), watching the server's memory stay flat.
 
-Dependencies are pinned with hashes. After changing `pyproject.toml`, regenerate both files:
+Dependencies are pinned with hashes in `uv.lock`. After changing `pyproject.toml`, run `uv lock`; CI checks that
+both match. Dependabot proposes updates every week.
 
-```sh
-uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.14 -o requirements.txt
-uv pip compile pyproject.toml --group dev --generate-hashes --universal --python-version 3.14 \
-  -c requirements.txt -o requirements-dev.txt
-```
+The container image is built on every push to `main`, for linux/amd64 and linux/arm64. It is started on both
+before it is published to `ghcr.io/drmeosch/media-mcp` as `latest` and as the short commit sha.
 
-The container image is built and published to `ghcr.io/drmeosch/media-mcp` (`latest` and the short
-commit sha, for linux/amd64 and linux/arm64) on every push to `main`.
+To release a version: in a pull request, set it in `pyproject.toml` and `src/media_mcp/__init__.py`, run `uv lock`,
+and turn "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md) into `## <version>`. After the merge, push the tag
+`v<version>` on that commit. The image already published for it then gets the tags `<version>` and
+`<major>.<minor>`, and the changelog's section becomes the release notes.
 
 ## License
 
