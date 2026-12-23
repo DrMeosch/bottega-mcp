@@ -611,11 +611,20 @@ class ServerThread:
         self._running: dict[int, concurrent.futures.Future[None]] = {}
         self._thread.start()
 
-    def serve(self, app: object, *, host: str = "127.0.0.1", port: int = 0) -> tuple[str, uvicorn.Server]:
+    def serve(
+        self, app: object, *, host: str = "127.0.0.1", port: int = 0, graceful_seconds: int | None = None
+    ) -> tuple[str, uvicorn.Server]:
+        """`graceful_seconds`: how long a stop waits for open requests (None: until they end)."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
-        config = uvicorn.Config(app, log_level="warning", access_log=False, lifespan="on")
+        config = uvicorn.Config(
+            app,
+            log_level="warning",
+            access_log=False,
+            lifespan="on",
+            timeout_graceful_shutdown=graceful_seconds,
+        )
         server = uvicorn.Server(config)
         self._running[id(server)] = asyncio.run_coroutine_threadsafe(server.serve(sockets=[sock]), self._loop)
         deadline = self._loop.time() + 10

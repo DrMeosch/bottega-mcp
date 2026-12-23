@@ -694,6 +694,13 @@ def test_readiness_follows_the_database_and_health_does_not(stack, proxy):
     eventually(lambda: ready(started) == 200, seconds=30)
 
 
+@pytest.fixture
+def short_waits(monkeypatch):
+    """A call waits a second, not ten, for a database that is away."""
+    monkeypatch.setattr(db, "POOL_TIMEOUT_SECONDS", 1.0)
+
+
+@pytest.mark.usefixtures("short_waits")
 def test_calls_fail_clearly_while_the_database_is_away_and_work_again_after(stack, proxy):
     started = stack.start(public_url=PUBLIC_URL)
     alice = connect(started, ALICE_TOKEN)
@@ -711,6 +718,7 @@ def test_calls_fail_clearly_while_the_database_is_away_and_work_again_after(stac
     assert [item["prompt"] for item in listed(alice, "list_results")["results"]] == ["after", "before"]
 
 
+@pytest.mark.usefixtures("short_waits")
 def test_a_result_made_while_the_database_is_away_is_kept(stack, proxy):
     started = stack.start(public_url=PUBLIC_URL)
     started.gateway.behaviours["model-default"] = Behaviour(delay=1)

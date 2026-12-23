@@ -233,9 +233,12 @@ class Database:
 
     @asynccontextmanager
     async def connection(
-        self, wait_seconds: float = POOL_TIMEOUT_SECONDS
+        self, wait_seconds: float | None = None
     ) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
-        """A connection of the pool. DatabaseUnavailable when there is none in time or the database fails."""
+        """A connection of the pool. DatabaseUnavailable when there is none within `wait_seconds`
+        (POOL_TIMEOUT_SECONDS by default) or the database fails."""
+        if wait_seconds is None:
+            wait_seconds = POOL_TIMEOUT_SECONDS
         try:
             async with self._pool.connection(timeout=wait_seconds) as connection:
                 yield connection
