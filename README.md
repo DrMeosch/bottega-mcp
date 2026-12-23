@@ -663,7 +663,8 @@ and needs a token. Do not route `/metrics` through a public reverse proxy withou
 {"status": "ready", "server": {"ok": true}, "database": {"ok": true}, "gateway": {"ok": true}}
 ```
 
-`server` is false until the database is migrated and the results are loaded; `database` is whether the
+`server` is false until the database is migrated and the results are loaded, and while another server holds the
+database's lock (see "Run"); `database` is whether the
 database answers now; `gateway` whether the gateway answers its model list (`GET <gateway>/models`, which
 costs nothing; asked at most every 20 seconds) and takes the key, with a `detail` when not. The image's
 health check (`python -m media_mcp.healthcheck`) reads the server and database checks only: a gateway that
@@ -745,7 +746,10 @@ files are left alone. A result whose file is missing (for example after starting
 the same database) is marked expired. A lower `MEDIA_MCP_STORE_TTL_SECONDS` or an explicit nonzero
 `MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
 server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
-server per store directory and per database.
+server per store directory and per database: a server holds a lock in the database while it runs. A second one
+waits up to 30 seconds for the first to stop and then refuses to start, so replace a server by stopping the old
+one first (Kubernetes: `strategy: Recreate`; a rolling update that waits for the new server to be ready never
+ends). The lock needs a direct connection to PostgreSQL or a proxy that pools whole sessions.
 
 Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
 roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit

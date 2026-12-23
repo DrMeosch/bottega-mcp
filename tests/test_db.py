@@ -183,3 +183,53 @@ async def test_the_caller_migration_keeps_earlier_rows_and_names_their_tool(data
     ]
     assert float(rows[0][3]) == 0.5
     assert job == (None, None)
+
+
+# --- one server per database ------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_second_server_on_the_database_refuses_to_start(database_url, monkeypatch):
+    monkeypatch.setattr(database, "INSTANCE_WAIT_SECONDS", 0.2)
+    first, second = Database(database_url), Database(database_url)
+    await first.open()
+    try:
+        with pytest.raises(StartupError, match="another media-mcp server is running"):
+            await second.open()
+        assert first.held
+        assert not second.held
+    finally:
+        await second.close()
+        await first.close()
+
+
+@pytest.mark.anyio
+async def test_a_second_server_starts_once_the_first_stopped(database_url):
+    first, second = Database(database_url), Database(database_url)
+    await first.open()
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(second.open)
+        await anyio.sleep(0.3)
+        assert not second.held
+        await first.close()
+    assert second.held
+    await second.close()
+
+
+@pytest.mark.anyio
+async def test_the_lock_is_taken_again_after_the_connection_is_lost(database_url):
+    db = Database(database_url)
+    await db.open()
+    try:
+        async with db.connection() as connection:
+            await connection.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' "
+                "AND classid = %s AND objid = (hashtext(current_schema())::bigint & 4294967295)::oid",
+                (database.INSTANCE_LOCK_ID,),
+            )
+        await db.hold()
+        assert not db.held
+        await db.hold()
+        assert db.held
+    finally:
+        await db.close()

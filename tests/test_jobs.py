@@ -16,8 +16,9 @@ import httpx2
 import psycopg
 import pytest
 
-from media_mcp import jobs
-from media_mcp.db import UNAVAILABLE, Database
+from media_mcp import db, jobs
+from media_mcp.app import create_app
+from media_mcp.db import UNAVAILABLE, Database, StartupError
 from media_mcp.jobs import JobRunner
 from media_mcp.store import StoreWriteError
 from tests.mcp_client import McpClient, ToolResult
@@ -729,3 +730,23 @@ def test_a_result_made_while_the_database_is_away_is_kept(stack, proxy):
     [item] = eventually(lambda: listed(alice, "list_results")["results"], 30)
     assert item["handle"] == checked.handle
     assert item["prompt"] == "through the outage"
+
+
+def test_a_second_server_leaves_the_running_jobs_of_the_first_alone(stack, monkeypatch):
+    monkeypatch.setattr(db, "INSTANCE_WAIT_SECONDS", 0.2)
+    started = stack.start()
+    started.gateway.behaviours["model-default"] = Behaviour(delay=1.5)
+    alice = connect(started, ALICE_TOKEN)
+    job_id = job_of(alice.call("generate_image", prompt="a lighthouse", background=True))
+    eventually(lambda: started.gateway.calls("/v1/images/generations"))
+
+    async def start() -> None:
+        app = create_app(started.settings)
+        async with app.router.lifespan_context(app):
+            raise AssertionError("the second server started")
+
+    with pytest.raises(StartupError):
+        anyio.run(start)
+    assert job_row(started, job_id)["state"] == "running"
+    checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
+    assert len(checked.images) == 1

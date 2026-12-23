@@ -195,10 +195,12 @@ def create_app(settings: Settings) -> Starlette:
         gateway_status: dict[str, Any] = {"ok": problem is None}
         if problem is not None:
             gateway_status["detail"] = problem
-        ok = ready and database_ok and problem is None
+        # Not while another server has the database: both would work on the same jobs and files.
+        serving = ready and db.held
+        ok = serving and database_ok and problem is None
         body = {
             "status": "ready" if ok else "not ready",
-            "server": {"ok": ready},
+            "server": {"ok": serving},
             "database": {"ok": database_ok},
             "gateway": gateway_status,
         }
@@ -252,6 +254,7 @@ def create_app(settings: Settings) -> Starlette:
         while True:
             await anyio.sleep(MAINTENANCE_SECONDS)
             try:
+                await db.hold()
                 await runner.maintain()
                 if time.monotonic() - swept >= SWEEP_SECONDS:
                     swept = time.monotonic()

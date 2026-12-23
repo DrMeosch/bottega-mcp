@@ -4,8 +4,9 @@ The operator creates the database and its role once (README, Database); the serv
 alters a role, a database, a user or a grant. At startup it connects (trying again for a while, so that a
 database that starts after the server is fine), takes an advisory lock, applies the numbered migrations in
 `migrations/` that are not applied yet, each in its own transaction, records them in `schema_migrations`,
-and releases the lock. Then it opens a pool of connections that replaces a connection a database restart
-broke, so that the server works again as soon as the database is back.
+and releases the lock. It then takes a second lock, which it holds while it runs, so that only one server
+works on a database (and its store directory) at a time. Then it opens a pool of connections that replaces a
+connection a database restart broke, so that the server works again as soon as the database is back.
 """
 
 from __future__ import annotations
@@ -47,6 +48,13 @@ CONNECTION_OPTIONS: dict[str, Any] = {
     "keepalives_interval": 10,
     "keepalives_count": 3,
 }
+
+# The advisory lock a server holds while it runs, on a connection of its own: two 32-bit keys, the second made
+# from the schema, so that servers on different schemas of one database do not exclude each other.
+INSTANCE_LOCK_ID = 730_155_216
+# How long a start waits for the server before it to stop, and how long one check of the lock may take.
+INSTANCE_WAIT_SECONDS = 30.0
+INSTANCE_CHECK_SECONDS = 5.0
 
 UNAVAILABLE = "The database of the media server is not available right now; try again in a minute."
 
@@ -146,18 +154,82 @@ class Database:
             name="media-mcp",
         )
         self.migrated = False
+        # The connection that holds the instance lock, and whether it holds it.
+        self._instance: psycopg.AsyncConnection[Any] | None = None
+        self._held = False
+
+    @property
+    def held(self) -> bool:
+        """Whether this server holds the instance lock, as of the last check."""
+        return self._held
 
     async def open(self, *, connect_seconds: float = CONNECT_SECONDS) -> None:
         """Connect (trying again until `connect_seconds` passed), migrate, and open the pool.
 
-        Raises StartupError when the database cannot be reached in that time or a migration fails.
+        Raises StartupError when the database cannot be reached in that time, a migration fails, or another
+        server still runs on the database after INSTANCE_WAIT_SECONDS.
         """
         await prepare(self._url, connect_seconds=connect_seconds)
+        await self._claim()
         self.migrated = True
         await self._pool.open(wait=False)
 
     async def close(self) -> None:
         await self._pool.close()
+        await self._release()
+
+    # --- one server per database -----------------------------------------------------------------------
+
+    async def _claim(self) -> None:
+        """Take the instance lock, waiting for the server that holds it to stop."""
+        deadline = time.monotonic() + INSTANCE_WAIT_SECONDS
+        waiting = False
+        while True:
+            try:
+                if await self._try_lock():
+                    return
+            except psycopg.Error as exc:
+                await self._release()
+                raise StartupError(f"cannot lock the database: {_reason(exc)}") from None
+            if time.monotonic() >= deadline:
+                await self._release()
+                raise StartupError("another media-mcp server is running on this database; stop it first")
+            if not waiting:
+                waiting = True
+                logger.warning("waiting for another media-mcp server on this database to stop")
+            await anyio.sleep(0.5)
+
+    async def _try_lock(self) -> bool:
+        if self._instance is None:
+            self._instance = await psycopg.AsyncConnection.connect(self._url, **CONNECTION_OPTIONS)
+        cursor = await self._instance.execute(
+            "SELECT pg_try_advisory_lock(%s, hashtext(current_schema()))", (INSTANCE_LOCK_ID,)
+        )
+        row = await cursor.fetchone()
+        self._held = bool(row and row[0])
+        return self._held
+
+    async def _release(self) -> None:
+        self._held = False
+        connection, self._instance = self._instance, None
+        if connection is not None:
+            await connection.close()
+
+    async def hold(self) -> None:
+        """Check that the instance lock is still held, and take it again when the database dropped the
+        connection that held it. While another server has it, `held` is False and that is logged."""
+        try:
+            with anyio.fail_after(INSTANCE_CHECK_SECONDS):
+                if self._held and self._instance is not None:
+                    await self._instance.execute("SELECT 1")
+                    return
+                if await self._try_lock():
+                    logger.info("holding the lock of the database again")
+                    return
+        except TimeoutError, psycopg.Error:
+            await self._release()  # the database is away: tried again at the next round
+            return
+        logger.error("another media-mcp server is running on this database; stop one of them")
 
     @asynccontextmanager
     async def connection(
