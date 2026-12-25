@@ -143,7 +143,7 @@ async def read_form(
 def _too_large(limits: FormLimits) -> str:
     return (
         f"The upload is too large: at most {limits.files} images of at most {_megabytes(limits.file_bytes)} "
-        "each (MEDIA_MCP_MAX_INPUT_IMAGES, MEDIA_MCP_MAX_IMAGE_MB)."
+        "each (BOTTEGA_MCP_MAX_INPUT_IMAGES, BOTTEGA_MCP_MAX_IMAGE_MB)."
     )
 
 
@@ -237,7 +237,7 @@ class _Reader:
             if len(part.data) > self.limits.file_bytes:
                 raise UploadRefused(
                     413,
-                    f"A file is larger than {_megabytes(self.limits.file_bytes)} (MEDIA_MCP_MAX_IMAGE_MB).",
+                    f"A file is larger than {_megabytes(self.limits.file_bytes)} (BOTTEGA_MCP_MAX_IMAGE_MB).",
                 )
         else:
             self.text_bytes += end - start
@@ -253,7 +253,8 @@ class _Reader:
         self.files += 1
         if self.files > self.limits.files:
             raise UploadRefused(
-                413, f"Too many images: at most {self.limits.files} per request (MEDIA_MCP_MAX_INPUT_IMAGES)."
+                413,
+                f"Too many images: at most {self.limits.files} per request (BOTTEGA_MCP_MAX_INPUT_IMAGES).",
             )
 
     def part_end(self) -> None:

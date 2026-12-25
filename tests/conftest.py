@@ -13,8 +13,8 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from starlette.applications import Starlette
 
-from media_mcp.app import create_app
-from media_mcp.config import Settings
+from bottega_mcp.app import create_app
+from bottega_mcp.config import Settings
 from tests.db_proxy import Proxy
 from tests.mcp_client import McpClient
 from tests.stubs import TEST_GATEWAY_KEY, GatewayStub, OpenWebUIStub, ServerThread
@@ -22,7 +22,7 @@ from tests.stubs import TEST_GATEWAY_KEY, GatewayStub, OpenWebUIStub, ServerThre
 
 @dataclasses.dataclass
 class Stack:
-    """The stubs plus a running media-mcp server configured against them."""
+    """The stubs plus a running bottega-mcp server configured against them."""
 
     openwebui: OpenWebUIStub
     openwebui_url: str
@@ -82,7 +82,7 @@ class Stack:
 
 # A PostgreSQL server for the tests that need the database: each test gets a schema of its own, dropped
 # after it. Unset, those tests are skipped, except in CI, where they must run.
-TEST_DATABASE_ENV = "MEDIA_MCP_TEST_DATABASE_URL"
+TEST_DATABASE_ENV = "BOTTEGA_MCP_TEST_DATABASE_URL"
 
 
 @pytest.fixture(scope="session")

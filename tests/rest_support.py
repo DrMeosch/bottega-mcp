@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx2
 
-from media_mcp.access import ClientToken
+from bottega_mcp.access import ClientToken
 from tests.stubs import ALICE_ID
 
 # Dummy values, never real tokens.

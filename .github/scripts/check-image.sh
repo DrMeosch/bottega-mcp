@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Start a runtime image against the disposable database of the workflow (the network media-mcp-ci) and wait until
+# Start a runtime image against the disposable database of the workflow (the network bottega-mcp-ci) and wait until
 # its own health check passes: check-image.sh IMAGE [PLATFORM]
 set -euo pipefail
 
 image=$1
 platform=${2:-}
-name=media-mcp-check
+name=bottega-mcp-check
 
 docker rm -f "$name" > /dev/null 2>&1 || true
 # An emulated platform needs minutes for its first start, so its health check gets a longer start period.
-docker run -d --name "$name" --network media-mcp-ci ${platform:+--platform "$platform" --pull always} \
+docker run -d --name "$name" --network bottega-mcp-ci ${platform:+--platform "$platform" --pull always} \
   --health-start-period 300s --health-timeout 60s \
-  -e MEDIA_MCP_GATEWAY_URL=http://127.0.0.1:9/v1 \
-  -e MEDIA_MCP_DEFAULT_MODEL=check \
-  -e MEDIA_MCP_OPENWEBUI_URL=http://127.0.0.1:9 \
-  -e MEDIA_MCP_DATABASE_URL=postgresql://media:test-only-password@media-mcp-db:5432/media \
+  -e BOTTEGA_MCP_GATEWAY_URL=http://127.0.0.1:9/v1 \
+  -e BOTTEGA_MCP_DEFAULT_MODEL=check \
+  -e BOTTEGA_MCP_OPENWEBUI_URL=http://127.0.0.1:9 \
+  -e BOTTEGA_MCP_DATABASE_URL=postgresql://media:test-only-password@bottega-mcp-db:5432/media \
   "$image"
 
 status=starting

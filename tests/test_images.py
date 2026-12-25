@@ -5,7 +5,7 @@ import io
 import pytest
 from PIL import Image, PngImagePlugin
 
-from media_mcp import images
+from bottega_mcp import images
 from tests.stubs import GROUND, MARK, mask_png, png, turned_photo
 
 

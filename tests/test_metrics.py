@@ -11,9 +11,9 @@ import anyio
 import httpx2
 import pytest
 
-from media_mcp import healthcheck
-from media_mcp.db import Database
-from media_mcp.stats import DIMENSIONS, Statistics
+from bottega_mcp import healthcheck
+from bottega_mcp.db import Database
+from bottega_mcp.stats import DIMENSIONS, Statistics
 from tests.rest_support import ADMIN_TOKEN, ALICE_PERSONAL_TOKEN, REST_SETTINGS, SERVICE_TOKEN, RestClient
 from tests.stubs import ALICE_ID, ALICE_TOKEN, Behaviour
 
@@ -46,14 +46,14 @@ def test_metrics_count_calls_jobs_and_spend_without_naming_users_or_tokens(stack
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     found = samples(response.text)
-    assert found['media_mcp_tool_calls_total{outcome="ok",surface="rest",tool="generate_image"}'] == 2
-    assert found['media_mcp_tool_calls_total{outcome="not_found",surface="rest",tool="check_job"}'] == 1
-    assert found['media_mcp_tool_calls_total{outcome="ok",surface="mcp",tool="list_results"}'] == 1
-    assert found['media_mcp_tool_call_duration_seconds_count{tool="generate_image"}'] == 2
-    assert found['media_mcp_jobs{state="succeeded"}'] == 2
-    assert found['media_mcp_jobs{state="running"}'] == 0
-    assert found['media_mcp_spend_total{model="model-default",tool="generate_image"}'] == pytest.approx(0.5)
-    assert found["media_mcp_database_up"] == 1
+    assert found['bottega_mcp_tool_calls_total{outcome="ok",surface="rest",tool="generate_image"}'] == 2
+    assert found['bottega_mcp_tool_calls_total{outcome="not_found",surface="rest",tool="check_job"}'] == 1
+    assert found['bottega_mcp_tool_calls_total{outcome="ok",surface="mcp",tool="list_results"}'] == 1
+    assert found['bottega_mcp_tool_call_duration_seconds_count{tool="generate_image"}'] == 2
+    assert found['bottega_mcp_jobs{state="succeeded"}'] == 2
+    assert found['bottega_mcp_jobs{state="running"}'] == 0
+    assert found['bottega_mcp_spend_total{model="model-default",tool="generate_image"}'] == pytest.approx(0.5)
+    assert found["bottega_mcp_database_up"] == 1
     for private in (ALICE_ID, "alice-laptop", ALICE_PERSONAL_TOKEN, "secret prompt", handle, "openwebui"):
         assert private not in response.text
     labels = set(re.findall(r"(\w+)=\"", response.text))
@@ -72,9 +72,9 @@ def test_the_spend_comes_from_the_database_and_survives_a_restart(stack):
     found = samples(
         httpx2.get(restarted.url + "/metrics", headers={"Authorization": f"Bearer {SERVICE_TOKEN}"}).text
     )
-    assert found['media_mcp_spend_total{model="model-default",tool="generate_image"}'] == pytest.approx(0.1)
-    assert found['media_mcp_jobs{state="succeeded"}'] == 1
-    assert not any(name.startswith("media_mcp_tool_calls_total{") for name in found)
+    assert found['bottega_mcp_spend_total{model="model-default",tool="generate_image"}'] == pytest.approx(0.1)
+    assert found['bottega_mcp_jobs{state="succeeded"}'] == 1
+    assert not any(name.startswith("bottega_mcp_tool_calls_total{") for name in found)
 
 
 @pytest.mark.parametrize(
@@ -105,7 +105,7 @@ def readiness(started) -> tuple[int, dict]:
 
 def test_readiness_reports_the_database_and_the_gateway_separately(stack, proxy, monkeypatch):
     started = stack.start()
-    monkeypatch.setenv("MEDIA_MCP_PORT", started.url.rsplit(":", 1)[1])
+    monkeypatch.setenv("BOTTEGA_MCP_PORT", started.url.rsplit(":", 1)[1])
     assert readiness(started) == (
         200,
         {"status": "ready", "server": {"ok": True}, "database": {"ok": True}, "gateway": {"ok": True}},
@@ -126,7 +126,7 @@ def test_a_failing_gateway_makes_the_server_not_ready_but_still_healthy(
     stack, monkeypatch, gateway_status, detail
 ):
     started = stack.start()
-    monkeypatch.setenv("MEDIA_MCP_PORT", started.url.rsplit(":", 1)[1])
+    monkeypatch.setenv("BOTTEGA_MCP_PORT", started.url.rsplit(":", 1)[1])
     started.gateway.models_status = gateway_status
     status, body = readiness(started)
     assert status == 503
@@ -147,7 +147,7 @@ def test_an_unreachable_gateway_makes_the_server_not_ready(stack):
 
 
 def test_the_health_check_fails_when_nothing_answers(monkeypatch):
-    monkeypatch.setenv("MEDIA_MCP_PORT", "9")
+    monkeypatch.setenv("BOTTEGA_MCP_PORT", "9")
     assert healthcheck.main() == 1
 
 
@@ -162,7 +162,7 @@ def spending(stack):
 
     def spent() -> dict[tuple[str, str], float]:
         response = httpx2.get(started.url + "/metrics", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"})
-        pattern = re.compile(r'media_mcp_spend_total{model="(.+)",tool="(.+)"}')
+        pattern = re.compile(r'bottega_mcp_spend_total{model="(.+)",tool="(.+)"}')
         matches = ((pattern.fullmatch(name), value) for name, value in samples(response.text).items())
         return {(match[2], match[1]): value for match, value in matches if match}
 
@@ -222,4 +222,4 @@ def test_a_cancelled_video_counts_once_also_across_a_restart(spending):
         again.close()
     response = httpx2.get(started.url + "/metrics", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"})
     found = samples(response.text)
-    assert found['media_mcp_spend_total{model="video-default",tool="generate_video"}'] == 1.25
+    assert found['bottega_mcp_spend_total{model="video-default",tool="generate_video"}'] == 1.25

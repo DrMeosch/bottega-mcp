@@ -8,7 +8,7 @@ import re
 import httpx2
 import pytest
 
-from media_mcp import videos
+from bottega_mcp import videos
 from tests.mcp_client import McpClient
 from tests.stubs import (
     ALICE_API_KEY,
@@ -143,7 +143,7 @@ def test_without_a_public_url_video_generation_is_not_offered(stack, caplog):
     info = client.initialize()
     assert "generate_video" not in {tool["name"] for tool in client.list_tools()}
     assert "video" not in info.get("instructions", "").lower()
-    assert "MEDIA_MCP_PUBLIC_URL" in caplog.text
+    assert "BOTTEGA_MCP_PUBLIC_URL" in caplog.text
 
 
 @pytest.mark.parametrize(("aspect", "size"), [("16:9", "1280x720"), ("9:16", "720x1280")])

@@ -1,4 +1,4 @@
-# Working on media-mcp
+# Working on bottega-mcp
 
 Rules for coding agents, and for people. What the server does and every setting are in the [README](README.md).
 
@@ -6,8 +6,8 @@ Rules for coding agents, and for people. What the server does and every setting 
 
 ```sh
 uv sync && . .venv/bin/activate
-docker run -d --name media-mcp-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:5432:5432 postgres:17
-export CI=1 MEDIA_MCP_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/postgres
+docker run -d --name bottega-mcp-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:5432:5432 postgres:17
+export CI=1 BOTTEGA_MCP_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/postgres
 
 ruff check . && ruff format --check .
 mypy
@@ -21,7 +21,7 @@ nothing.
 
 ## Where things are
 
-| Module (`src/media_mcp/`) | Holds |
+| Module (`src/bottega_mcp/`) | Holds |
 |---|---|
 | `tools.py` | Every tool, defined once; MCP, REST and OpenAPI all come from it. Text the chat model reads |
 | `service.py` | What a tool call does: checks, inputs, model calls, the answer |
@@ -57,7 +57,7 @@ nothing.
 
 ## What changes together
 
-- A setting: `config.py`, the README's table, `examples/media-mcp.env`, `tests/test_config.py`.
+- A setting: `config.py`, the README's table, `examples/bottega-mcp.env`, `tests/test_config.py`.
 - A tool or argument: `tools.py`, its skill in `skills/`, the README's table of tools.
 - The database: a new file in `migrations/` with the next free number. Never edit one that is on `main`; when
   another branch took your number, take the next one.
@@ -76,6 +76,6 @@ nothing.
 
 ## Pull requests
 
-One issue, one branch. The title is a conventional commit (`fix(media_mcp): ...`), the text follows the template.
+One issue, one branch. The title is a conventional commit (`fix(bottega_mcp): ...`), the text follows the template.
 When the code disagrees with the issue, stop and say so there. Report a vulnerability privately
 ([SECURITY.md](SECURITY.md)), never in an issue or a pull request.

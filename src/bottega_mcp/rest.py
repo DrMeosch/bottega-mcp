@@ -3,7 +3,7 @@
 `POST /api/v1/tools/<tool name>` takes the tool's arguments as a JSON object (the same as MCP; an empty
 body is `{}`) and answers the tool's content blocks, the result it carries (its handle, link and cost)
 and its job, or `{"error": <the text MCP answers>}` with the HTTP status of the error's kind. Every
-route needs a client token of media-mcp (`access.py`). `GET /openapi.json` describes every tool route
+route needs a client token of bottega-mcp (`access.py`). `GET /openapi.json` describes every tool route
 (operationId = tool name), and `GET /docs` shows it with Swagger UI served from this package.
 """
 
@@ -37,12 +37,12 @@ CHAT_ID_HEADER = "X-OpenWebUI-Chat-Id"
 MAX_BODY_BYTES = 1024 * 1024
 
 REST_OFF = (
-    "REST is off on this server: no client tokens are configured (MEDIA_MCP_TOKENS, MEDIA_MCP_USER_TOKENS, "
-    "MEDIA_MCP_ADMIN_TOKENS)."
+    "REST is off on this server: no client tokens are configured (BOTTEGA_MCP_TOKENS, "
+    "BOTTEGA_MCP_USER_TOKENS, BOTTEGA_MCP_ADMIN_TOKENS)."
 )
-NO_TOKEN = "A client token of media-mcp is required: Authorization: Bearer <token>."  # noqa: S105
+NO_TOKEN = "A client token of bottega-mcp is required: Authorization: Bearer <token>."  # noqa: S105
 NO_SECRET = (
-    f"{JWT_HEADER} cannot be checked: this server has no MEDIA_MCP_OPENWEBUI_JWT_SECRET (the secret Open "
+    f"{JWT_HEADER} cannot be checked: this server has no BOTTEGA_MCP_OPENWEBUI_JWT_SECRET (the secret Open "
     "WebUI signs it with, FORWARD_USER_INFO_HEADER_JWT_SECRET)."
 )
 
@@ -67,7 +67,7 @@ DOCS_PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>media-mcp API</title>
+<title>bottega-mcp API</title>
 <link rel="stylesheet" href="docs/swagger-ui.css">
 </head>
 <body>
@@ -252,12 +252,12 @@ def openapi_document(registry: Registry) -> dict[str, Any]:
     return {
         "openapi": "3.1.0",
         "info": {
-            "title": "media-mcp",
+            "title": "bottega-mcp",
             "version": __version__,
             "description": (
                 "Image and video generation and editing. Every tool of the MCP endpoint (/mcp) is also a "
                 "POST route here, with the same arguments and answers. Authenticate with a client token "
-                "of media-mcp (Authorization: Bearer). A service token acts for the Open WebUI user in "
+                "of bottega-mcp (Authorization: Bearer). A service token acts for the Open WebUI user in "
                 f"the signed {JWT_HEADER} header; a personal token for its own user."
             ),
             "license": {"name": "MIT", "identifier": "MIT"},
@@ -269,8 +269,8 @@ def openapi_document(registry: Registry) -> dict[str, Any]:
                 "bearer": {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "A client token of media-mcp (MEDIA_MCP_TOKENS, MEDIA_MCP_USER_TOKENS, "
-                    "MEDIA_MCP_ADMIN_TOKENS)",
+                    "description": "A client token of bottega-mcp (BOTTEGA_MCP_TOKENS, "
+                    "BOTTEGA_MCP_USER_TOKENS, BOTTEGA_MCP_ADMIN_TOKENS)",
                 }
             },
         },

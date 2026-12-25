@@ -42,18 +42,18 @@ class _DatabaseCollector(Collector):
 
     def collect(self) -> Iterable[Metric]:
         up = GaugeMetricFamily(
-            "media_mcp_database_up", "Whether the database answered the metrics queries of this scrape."
+            "bottega_mcp_database_up", "Whether the database answered the metrics queries of this scrape."
         )
         up.add_metric([], 1 if self.snapshot.database_up else 0)
         yield up
         if self.snapshot.jobs is not None:
-            jobs = GaugeMetricFamily("media_mcp_jobs", "Jobs in the database, by state.", labels=["state"])
+            jobs = GaugeMetricFamily("bottega_mcp_jobs", "Jobs in the database, by state.", labels=["state"])
             for state in ("running", "succeeded", "failed", "cancelled"):
                 jobs.add_metric([state], self.snapshot.jobs.get(state, 0))
             yield jobs
         if self.snapshot.spend is not None:
             spend = CounterMetricFamily(
-                "media_mcp_spend",
+                "bottega_mcp_spend",
                 "What the gateway reported the calls cost, of the results in the database and of the "
                 "failed and cancelled calls, by tool and model, in the gateway's currency (LiteLLM: "
                 "US dollars).",
@@ -73,21 +73,21 @@ class Metrics:
     def __init__(self) -> None:
         self.registry = CollectorRegistry(auto_describe=True)
         self._calls = Counter(
-            "media_mcp_tool_calls",
+            "bottega_mcp_tool_calls",
             "Tool calls since the start, by tool, surface (mcp, rest or studio) and outcome "
             "(ok or the error kind).",
             ["tool", "surface", "outcome"],
             registry=self.registry,
         )
         self._duration = Histogram(
-            "media_mcp_tool_call_duration_seconds",
+            "bottega_mcp_tool_call_duration_seconds",
             "How long tool calls took, by tool.",
             ["tool"],
             buckets=DURATION_BUCKETS,
             registry=self.registry,
         )
         self._sign_ins = Counter(
-            "media_mcp_admin_sign_ins",
+            "bottega_mcp_admin_sign_ins",
             "Sign-ins of the admin pages since the start, by outcome: ok, failed (wrong username or "
             "password), limited (too many failures of the client), busy (too many checks waiting), refused "
             "(no valid form token, or a cross-site post).",

@@ -15,10 +15,10 @@ import anyio
 import psycopg
 import pytest
 
-from media_mcp import posters
-from media_mcp import store as store_module
-from media_mcp.db import Database, DatabaseUnavailable
-from media_mcp.store import (
+from bottega_mcp import posters
+from bottega_mcp import store as store_module
+from bottega_mcp.db import Database, DatabaseUnavailable
+from bottega_mcp.store import (
     MIB,
     POSTER_SUFFIX,
     MediaStore,
@@ -262,7 +262,7 @@ async def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, 
     store = await new_store(directory, db, max_bytes=100, clock=clock)
     first = await put(store, ALICE, 60)
     clock.now += 10
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         await put(store, ALICE, 60)
     [record] = [r for r in caplog.records if r.levelname == "WARNING"]
     assert first.handle in record.getMessage()
@@ -271,7 +271,7 @@ async def test_evicting_a_result_that_has_not_expired_logs_a_warning(directory, 
 
 def stub_free(monkeypatch, store, free):
     monkeypatch.setattr(
-        "media_mcp.store.shutil.disk_usage", lambda _: type("Usage", (), {"free": free(store)})()
+        "bottega_mcp.store.shutil.disk_usage", lambda _: type("Usage", (), {"free": free(store)})()
     )
 
 
@@ -281,13 +281,13 @@ async def test_free_space_reserve_evicts_oldest_results_just_enough(directory, d
     second = await put(store, ALICE, 60)
     # Free space is 40 until the first result is gone, then 100: one deletion covers the shortfall of 10.
     stub_free(monkeypatch, store, lambda s: 40 if s.get(ALICE, first.handle) else 100)
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         third = await put(store, BOB, 60)
     assert store.get(ALICE, first.handle) is None
     assert store.get(ALICE, second.handle) == second
     assert store.get(BOB, third.handle) == third
     assert first.handle in caplog.text
-    assert "MEDIA_MCP_STORE_MAX_MB" not in caplog.text
+    assert "BOTTEGA_MCP_STORE_MAX_MB" not in caplog.text
     # The evicted result keeps its row, marked as evicted.
     kept = await rows(db)
     assert kept[first.handle]["expired_reason"] == "evicted"
@@ -300,10 +300,10 @@ async def test_unreachable_reserve_with_room_for_the_new_result_deletes_nothing(
     store = await new_store(directory, db, max_bytes=0, min_free_bytes=10_000_000)
     kept = [await put(store, ALICE, 60), await put(store, BOB, 60)]
     stub_free(monkeypatch, store, lambda s: 1_000_000)
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         new = await put(store, ALICE, 60)
     assert all(store.get(entry.scope, entry.handle) == entry for entry in [*kept, new])
-    assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+    assert "BOTTEGA_MCP_STORE_MIN_FREE_MB" in caplog.text
 
 
 async def test_make_room_deletes_the_oldest_results_only_as_far_as_needed(directory, db, monkeypatch):
@@ -594,7 +594,7 @@ class AwayDatabase(Database):
 
     def connection(self, *args, **kwargs):
         if self.away:
-            from media_mcp.db import DatabaseUnavailable
+            from bottega_mcp.db import DatabaseUnavailable
 
             raise DatabaseUnavailable()
         return super().connection(*args, **kwargs)
@@ -839,7 +839,7 @@ async def test_make_room_and_the_reserve_never_delete_a_pin(directory, db, monke
     await store.pin("alice", pinned.handle, by="alice")
     stub_free(monkeypatch, store, lambda s: 0)
     stub_free(monkeypatch, store, lambda s: 4096 + 1_000 - 50)
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         assert store.make_room(1_000) == 1
         assert "pinned results hold the room" not in caplog.text  # no pin is in the way of the first
         stub_free(monkeypatch, store, lambda s: 0)
@@ -848,11 +848,11 @@ async def test_make_room_and_the_reserve_never_delete_a_pin(directory, db, monke
     assert store.get(ALICE, pinned.handle) is not None
     assert store.get(ALICE, other.handle) is None
     # the reserve cannot be restored by deleting what is not pinned: the new result is kept, the pin too
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         new = await put(store, BOB, 60)
     assert store.get(BOB, new.handle) == new
     assert store.get(ALICE, pinned.handle) is not None
-    assert "MEDIA_MCP_STORE_MIN_FREE_MB" in caplog.text
+    assert "BOTTEGA_MCP_STORE_MIN_FREE_MB" in caplog.text
     # pinned bytes count
     assert store.size_bytes == 120
 
@@ -864,7 +864,7 @@ async def test_pins_survive_a_restart_with_a_lower_ttl_and_byte_limit(directory,
     newest = await put(old, ALICE, 10)
     await old.pin("alice", pinned.handle, by="alice")
     clock.now += 30
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         store = await new_store(directory, db, max_bytes=45, ttl=10, clock=clock)
     kept = store.get(ALICE, pinned.handle)
     assert kept is not None
@@ -880,7 +880,7 @@ async def test_only_pins_over_a_lowered_byte_limit_are_kept_with_a_warning(direc
     old = await new_store(directory, db, max_bytes=100, pin_max_bytes=100)
     pinned = await put(old, ALICE, 60)
     await old.pin("alice", pinned.handle, by="alice")
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         store = await new_store(directory, db, max_bytes=50)
     assert store.get(ALICE, pinned.handle) is not None
     assert "unpin or delete" in caplog.text
@@ -920,7 +920,7 @@ async def test_delete_removes_the_file_and_keeps_the_row(directory, db):
 
 
 async def test_a_pin_or_delete_while_the_database_is_away_changes_nothing(directory, database_url):
-    from media_mcp.db import DatabaseUnavailable
+    from bottega_mcp.db import DatabaseUnavailable
 
     db = AwayDatabase(database_url)
     await db.open()
@@ -1002,7 +1002,7 @@ async def test_a_poster_that_cannot_be_written_is_still_returned_and_never_fails
     def full(*_args):
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr("media_mcp.store.posters.extract", frame)
+    monkeypatch.setattr("bottega_mcp.store.posters.extract", frame)
     monkeypatch.setattr(store, "_write_atomically", full)
     assert await store.poster(video) == b"jpeg"
     assert await store.poster(video) is None  # not tried again
@@ -1024,7 +1024,7 @@ def stub_poster(monkeypatch, size: int) -> None:
     async def frame(_path):
         return b"j" * size
 
-    monkeypatch.setattr("media_mcp.store.posters.extract", frame)
+    monkeypatch.setattr("bottega_mcp.store.posters.extract", frame)
 
 
 async def test_the_default_pin_limit_with_a_cap_is_a_share_of_the_cap_less_the_room_of_a_new_result(
@@ -1065,7 +1065,7 @@ async def test_the_default_pin_limit_without_a_cap_follows_the_free_space(direct
     def unreadable(_):
         raise OSError(errno.EIO, "I/O error")
 
-    monkeypatch.setattr("media_mcp.store.shutil.disk_usage", unreadable)
+    monkeypatch.setattr("bottega_mcp.store.shutil.disk_usage", unreadable)
     assert store.pin_limit() == store.size_bytes // 2
 
 
@@ -1113,7 +1113,7 @@ async def test_pins_over_a_lowered_limit_are_kept_and_new_pins_wait_until_they_a
     first, second, third = await put(old, ALICE, 30), await put(old, ALICE, 30), await put(old, ALICE, 10)
     await old.pin("alice", first.handle, by="alice")
     await old.pin("alice", second.handle, by="alice")
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         store = await new_store(directory, db, max_bytes=100, pin_max_bytes=40)
     assert "more than the pin limit" in caplog.text
     assert store.get(ALICE, first.handle).pinned  # type: ignore[union-attr]
@@ -1186,7 +1186,7 @@ async def test_a_full_volume_shrinks_the_limit_keeps_pins_and_still_stores_new_r
     with pytest.raises(PinLimitError):
         await store.pin("alice", unpinned[-1].handle, by="alice")
     # a new result of the largest size still stores: results that are not pinned make room
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         new = await put(store, BOB, headroom)
     assert store.get(BOB, new.handle) == new
     assert store.get(ALICE, kept.handle).pinned  # type: ignore[union-attr]
@@ -1312,13 +1312,13 @@ async def test_each_refusal_says_what_would_help(directory, db):
     assert "pinning is off right now" in refusal
     assert "budget is 100 MB" in refusal
     assert "150 MB of it is kept for the largest new result" in refusal
-    assert "MEDIA_MCP_STORE_MAX_MB" in refusal
+    assert "BOTTEGA_MCP_STORE_MAX_MB" in refusal
     assert "Unpin" not in refusal
     assert "delete" not in refusal
 
 
 async def test_the_start_warns_when_pinning_is_off(directory, db, caplog):
-    with caplog.at_level("WARNING", logger="media_mcp.store"):
+    with caplog.at_level("WARNING", logger="bottega_mcp.store"):
         await new_store(directory, db, max_bytes=100 * MIB, headroom_bytes=150 * MIB)
     assert "pinning is off" in caplog.text
 
@@ -1372,7 +1372,7 @@ async def test_an_unpin_that_waits_for_its_transaction_keeps_a_poster_counted_me
 async def test_a_fresh_install_pins_up_to_a_share_of_the_room_and_keeps_the_room_of_a_new_result(
     directory, db, monkeypatch
 ):
-    from media_mcp.config import Settings
+    from bottega_mcp.config import Settings
     from tests.test_config import example_env
 
     settings = Settings.from_env(example_env())

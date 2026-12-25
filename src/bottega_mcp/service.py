@@ -78,8 +78,8 @@ MCP_CLIENT = "openwebui"
 
 NO_USER = (
     "This call acts for no user. A REST call with a service token acts for the user in the "
-    "X-OpenWebUI-User-Jwt header that Open WebUI signs (it needs MEDIA_MCP_OPENWEBUI_JWT_SECRET); an "
-    "admin token needs that header to make a result. A personal token (MEDIA_MCP_USER_TOKENS) acts for "
+    "X-OpenWebUI-User-Jwt header that Open WebUI signs (it needs BOTTEGA_MCP_OPENWEBUI_JWT_SECRET); an "
+    "admin token needs that header to make a result. A personal token (BOTTEGA_MCP_USER_TOKENS) acts for "
     "its own user."
 )
 OTHER_USER = "Only an admin token may name another user's results or jobs. Leave `user` out for your own."
@@ -322,7 +322,7 @@ class MediaService:
         """A new gallery link of the user and its expiry; with `end_earlier`, all links made before stop
         working. DatabaseUnavailable when that cannot be written."""
         if self._links is None:
-            raise ToolFailure("The gallery is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL).")
+            raise ToolFailure("The gallery is off: this server has no public URL (BOTTEGA_MCP_PUBLIC_URL).")
         if end_earlier and self._generations is not None:
             await self._generations.end_links(user_id)
         return self._links.gallery_url(user_id, fresh=True)
@@ -556,7 +556,7 @@ class MediaService:
     def _check_video_links(self) -> None:
         if self._links is None:
             raise ToolFailure(
-                "Video generation is off: this server has no public URL (MEDIA_MCP_PUBLIC_URL)."
+                "Video generation is off: this server has no public URL (BOTTEGA_MCP_PUBLIC_URL)."
             )
 
     def _check_seconds(self, seconds: int | None) -> None:

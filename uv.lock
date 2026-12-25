@@ -160,6 +160,53 @@ wheels = [
 ]
 
 [[package]]
+name = "bottega-mcp"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "argon2-cffi" },
+    { name = "httpx2" },
+    { name = "mcp" },
+    { name = "pillow" },
+    { name = "prometheus-client" },
+    { name = "psycopg", extra = ["binary", "pool"] },
+    { name = "python-multipart" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "mypy" },
+    { name = "openapi-spec-validator" },
+    { name = "pytest" },
+    { name = "pytest-xdist" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "argon2-cffi", specifier = "==25.1.0" },
+    { name = "httpx2", specifier = "==2.18.1" },
+    { name = "mcp", specifier = "==2.3.0" },
+    { name = "pillow", specifier = "==13.0.0" },
+    { name = "prometheus-client", specifier = "==0.26.0" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = "==3.3.10" },
+    { name = "python-multipart", specifier = "==0.0.34" },
+    { name = "starlette", specifier = "==1.10.0" },
+    { name = "uvicorn", specifier = "==0.56.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "mypy", specifier = "==2.5.0" },
+    { name = "openapi-spec-validator", specifier = "==0.9.0" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "pytest-xdist", specifier = "==3.9.0" },
+    { name = "ruff", specifier = "==0.17.7" },
+]
+
+[[package]]
 name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
@@ -571,53 +618,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/9e/2d/7c251e34207f6c51000312fc8839111ac45cfe02023f90b44e7f1051dd8e/mcp_types-2.3.0.tar.gz", hash = "sha256:d1e46549edb35ee19a94940fcee6d1addd7e589ab7ea92dda83f5d84781fc362", size = 65898, upload-time = "2026-10-02T22:06:57.863Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ce/48/32583066b155bb5d4507e7887dc88ee23118cc4de8e2a12870c49719e2a8/mcp_types-2.3.0-py3-none-any.whl", hash = "sha256:968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d", size = 69108, upload-time = "2026-10-02T22:06:54.099Z" },
-]
-
-[[package]]
-name = "media-mcp"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "argon2-cffi" },
-    { name = "httpx2" },
-    { name = "mcp" },
-    { name = "pillow" },
-    { name = "prometheus-client" },
-    { name = "psycopg", extra = ["binary", "pool"] },
-    { name = "python-multipart" },
-    { name = "starlette" },
-    { name = "uvicorn" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "mypy" },
-    { name = "openapi-spec-validator" },
-    { name = "pytest" },
-    { name = "pytest-xdist" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "argon2-cffi", specifier = "==25.1.0" },
-    { name = "httpx2", specifier = "==2.18.1" },
-    { name = "mcp", specifier = "==2.3.0" },
-    { name = "pillow", specifier = "==13.0.0" },
-    { name = "prometheus-client", specifier = "==0.26.0" },
-    { name = "psycopg", extras = ["binary", "pool"], specifier = "==3.3.10" },
-    { name = "python-multipart", specifier = "==0.0.34" },
-    { name = "starlette", specifier = "==1.10.0" },
-    { name = "uvicorn", specifier = "==0.56.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy", specifier = "==2.5.0" },
-    { name = "openapi-spec-validator", specifier = "==0.9.0" },
-    { name = "pytest", specifier = "==9.2.0" },
-    { name = "pytest-xdist", specifier = "==3.9.0" },
-    { name = "ruff", specifier = "==0.17.7" },
 ]
 
 [[package]]

@@ -21,10 +21,10 @@ import psycopg
 import pytest
 from PIL import Image
 
-from media_mcp import db as database
-from media_mcp import gallery, pages
-from media_mcp.links import LinkSigner
-from media_mcp.store import PinUsage, pin_refusal
+from bottega_mcp import db as database
+from bottega_mcp import gallery, pages
+from bottega_mcp.links import LinkSigner
+from bottega_mcp.store import PinUsage, pin_refusal
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import (
     ALICE_ID,

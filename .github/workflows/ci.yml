@@ -33,7 +33,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      MEDIA_MCP_TEST_DATABASE_URL: postgresql://media:test-only-password@127.0.0.1:5432/media
+      BOTTEGA_MCP_TEST_DATABASE_URL: postgresql://media:test-only-password@127.0.0.1:5432/media
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,23 +76,23 @@ jobs:
           persist-credentials: false
       - name: Start a disposable database
         run: |
-          docker network create media-mcp-ci
-          docker run -d --name media-mcp-db --network media-mcp-ci \
+          docker network create bottega-mcp-ci
+          docker run -d --name bottega-mcp-db --network bottega-mcp-ci \
             -e POSTGRES_USER=media -e POSTGRES_PASSWORD=test-only-password -e POSTGRES_DB=media \
             postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
       # The whole suite runs in the job above. Here only what depends on the image: ffmpeg, the user, the
       # installed packages and the database driver.
       - name: Run the tests that depend on the image in the test image
         run: |
-          docker build --target test -t media-mcp-test .
-          docker run --rm --network media-mcp-ci -e CI=1 \
-            -e MEDIA_MCP_TEST_DATABASE_URL=postgresql://media:test-only-password@media-mcp-db:5432/media \
-            media-mcp-test python -m pytest -p no:cacheprovider \
+          docker build --target test -t bottega-mcp-test .
+          docker run --rm --network bottega-mcp-ci -e CI=1 \
+            -e BOTTEGA_MCP_TEST_DATABASE_URL=postgresql://media:test-only-password@bottega-mcp-db:5432/media \
+            bottega-mcp-test python -m pytest -p no:cacheprovider \
             tests/test_db.py tests/test_gallery.py tests/test_images.py tests/test_tools.py
       - name: Build the runtime image and check its health
         run: |
-          docker build --target runtime -t media-mcp .
-          .github/scripts/check-image.sh media-mcp
+          docker build --target runtime -t bottega-mcp .
+          .github/scripts/check-image.sh bottega-mcp
 
   publish:
     name: publish image
@@ -141,8 +141,8 @@ jobs:
         env:
           CANDIDATE: ${{ steps.names.outputs.candidate }}
         run: |
-          docker network create media-mcp-ci
-          docker run -d --name media-mcp-db --network media-mcp-ci \
+          docker network create bottega-mcp-ci
+          docker run -d --name bottega-mcp-db --network bottega-mcp-ci \
             -e POSTGRES_USER=media -e POSTGRES_PASSWORD=test-only-password -e POSTGRES_DB=media \
             postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           .github/scripts/check-image.sh "$CANDIDATE" linux/amd64

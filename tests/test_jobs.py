@@ -26,13 +26,13 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict
 from starlette.responses import JSONResponse
 
-from media_mcp import app as app_module
-from media_mcp import db, images, jobs
-from media_mcp.app import create_app
-from media_mcp.db import UNAVAILABLE, Database, StartupError
-from media_mcp.jobs import JobRunner
-from media_mcp.openwebui import OpenWebUI
-from media_mcp.store import StoreWriteError
+from bottega_mcp import app as app_module
+from bottega_mcp import db, images, jobs
+from bottega_mcp.app import create_app
+from bottega_mcp.db import UNAVAILABLE, Database, StartupError
+from bottega_mcp.jobs import JobRunner
+from bottega_mcp.openwebui import OpenWebUI
+from bottega_mcp.store import StoreWriteError
 from tests import stubs
 from tests.mcp_client import McpClient, ToolResult
 from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, TEST_GATEWAY_KEY, Behaviour
@@ -797,8 +797,8 @@ def test_a_second_server_leaves_the_running_jobs_of_the_first_alone(stack, monke
     with pytest.raises(StartupError):
         anyio.run(serve)
     assert [message["message"] for message in sent] == [
-        "media-mcp: MEDIA_MCP_DATABASE_URL: "
-        "another media-mcp server is running on this database; stop it first"
+        "bottega-mcp: BOTTEGA_MCP_DATABASE_URL: "
+        "another bottega-mcp server is running on this database; stop it first"
     ]
     assert job_row(started, job_id)["state"] == "running"
     checked = alice.call("check_job", job_id=job_id, wait_seconds=30)
@@ -937,7 +937,7 @@ def test_a_cancel_while_an_image_is_read_keeps_its_cost(stack, monkeypatch):
 
 @contextlib.contextmanager
 def server_process(stack, log: Path) -> Iterator[tuple[subprocess.Popen[bytes], str]]:
-    """`python -m media_mcp` against the stubs and the test's database, logging to `log`: the process and
+    """`python -m bottega_mcp` against the stubs and the test's database, logging to `log`: the process and
     its address."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -948,23 +948,23 @@ def server_process(stack, log: Path) -> Iterator[tuple[subprocess.Popen[bytes], 
         f"postgresql://{database['user']}:{quote(str(database['password']))}@{database['host']}:"
         f"{database['port']}/{database['dbname']}?options={quote(str(database['options']))}"
     )
-    env = {key: value for key, value in os.environ.items() if not key.startswith("MEDIA_MCP_")}
+    env = {key: value for key, value in os.environ.items() if not key.startswith("BOTTEGA_MCP_")}
     env.update(
-        MEDIA_MCP_GATEWAY_URL=stack.gateway_url + "/v1",
-        MEDIA_MCP_GATEWAY_API_KEY=TEST_GATEWAY_KEY,
-        MEDIA_MCP_DEFAULT_MODEL="model-default",
-        MEDIA_MCP_VIDEO_MODEL="video-default",
-        MEDIA_MCP_VIDEO_POLL_SECONDS="1",
-        MEDIA_MCP_OPENWEBUI_URL=stack.openwebui_url,
-        MEDIA_MCP_DATABASE_URL=database_url,
-        MEDIA_MCP_STORE_DIR=str(stack.store_dir),
-        MEDIA_MCP_STORE_MIN_FREE_MB="0",
-        MEDIA_MCP_PUBLIC_URL=PUBLIC_URL,
-        MEDIA_MCP_PORT=str(port),
+        BOTTEGA_MCP_GATEWAY_URL=stack.gateway_url + "/v1",
+        BOTTEGA_MCP_GATEWAY_API_KEY=TEST_GATEWAY_KEY,
+        BOTTEGA_MCP_DEFAULT_MODEL="model-default",
+        BOTTEGA_MCP_VIDEO_MODEL="video-default",
+        BOTTEGA_MCP_VIDEO_POLL_SECONDS="1",
+        BOTTEGA_MCP_OPENWEBUI_URL=stack.openwebui_url,
+        BOTTEGA_MCP_DATABASE_URL=database_url,
+        BOTTEGA_MCP_STORE_DIR=str(stack.store_dir),
+        BOTTEGA_MCP_STORE_MIN_FREE_MB="0",
+        BOTTEGA_MCP_PUBLIC_URL=PUBLIC_URL,
+        BOTTEGA_MCP_PORT=str(port),
         PYTHONPATH=os.pathsep.join([str(Path(jobs.__file__).parents[1]), env.get("PYTHONPATH", "")]),
     )
     with log.open("wb") as output:
-        process = subprocess.Popen([sys.executable, "-m", "media_mcp"], env=env, stderr=output)
+        process = subprocess.Popen([sys.executable, "-m", "bottega_mcp"], env=env, stderr=output)
         try:
             yield process, f"http://127.0.0.1:{port}"
         finally:
@@ -998,14 +998,14 @@ def test_a_server_that_another_one_took_over_from_stops_and_leaves_it_the_jobs(s
             server_process(stack, second_log) as (_, second_url),
         ):
             assert download.status_code == 200
-            eventually(lambda: "waiting for another media-mcp server" in second_log.read_text(), 30)
+            eventually(lambda: "waiting for another bottega-mcp server" in second_log.read_text(), 30)
             query(
                 stack,
                 "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted "
                 "AND objid = (hashtext(current_schema())::bigint & 4294967295)::oid",
             )
             assert first.wait(timeout=30) == 1
-            assert "another media-mcp server has taken over" in first_log.read_text()
+            assert "another bottega-mcp server has taken over" in first_log.read_text()
             row = job_row(stack, job_id)
             assert (row["state"], row["error"], row["gateway_video_id"]) == ("running", None, video_id)
             eventually(lambda: is_ready(second_url), 30)

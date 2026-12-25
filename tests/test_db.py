@@ -16,8 +16,8 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
-from media_mcp import db as database
-from media_mcp.db import Database, StartupError, migration_files, prepare
+from bottega_mcp import db as database
+from bottega_mcp.db import Database, StartupError, migration_files, prepare
 
 
 def tables(url: str) -> set[str]:
@@ -33,14 +33,14 @@ def applied(url: str) -> list[str]:
 
 @pytest.mark.anyio
 async def test_the_migrations_are_applied_once_and_recorded(database_url, caplog):
-    with caplog.at_level("INFO", logger="media_mcp.db"):
+    with caplog.at_level("INFO", logger="bottega_mcp.db"):
         await prepare(database_url)
     assert {"result", "job", "schema_migrations"} <= tables(database_url)
     assert applied(database_url) == [path.stem for path in migration_files()]
     assert "applied database migration" in caplog.text
 
     caplog.clear()
-    with caplog.at_level("INFO", logger="media_mcp.db"):
+    with caplog.at_level("INFO", logger="bottega_mcp.db"):
         await prepare(database_url)
     assert "applied database migration" not in caplog.text
     assert applied(database_url) == [path.stem for path in migration_files()]
@@ -133,19 +133,24 @@ def test_the_server_refuses_to_start_without_a_database_url():
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("MEDIA_MCP_") and key not in ("CI",)
+        if not key.startswith("BOTTEGA_MCP_") and key not in ("CI",)
     }
     env.update(
-        MEDIA_MCP_GATEWAY_URL="http://127.0.0.1:9/v1",
-        MEDIA_MCP_DEFAULT_MODEL="m",
-        MEDIA_MCP_OPENWEBUI_URL="http://127.0.0.1:9",
+        BOTTEGA_MCP_GATEWAY_URL="http://127.0.0.1:9/v1",
+        BOTTEGA_MCP_DEFAULT_MODEL="m",
+        BOTTEGA_MCP_OPENWEBUI_URL="http://127.0.0.1:9",
         PYTHONPATH=os.pathsep.join([str(Path(database.__file__).parents[1]), env.get("PYTHONPATH", "")]),
     )
     run = subprocess.run(
-        [sys.executable, "-m", "media_mcp"], env=env, capture_output=True, text=True, timeout=60, check=False
+        [sys.executable, "-m", "bottega_mcp"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
     )
     assert run.returncode == 2
-    assert "MEDIA_MCP_DATABASE_URL is required" in run.stderr
+    assert "BOTTEGA_MCP_DATABASE_URL is required" in run.stderr
     assert "README" in run.stderr
 
 
@@ -194,7 +199,7 @@ async def test_a_second_server_on_the_database_refuses_to_start(database_url, mo
     first, second = Database(database_url), Database(database_url)
     await first.open()
     try:
-        with pytest.raises(StartupError, match="another media-mcp server is running"):
+        with pytest.raises(StartupError, match="another bottega-mcp server is running"):
             await second.open()
         assert first.held
         assert not second.held

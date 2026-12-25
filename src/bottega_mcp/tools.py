@@ -35,7 +35,7 @@ from .routing import has_fallback
 from .service import Aspect, Caller, MediaService, Plan, Quality, Rendered, VideoAspect
 from .store import MediaStore, PinLimitError, ResultRow, StoredMedia, StoreWriteError
 
-CALLER_KEY = "media_mcp_caller"
+CALLER_KEY = "bottega_mcp_caller"
 
 GENERATE_DESCRIPTION = """Generate a new image from a text description.
 

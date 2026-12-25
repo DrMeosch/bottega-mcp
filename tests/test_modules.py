@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-import media_mcp
+import bottega_mcp
 
-MODULES = sorted(Path(media_mcp.__file__).parent.glob("*.py"))
+MODULES = sorted(Path(bottega_mcp.__file__).parent.glob("*.py"))
 
 
 @pytest.mark.parametrize("path", MODULES, ids=lambda path: path.stem)

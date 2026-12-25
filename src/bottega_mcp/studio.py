@@ -373,7 +373,7 @@ class Studio:
             + ".</p>"
             + f"<h2>Your latest requests</h2>{listing}</main>"
         )
-        return _studio_page("Studio - media-mcp admin", body)
+        return _studio_page("Studio - bottega-mcp admin", body)
 
     async def form(self, request: Request) -> Response:
         viewer = await self._viewer(request)
@@ -519,7 +519,7 @@ class Studio:
             + "".join(parts)
             + "</main>"
         )
-        return _studio_page(f"{title} - media-mcp studio", body, refresh=refresh)
+        return _studio_page(f"{title} - bottega-mcp studio", body, refresh=refresh)
 
     def _retry_form(self, viewer: AdminViewer, job: Job) -> str:
         """For a request of the admin that a model refused for its content policy: the button that sends it to
@@ -747,7 +747,7 @@ class Studio:
             + f'<main>{alert}<p class="small lead">{esc(blurb)}</p>{form}</main>'
         )
         return _studio_page(
-            f"{title} - media-mcp studio",
+            f"{title} - bottega-mcp studio",
             body,
             status=problem.status if problem else 200,
             script=f"{root}studio/static/{SCRIPT_NAME}",

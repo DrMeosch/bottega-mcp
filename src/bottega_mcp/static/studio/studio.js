@@ -1,4 +1,4 @@
-// The media-mcp studio's script: checks the files of a form before they are sent, and the mask editor of
+// The bottega-mcp studio's script: checks the files of a form before they are sent, and the mask editor of
 // the edit form. The forms work without it; it only adds to them. No other script, no request of its own.
 "use strict";
 

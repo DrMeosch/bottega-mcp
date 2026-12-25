@@ -6,23 +6,28 @@ What changes for the people who run or use the server. Each pull request adds it
 
 ### Before you upgrade
 
+- **The program is now called bottega-mcp** (it was media-mcp). Rename every `MEDIA_MCP_` setting to
+  `BOTTEGA_MCP_`: the server refuses to start while an old one is set. Use the image
+  `ghcr.io/drmeosch/bottega-mcp` and mount your existing store volume at `/var/cache/bottega-mcp`. The command
+  is `python -m bottega_mcp` and the metrics are `bottega_mcp_*`. See
+  [Coming from media-mcp](README.md#coming-from-media-mcp).
 - **Stop the old server before you start the new one.** A second server on the same database now waits 30
   seconds and then refuses to start (Kubernetes: `strategy: Recreate`).
 - The database is migrated at the first start (migrations 0006 to 0008). Back it up first; an older version does
   not undo them.
-- One user may have 10 jobs running at once. Set `MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER` to change it (`0`: no
+- One user may have 10 jobs running at once. Set `BOTTEGA_MCP_MAX_RUNNING_JOBS_PER_USER` to change it (`0`: no
   limit).
 - Answers no longer carry the gallery link, and `list_results` has no `gallery` field any more.
 
 ### Added
 
-- `MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER` limits the jobs one user can run at once.
+- `BOTTEGA_MCP_MAX_RUNNING_JOBS_PER_USER` limits the jobs one user can run at once.
 - `retry_with_fallback` sends a request that a model refused for its content policy to the fallback model, after
   the user said yes. The studio has a button for it.
 - `delete_result` deletes one of the user's results, also without a public URL.
 - `gallery_link` can end all earlier gallery links of the user.
-- `MEDIA_MCP_HISTORY_DAYS` clears old prompts.
-- A warning at startup for `MEDIA_MCP_*` variables that are no settings.
+- `BOTTEGA_MCP_HISTORY_DAYS` clears old prompts.
+- A warning at startup for `BOTTEGA_MCP_*` variables that are no settings.
 
 ### Changed
 
@@ -43,7 +48,7 @@ What changes for the people who run or use the server. Each pull request adds it
 - The cost of a video is kept when the server restarts while it is made.
 - `last` finds the previous image after the newest one is deleted.
 - Invalid text, unreadable images, failed input writes and an unreachable Open WebUI answer with the right error.
-- `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` limits the whole model call.
+- `BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS` limits the whole model call.
 
 ## 0.1.0
 

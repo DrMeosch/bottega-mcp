@@ -10,8 +10,8 @@ import httpx2
 import psycopg
 import pytest
 
-from media_mcp.rest import MAX_BODY_BYTES
-from media_mcp.store import PinUsage, pin_refusal
+from bottega_mcp.rest import MAX_BODY_BYTES
+from bottega_mcp.store import PinUsage, pin_refusal
 from tests.rest_support import (
     ADMIN_TOKEN,
     ALICE_PERSONAL_TOKEN,
@@ -249,7 +249,7 @@ def test_without_client_tokens_rest_is_off_but_the_probes_and_docs_answer(stack)
             response = http.post(TOOL_URL.format("list_results"), json={}, headers=headers)
             assert response.status_code == 401
             error = response.json()["error"]
-            for variable in ("MEDIA_MCP_TOKENS", "MEDIA_MCP_USER_TOKENS", "MEDIA_MCP_ADMIN_TOKENS"):
+            for variable in ("BOTTEGA_MCP_TOKENS", "BOTTEGA_MCP_USER_TOKENS", "BOTTEGA_MCP_ADMIN_TOKENS"):
                 assert variable in error
         for path in ("/healthz", "/readyz", "/openapi.json", "/docs", "/metrics"):
             assert http.get(path).status_code == 200, path
@@ -305,7 +305,7 @@ def test_a_forwarded_jwt_without_a_configured_secret_is_refused(stack):
     try:
         response = client.call("list_results")
         assert response.status_code == 401
-        assert "MEDIA_MCP_OPENWEBUI_JWT_SECRET" in response.json()["error"]
+        assert "BOTTEGA_MCP_OPENWEBUI_JWT_SECRET" in response.json()["error"]
     finally:
         client.close()
 

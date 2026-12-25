@@ -11,7 +11,7 @@ You will get an answer as soon as possible; fixes are released as a new containe
 
 ## Supported versions
 
-Only the latest image (`ghcr.io/drmeosch/media-mcp:latest`) receives fixes.
+Only the latest image (`ghcr.io/drmeosch/bottega-mcp:latest`) receives fixes.
 
 ## Security model in short
 
