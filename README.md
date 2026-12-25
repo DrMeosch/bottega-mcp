@@ -791,8 +791,11 @@ The tools, results, download links, gallery links and pins stay as they are. Wha
 - The store folder in the image is `/var/cache/bottega-mcp`. Mount **the volume you already have** there (with
   the command above: `-v media-mcp-store:/var/cache/bottega-mcp`): it holds the results and the key that signs
   their links. The server refuses to start when a volume is still mounted at `/var/cache/media-mcp`.
-- Outside the image the default store folder is `/var/tmp/bottega-mcp`. If you never set it, move
-  `/var/tmp/media-mcp` there.
+- Outside the image the default store folder moved from `/var/tmp/media-mcp` to `/var/tmp/bottega-mcp`. If you
+  never set it, move the old folder there, or set `BOTTEGA_MCP_STORE_DIR`: the server refuses to start while
+  the old folder exists and no store folder is set.
+- On Kubernetes, a Service still named `media-mcp` injects `MEDIA_MCP_` variables into the pods, which stop
+  the start: rename the Service or set `enableServiceLinks: false`.
 - Keep your database and its role, whatever their names. Stop the old server first.
 - Open WebUI must reach the server under its new container name if you rename the container: change the URL of
   the tool server, and keep its ID.

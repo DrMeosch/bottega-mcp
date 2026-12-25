@@ -9,7 +9,9 @@ What changes for the people who run or use the server. Each pull request adds it
 - **The program is now called bottega-mcp** (it was media-mcp). Rename every `MEDIA_MCP_` setting to
   `BOTTEGA_MCP_`: the server refuses to start while an old one is set. Use the image
   `ghcr.io/drmeosch/bottega-mcp` and mount your existing store volume at `/var/cache/bottega-mcp`. The command
-  is `python -m bottega_mcp` and the metrics are `bottega_mcp_*`. See
+  is `python -m bottega_mcp` and the metrics are `bottega_mcp_*`. Both
+  default store folders moved: in the image from `/var/cache/media-mcp` to `/var/cache/bottega-mcp`, outside it
+  from `/var/tmp/media-mcp` to `/var/tmp/bottega-mcp` (move that folder, or set `BOTTEGA_MCP_STORE_DIR`). See
   [Coming from media-mcp](README.md#coming-from-media-mcp).
 - **Stop the old server before you start the new one.** A second server on the same database now waits 30
   seconds and then refuses to start (Kubernetes: `strategy: Recreate`).

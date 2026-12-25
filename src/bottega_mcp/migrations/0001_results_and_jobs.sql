@@ -1,4 +1,4 @@
--- The results (images and videos) and the jobs (tool calls) of bottega-mcp.
+-- The results (images and videos) and the jobs (tool calls) of media-mcp.
 --
 -- A result is a row for good: its file in the store directory is deleted when its retention is over or
 -- when the store needs the room, and the row is then marked expired (`expired_at`, `expired_reason`), not

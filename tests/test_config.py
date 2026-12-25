@@ -369,3 +369,12 @@ def test_a_bad_log_level_or_port_is_one_clear_line(name, value, reason):
 def test_the_version_is_the_same_everywhere():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert project["version"] == __version__
+
+
+def test_a_folder_left_at_the_old_default_stops_the_start(monkeypatch):
+    monkeypatch.setattr("os.path.isdir", lambda path: path == "/var/tmp/media-mcp")  # noqa: S108
+    named = r"/var/tmp/media-mcp.*/var/tmp/bottega-mcp.*BOTTEGA_MCP_STORE_DIR"  # noqa: S108
+    with pytest.raises(ConfigError, match=named):
+        Settings.from_env(MINIMAL)
+    chosen = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_STORE_DIR": "/var/tmp/bottega-mcp"})  # noqa: S108
+    assert chosen.store_dir == "/var/tmp/bottega-mcp"  # noqa: S108

@@ -26,9 +26,10 @@ from .store import MIB, largest_result_bytes
 logger = logging.getLogger(__name__)
 
 PREFIX = "BOTTEGA_MCP_"
-# The program's name until December 2026: its settings are refused, so is a volume left at its store folder.
+# The program's name until December 2026: its settings are refused, so are its store folders.
 FORMER_PREFIX = "MEDIA_MCP_"
 FORMER_STORE_DIR = "/var/cache/media-mcp"
+FORMER_DEFAULT_STORE_DIR = "/var/tmp/media-mcp"  # noqa: S108 - only looked for, never used
 # The largest image shown in the chat. A tool answer is one SSE event, and Open WebUI's MCP client
 # rejects an event over 1 MiB. Base64 grows the image by 4/3, so 700 KiB of image is about 933 KiB,
 # which leaves room for the JSON-RPC envelope and the text parts.
@@ -247,7 +248,7 @@ class Settings:
         _check_admin(settings)
         if not os.path.isabs(settings.store_dir):
             raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
-        _check_former_store(settings.store_dir)
+        _check_former_store(settings.store_dir, configured=reader.text("STORE_DIR") is not None)
         if settings.store_max_bytes and settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
         if settings.store_max_bytes and settings.max_video_bytes > settings.store_max_bytes:
@@ -267,13 +268,19 @@ def _check_former_settings(env: Mapping[str, str]) -> None:
         )
 
 
-def _check_former_store(store_dir: str) -> None:
-    """ConfigError when a volume is still mounted at the old store folder but the store is elsewhere: the
-    server would mark every result as expired, for good, and sign links with a new key."""
+def _check_former_store(store_dir: str, *, configured: bool) -> None:
+    """ConfigError when an old store folder is left behind (a volume still mounted at the image's, or the old
+    default with no folder configured) and the store is elsewhere: the server would mark every result as
+    expired, for good, and sign links with a new key."""
     if os.path.ismount(FORMER_STORE_DIR) and os.path.normpath(store_dir) != FORMER_STORE_DIR:
         raise ConfigError(
             f"a volume is mounted at {FORMER_STORE_DIR}, the old store folder, but the store is {store_dir}: "
             f"mount that volume at {store_dir} instead"
+        )
+    if not configured and os.path.isdir(FORMER_DEFAULT_STORE_DIR):
+        raise ConfigError(
+            f"the old default store folder {FORMER_DEFAULT_STORE_DIR} still exists, but the default is now "
+            f"{store_dir}: move the old folder to {store_dir}, or set {PREFIX}STORE_DIR"
         )
 
 
