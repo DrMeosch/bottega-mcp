@@ -42,8 +42,9 @@ def main() -> int:
         "list_results",
         "pin_result",
         "unpin_result",
+        "delete_result",
     }
-    optional = {"generate_video", "gallery_link"}
+    optional = {"generate_video", "extend_video", "remix_video", "retry_with_fallback", "gallery_link"}
     check("tools/list", expected <= set(names) <= expected | optional, ", ".join(names))
 
     generated = client.call("generate_image", prompt="a lighthouse at dusk", aspect="16:9")
