@@ -42,7 +42,7 @@ TIMEOUT_OPTIONS = f"-c statement_timeout={STATEMENT_TIMEOUT_MS} -c lock_timeout=
 # A connection that the network has silently lost fails after about a minute instead of hanging.
 CONNECTION_OPTIONS: dict[str, Any] = {
     "autocommit": True,
-    "application_name": "media-mcp",
+    "application_name": "bottega-mcp",
     "connect_timeout": 5,
     "keepalives": 1,
     "keepalives_idle": 30,
@@ -162,7 +162,7 @@ class Database:
             open=False,
             kwargs={**CONNECTION_OPTIONS, "options": _with_options(url, TIMEOUT_OPTIONS)},
             check=AsyncConnectionPool.check_connection,
-            name="media-mcp",
+            name="bottega-mcp",
         )
         self.migrated = False
         # The connection that holds the instance lock, and whether it holds it.
@@ -212,10 +212,10 @@ class Database:
                 raise StartupError(f"cannot lock the database: {_reason(exc)}") from None
             if time.monotonic() >= deadline:
                 await self._release()
-                raise StartupError("another media-mcp server is running on this database; stop it first")
+                raise StartupError("another bottega-mcp server is running on this database; stop it first")
             if not waiting:
                 waiting = True
-                logger.warning("waiting for another media-mcp server on this database to stop")
+                logger.warning("waiting for another bottega-mcp server on this database to stop")
             await anyio.sleep(0.5)
 
     async def _try_lock(self) -> bool:
@@ -270,7 +270,7 @@ class Database:
             await self._release()  # the database is away: tried again at the next round
             return
         self._taken = True
-        logger.error("another media-mcp server has taken over this database; this one stops")
+        logger.error("another bottega-mcp server has taken over this database; this one stops")
 
     @asynccontextmanager
     async def connection(

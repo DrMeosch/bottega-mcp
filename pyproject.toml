@@ -1,5 +1,5 @@
 [project]
-name = "media-mcp"
+name = "bottega-mcp"
 version = "0.1.0"
 description = "MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway, for Open WebUI"
 readme = "README.md"
@@ -48,7 +48,7 @@ ignore = []
 [tool.mypy]
 python_version = "3.14"
 mypy_path = "src"
-packages = ["media_mcp"]
+packages = ["bottega_mcp"]
 check_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true

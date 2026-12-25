@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from media_mcp.access import (
+from bottega_mcp.access import (
     InvalidJwt,
     TokenConfigError,
     TokenTable,
@@ -13,7 +13,7 @@ from media_mcp.access import (
     is_local_scrape,
     parse_tokens,
 )
-from media_mcp.config import ConfigError, Settings
+from bottega_mcp.config import ConfigError, Settings
 from tests.rest_support import JWT_SECRET, forwarded_jwt
 from tests.test_config import MINIMAL
 
@@ -23,7 +23,7 @@ ADMIN = "dummy-admin-token-000001"
 
 
 def tokens(**variables: str) -> dict[str, str]:
-    return {f"MEDIA_MCP_{name}": value for name, value in variables.items()}
+    return {f"BOTTEGA_MCP_{name}": value for name, value in variables.items()}
 
 
 def test_the_three_lists_are_parsed_with_their_roles():
@@ -33,7 +33,7 @@ def test_the_three_lists_are_parsed_with_their_roles():
             USER_TOKENS=f"alice-laptop:{PERSONAL}:user-alice",
             ADMIN_TOKENS=f"ops:{ADMIN},",
         ),
-        "MEDIA_MCP_",
+        "BOTTEGA_MCP_",
     )
     assert [(t.label, t.user) for t in parsed] == [
         ("service:openwebui", None),
@@ -45,16 +45,19 @@ def test_the_three_lists_are_parsed_with_their_roles():
 
 
 def test_all_lists_empty_means_no_tokens():
-    assert parse_tokens({}, "MEDIA_MCP_") == ()
-    assert parse_tokens(tokens(TOKENS=" , "), "MEDIA_MCP_") == ()
+    assert parse_tokens({}, "BOTTEGA_MCP_") == ()
+    assert parse_tokens(tokens(TOKENS=" , "), "BOTTEGA_MCP_") == ()
     assert not TokenTable(())
 
 
 @pytest.mark.parametrize(
     ("variables", "message"),
     [
-        ({"TOKENS": f"openwebui:{SERVICE}", "ADMIN_TOKENS": f"ops:{SERVICE}"}, "MEDIA_MCP_ADMIN_TOKENS"),
-        ({"TOKENS": f"openwebui:{SERVICE}", "USER_TOKENS": f"me:{SERVICE}:user-a"}, "MEDIA_MCP_USER_TOKENS"),
+        ({"TOKENS": f"openwebui:{SERVICE}", "ADMIN_TOKENS": f"ops:{SERVICE}"}, "BOTTEGA_MCP_ADMIN_TOKENS"),
+        (
+            {"TOKENS": f"openwebui:{SERVICE}", "USER_TOKENS": f"me:{SERVICE}:user-a"},
+            "BOTTEGA_MCP_USER_TOKENS",
+        ),
         ({"TOKENS": f"a:{SERVICE},b:{SERVICE}"}, "given twice"),
         ({"TOKENS": f"a:{SERVICE},a:{SERVICE}-2"}, "used twice"),
         ({"TOKENS": SERVICE}, "name:token"),
@@ -74,22 +77,22 @@ def test_invalid_lists_refuse_the_start_naming_the_variables_never_the_token(var
         Settings.from_env(env)
     text = str(refused.value)
     assert message in text
-    assert "MEDIA_MCP_" in text
+    assert "BOTTEGA_MCP_" in text
     for token in (SERVICE, PERSONAL, ADMIN, "short", "with space"):
         assert token not in text
     with pytest.raises(TokenConfigError):
-        parse_tokens(env, "MEDIA_MCP_")
+        parse_tokens(env, "BOTTEGA_MCP_")
 
 
 def test_one_token_in_two_roles_names_both_variables():
     env = {**MINIMAL, **tokens(TOKENS=f"openwebui:{SERVICE}", ADMIN_TOKENS=f"ops:{SERVICE}")}
-    with pytest.raises(ConfigError, match=r"MEDIA_MCP_TOKENS .*MEDIA_MCP_ADMIN_TOKENS "):
+    with pytest.raises(ConfigError, match=r"BOTTEGA_MCP_TOKENS .*BOTTEGA_MCP_ADMIN_TOKENS "):
         Settings.from_env(env)
 
 
 def test_the_table_finds_the_presented_token():
     table = TokenTable(
-        parse_tokens(tokens(TOKENS=f"openwebui:{SERVICE}", ADMIN_TOKENS=f"ops:{ADMIN}"), "MEDIA_MCP_")
+        parse_tokens(tokens(TOKENS=f"openwebui:{SERVICE}", ADMIN_TOKENS=f"ops:{ADMIN}"), "BOTTEGA_MCP_")
     )
     assert table
     assert table.find(SERVICE).label == "service:openwebui"

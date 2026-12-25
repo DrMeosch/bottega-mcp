@@ -186,7 +186,7 @@ class StoreDirectoryError(Exception):
 # taken before the pin limit existed, or under a larger store).
 PINNED_FULL = "pinned results hold the room a new result needs; unpin or delete some of them"
 
-# The share of the store's size budget that pins may take when MEDIA_MCP_PIN_MAX_MB is not set.
+# The share of the store's size budget that pins may take when BOTTEGA_MCP_PIN_MAX_MB is not set.
 PIN_SHARE = 0.5
 # The advisory lock that makes the check of the pin limit and the pin one step for every server on the
 # database.
@@ -236,7 +236,7 @@ def pin_refusal(usage: PinUsage, needed: int) -> str:
         return (
             "Not pinned: pinning is off right now because the store has no room to spare beyond what new "
             f"results need. The store's budget is {megabytes(usage.budget)} and {megabytes(usage.reserved)} "
-            "of it is kept for the largest new result. Free disk space or raise MEDIA_MCP_STORE_MAX_MB."
+            "of it is kept for the largest new result. Free disk space or raise BOTTEGA_MCP_STORE_MAX_MB."
         )
     if needed > usage.limit:
         return (
@@ -368,9 +368,9 @@ class MediaStore:
         handle = await self._new_handle(kind)
         self._expire_now()
         if self._max_bytes and self._bytes - self._unpinned_bytes() + size > self._max_bytes:
-            raise OSError(errno.ENOSPC, f"MEDIA_MCP_STORE_MAX_MB: {PINNED_FULL}")
+            raise OSError(errno.ENOSPC, f"BOTTEGA_MCP_STORE_MAX_MB: {PINNED_FULL}")
         while self._max_bytes and self._bytes + size > self._max_bytes:
-            self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB")
+            self._evict_oldest("raise BOTTEGA_MCP_STORE_MAX_MB")
         self._keep_reserve()
         now = self._clock()
         entry = StoredMedia(
@@ -456,7 +456,7 @@ class MediaStore:
         shortfall = self._min_free_bytes - free
         if shortfall > self._unpinned_bytes():
             logger.warning(
-                "free space %d bytes is below MEDIA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
+                "free space %d bytes is below BOTTEGA_MCP_STORE_MIN_FREE_MB (%d bytes) and deleting results "
                 "that are not pinned cannot restore it",
                 free,
                 self._min_free_bytes,
@@ -467,7 +467,7 @@ class MediaStore:
             if oldest is None:
                 break
             shortfall -= oldest.disk_bytes
-            self._evict_oldest("lower MEDIA_MCP_STORE_MIN_FREE_MB")
+            self._evict_oldest("lower BOTTEGA_MCP_STORE_MIN_FREE_MB")
 
     def _unpinned_bytes(self) -> int:
         return sum(entry.disk_bytes for entry in self._entries.values() if not entry.pinned)
@@ -638,7 +638,7 @@ class MediaStore:
         if current is not None:  # not deleted or evicted while the frame was taken
             if not self._room_for_poster(current, len(data)):
                 return self._poster_lost(
-                    entry.handle, OSError(errno.ENOSPC, f"MEDIA_MCP_STORE_MAX_MB: {PINNED_FULL}"), data
+                    entry.handle, OSError(errno.ENOSPC, f"BOTTEGA_MCP_STORE_MAX_MB: {PINNED_FULL}"), data
                 )
             try:
                 self._write_atomically(path, data)
@@ -657,7 +657,7 @@ class MediaStore:
             if pinned - entry.poster_size + size > self.pin_limit():
                 return False
         while self._max_bytes and self._bytes - entry.poster_size + size > self._max_bytes:
-            if not self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB", keep=entry.handle):
+            if not self._evict_oldest("raise BOTTEGA_MCP_STORE_MAX_MB", keep=entry.handle):
                 return False
         return True
 
@@ -749,7 +749,7 @@ class MediaStore:
     def pin_limit(self) -> int:
         """How many bytes the pinned results of every user may take on disk together, now.
 
-        `MEDIA_MCP_PIN_MAX_MB`, or else PIN_SHARE of the store's budget: the size cap, or without a cap the
+        `BOTTEGA_MCP_PIN_MAX_MB`, or else PIN_SHARE of the store's budget: the size cap, or without a cap the
         room the store can use now (its results plus the free space, less the free-space reserve). Either way
         at most the budget less the room the largest new result needs, so that pins never take that room.
         Without a cap it follows the free space, so it shrinks as the volume fills.
@@ -1158,8 +1158,8 @@ class MediaStore:
                 self._remove(name)
         # A byte limit lowered since the results were made applies to them too (pins stay).
         while self._max_bytes and self._bytes > self._max_bytes:
-            if not self._evict_oldest("raise MEDIA_MCP_STORE_MAX_MB"):
-                logger.warning("MEDIA_MCP_STORE_MAX_MB: %s", PINNED_FULL)
+            if not self._evict_oldest("raise BOTTEGA_MCP_STORE_MAX_MB"):
+                logger.warning("BOTTEGA_MCP_STORE_MAX_MB: %s", PINNED_FULL)
                 break
         await self.flush()
         if self._entries:
@@ -1169,7 +1169,7 @@ class MediaStore:
         if usage.limit <= 0:
             logger.warning(
                 "pinning is off: the store's budget of %s leaves no room beyond the %s kept for a new "
-                "result; free disk space or raise MEDIA_MCP_STORE_MAX_MB",
+                "result; free disk space or raise BOTTEGA_MCP_STORE_MAX_MB",
                 megabytes(usage.budget),
                 megabytes(usage.reserved),
             )

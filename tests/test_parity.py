@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from media_mcp.tools import Registry
+from bottega_mcp.tools import Registry
 from tests.rest_support import ALICE_PERSONAL_TOKEN, REST_SETTINGS, RestClient
 from tests.stubs import ALICE_TOKEN
 

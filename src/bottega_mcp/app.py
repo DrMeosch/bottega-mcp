@@ -138,13 +138,15 @@ def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -
     )
 
     if not settings.public_url and settings.makes_videos:
-        logger.warning("Video generation is off: MEDIA_MCP_PUBLIC_URL is not set.")
+        logger.warning("Video generation is off: BOTTEGA_MCP_PUBLIC_URL is not set.")
     instructions = (
         INSTRUCTIONS
         + video_instructions(offered_video_tools(settings))
         + (GALLERY_INSTRUCTIONS if links is not None else "")
     )
-    mcp = MCPServer("media-mcp", version=__version__, instructions=instructions, log_level=settings.log_level)
+    mcp = MCPServer(
+        "bottega-mcp", version=__version__, instructions=instructions, log_level=settings.log_level
+    )
 
     metrics = Metrics()
     admin = None
@@ -230,7 +232,7 @@ def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -
         if not allowed:
             logger.warning("metrics refused: no client token, and not a local scrape")
             return JSONResponse(
-                {"error": "A client token of media-mcp is required: Authorization: Bearer <token>."},
+                {"error": "A client token of bottega-mcp is required: Authorization: Bearer <token>."},
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
@@ -355,7 +357,7 @@ def create_app(settings: Settings, *, stop: Callable[[], None] = lambda: None) -
 
 # How often expired results are deleted, in seconds.
 SWEEP_SECONDS = 60.0
-# How often old prompts are cleared, in seconds (MEDIA_MCP_HISTORY_DAYS).
+# How often old prompts are cleared, in seconds (BOTTEGA_MCP_HISTORY_DAYS).
 FORGET_SECONDS = 3600.0
 
 
@@ -371,7 +373,7 @@ class PlainStartupError:
             if message["type"] == "lifespan.startup.failed" and isinstance(
                 error := sys.exception(), StartupError
             ):
-                message = {**message, "message": f"media-mcp: MEDIA_MCP_DATABASE_URL: {error}"}
+                message = {**message, "message": f"bottega-mcp: BOTTEGA_MCP_DATABASE_URL: {error}"}
             await send(message)
 
         await self._app(scope, receive, plain if scope["type"] == "lifespan" else send)

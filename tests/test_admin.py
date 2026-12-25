@@ -25,9 +25,9 @@ import pytest
 from argon2 import PasswordHasher
 from starlette.requests import Request
 
-import media_mcp
-from media_mcp import admin, admin_auth, pages
-from media_mcp.admin_auth import (
+import bottega_mcp
+from bottega_mcp import admin, admin_auth, pages
+from bottega_mcp.admin_auth import (
     MAX_FAILURES,
     MAX_PASSWORD_CHECKS,
     SESSION_COOKIE,
@@ -37,10 +37,10 @@ from media_mcp.admin_auth import (
     client_of,
     cross_site,
 )
-from media_mcp.config import ConfigError, Settings
-from media_mcp.db import Database
-from media_mcp.stats import SERIES_LENGTH, Statistics, buckets, series_start, starts
-from media_mcp.store import PinUsage, pin_refusal
+from bottega_mcp.config import ConfigError, Settings
+from bottega_mcp.db import Database
+from bottega_mcp.stats import SERIES_LENGTH, Statistics, buckets, series_start, starts
+from bottega_mcp.store import PinUsage, pin_refusal
 from tests.mcp_client import McpClient, ToolResult
 from tests.rest_support import ADMIN_TOKEN, REST_SETTINGS, SERVICE_TOKEN, RestClient, forwarded_jwt
 from tests.stubs import ALICE_ID, ALICE_TOKEN, BOB_ID, BOB_TOKEN, Behaviour, mp4
@@ -58,12 +58,12 @@ FORM = re.compile(r'<form method="post" action="([^"]+)"><input type="hidden" na
 JOB_ID = re.compile(r"\bjob_[A-Za-z0-9_-]{22}\b")
 VIDEO_HANDLE = re.compile(r"\bvid_[0-9a-f]{10}\b")
 MINIMAL = {
-    "MEDIA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
-    "MEDIA_MCP_DEFAULT_MODEL": "some-model",
-    "MEDIA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
-    "MEDIA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
+    "BOTTEGA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
+    "BOTTEGA_MCP_DEFAULT_MODEL": "some-model",
+    "BOTTEGA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
+    "BOTTEGA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
 }
-ADMIN_ENV = {"MEDIA_MCP_ADMIN_USERNAME": USERNAME, "MEDIA_MCP_ADMIN_PASSWORD_HASH": PASSWORD_HASH}
+ADMIN_ENV = {"BOTTEGA_MCP_ADMIN_USERNAME": USERNAME, "BOTTEGA_MCP_ADMIN_PASSWORD_HASH": PASSWORD_HASH}
 
 
 @pytest.fixture(autouse=True)
@@ -90,8 +90,8 @@ def test_only_one_admin_setting_is_refused_naming_both(name):
     with pytest.raises(ConfigError) as refused:
         Settings.from_env({**MINIMAL, name: ADMIN_ENV[name]})
     message = str(refused.value)
-    assert "MEDIA_MCP_ADMIN_USERNAME" in message
-    assert "MEDIA_MCP_ADMIN_PASSWORD_HASH" in message
+    assert "BOTTEGA_MCP_ADMIN_USERNAME" in message
+    assert "BOTTEGA_MCP_ADMIN_PASSWORD_HASH" in message
     assert PASSWORD_HASH not in message
 
 
@@ -105,49 +105,51 @@ def test_only_one_admin_setting_is_refused_naming_both(name):
     ],
 )
 def test_a_hash_that_is_not_argon2_is_refused_without_showing_it(value):
-    with pytest.raises(ConfigError, match="MEDIA_MCP_ADMIN_PASSWORD_HASH is not an Argon2 hash") as refused:
+    with pytest.raises(ConfigError, match="BOTTEGA_MCP_ADMIN_PASSWORD_HASH is not an Argon2 hash") as refused:
         Settings.from_env(
-            {**MINIMAL, "MEDIA_MCP_ADMIN_USERNAME": USERNAME, "MEDIA_MCP_ADMIN_PASSWORD_HASH": value}
+            {**MINIMAL, "BOTTEGA_MCP_ADMIN_USERNAME": USERNAME, "BOTTEGA_MCP_ADMIN_PASSWORD_HASH": value}
         )
     assert value not in str(refused.value)
 
 
 @pytest.mark.parametrize("username", ["two words", "x" * 65, "tab\there"])
 def test_an_unusable_admin_username_is_refused(username):
-    with pytest.raises(ConfigError, match="MEDIA_MCP_ADMIN_USERNAME"):
-        Settings.from_env({**MINIMAL, **ADMIN_ENV, "MEDIA_MCP_ADMIN_USERNAME": username})
+    with pytest.raises(ConfigError, match="BOTTEGA_MCP_ADMIN_USERNAME"):
+        Settings.from_env({**MINIMAL, **ADMIN_ENV, "BOTTEGA_MCP_ADMIN_USERNAME": username})
 
 
 def test_the_session_lifetime_is_configurable():
     default = Settings.from_env({**MINIMAL, **ADMIN_ENV}).admin_session_hours
     assert default == Settings.__dataclass_fields__["admin_session_hours"].default
     assert (
-        Settings.from_env({**MINIMAL, **ADMIN_ENV, "MEDIA_MCP_ADMIN_SESSION_HOURS": "2"}).admin_session_hours
+        Settings.from_env(
+            {**MINIMAL, **ADMIN_ENV, "BOTTEGA_MCP_ADMIN_SESSION_HOURS": "2"}
+        ).admin_session_hours
         == 2
     )
-    with pytest.raises(ConfigError, match="MEDIA_MCP_ADMIN_SESSION_HOURS"):
-        Settings.from_env({**MINIMAL, **ADMIN_ENV, "MEDIA_MCP_ADMIN_SESSION_HOURS": "0"})
+    with pytest.raises(ConfigError, match="BOTTEGA_MCP_ADMIN_SESSION_HOURS"):
+        Settings.from_env({**MINIMAL, **ADMIN_ENV, "BOTTEGA_MCP_ADMIN_SESSION_HOURS": "0"})
 
 
 @pytest.mark.parametrize("hours", ["inf", "nan", "8761", "1e9"])
 def test_an_unusable_session_lifetime_is_refused(hours):
-    with pytest.raises(ConfigError, match="MEDIA_MCP_ADMIN_SESSION_HOURS"):
-        Settings.from_env({**MINIMAL, **ADMIN_ENV, "MEDIA_MCP_ADMIN_SESSION_HOURS": hours})
+    with pytest.raises(ConfigError, match="BOTTEGA_MCP_ADMIN_SESSION_HOURS"):
+        Settings.from_env({**MINIMAL, **ADMIN_ENV, "BOTTEGA_MCP_ADMIN_SESSION_HOURS": hours})
 
 
 def test_a_non_finite_number_is_refused_for_any_setting():
-    with pytest.raises(ConfigError, match="MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS"):
-        Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS": "inf"})
+    with pytest.raises(ConfigError, match="BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS"):
+        Settings.from_env({**MINIMAL, "BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS": "inf"})
 
 
 def run_module(
     *args: str, env: dict[str, str] | None = None, stdin: str = ""
 ) -> subprocess.CompletedProcess[str]:
-    clean = {key: value for key, value in os.environ.items() if not key.startswith("MEDIA_MCP_")}
+    clean = {key: value for key, value in os.environ.items() if not key.startswith("BOTTEGA_MCP_")}
     # the package as the tests import it (from the source tree, not installed)
-    clean["PYTHONPATH"] = str(pathlib.Path(media_mcp.__file__).resolve().parent.parent)
+    clean["PYTHONPATH"] = str(pathlib.Path(bottega_mcp.__file__).resolve().parent.parent)
     return subprocess.run(  # noqa: S603 - this interpreter, fixed arguments
-        [sys.executable, "-m", "media_mcp", *args],
+        [sys.executable, "-m", "bottega_mcp", *args],
         input=stdin,
         capture_output=True,
         text=True,
@@ -160,17 +162,20 @@ def run_module(
 @pytest.mark.parametrize(
     "admin_env",
     [
-        {"MEDIA_MCP_ADMIN_USERNAME": USERNAME},
-        {"MEDIA_MCP_ADMIN_PASSWORD_HASH": PASSWORD_HASH},
-        {"MEDIA_MCP_ADMIN_USERNAME": USERNAME, "MEDIA_MCP_ADMIN_PASSWORD_HASH": "$argon2id$not-a-hash-value"},
+        {"BOTTEGA_MCP_ADMIN_USERNAME": USERNAME},
+        {"BOTTEGA_MCP_ADMIN_PASSWORD_HASH": PASSWORD_HASH},
+        {
+            "BOTTEGA_MCP_ADMIN_USERNAME": USERNAME,
+            "BOTTEGA_MCP_ADMIN_PASSWORD_HASH": "$argon2id$not-a-hash-value",
+        },
     ],
 )
 def test_the_server_refuses_to_start_with_a_broken_admin_account(admin_env):
     done = run_module(env={**MINIMAL, **admin_env})
     assert done.returncode == 2
     assert "configuration error" in done.stderr
-    assert "MEDIA_MCP_ADMIN_PASSWORD_HASH" in done.stderr
-    assert admin_env.get("MEDIA_MCP_ADMIN_PASSWORD_HASH", "\0") not in done.stderr
+    assert "BOTTEGA_MCP_ADMIN_PASSWORD_HASH" in done.stderr
+    assert admin_env.get("BOTTEGA_MCP_ADMIN_PASSWORD_HASH", "\0") not in done.stderr
 
 
 def test_hash_password_reads_the_password_from_stdin_and_prints_an_argon2id_hash():
@@ -182,7 +187,7 @@ def test_hash_password_reads_the_password_from_stdin_and_prints_an_argon2id_hash
     assert PasswordHasher().verify(printed, PASSWORD)
     # what it prints is what the server takes
     settings = Settings.from_env(
-        {**MINIMAL, "MEDIA_MCP_ADMIN_USERNAME": USERNAME, "MEDIA_MCP_ADMIN_PASSWORD_HASH": printed}
+        {**MINIMAL, "BOTTEGA_MCP_ADMIN_USERNAME": USERNAME, "BOTTEGA_MCP_ADMIN_PASSWORD_HASH": printed}
     )
     assert settings.admin_password_hash == printed
 
@@ -519,7 +524,7 @@ def job_ids(page: httpx2.Response) -> list[str]:
 
 def metric(stack, outcome: str) -> float:
     body = httpx2.get(stack.url + "/metrics").text
-    match = re.search(r'^media_mcp_admin_sign_ins_total\{outcome="' + outcome + r'"\} (\S+)$', body, re.M)
+    match = re.search(r'^bottega_mcp_admin_sign_ins_total\{outcome="' + outcome + r'"\} (\S+)$', body, re.M)
     return float(match.group(1)) if match else 0.0
 
 
@@ -539,7 +544,7 @@ def test_without_the_admin_account_every_admin_address_is_not_found(stack):
 
 
 def test_sign_in_opens_a_session_in_a_host_cookie(started, browser, caplog):
-    caplog.set_level(logging.INFO, logger="media_mcp.admin")
+    caplog.set_level(logging.INFO, logger="bottega_mcp.admin")
     page = browser.get(ADMIN + "sign-in")
     assert page.status_code == 200
     assert_admin_headers(page)
@@ -615,7 +620,7 @@ def test_every_page_and_form_needs_a_session(started, alice, browser):
 
 
 def test_a_wrong_username_or_password_is_refused_and_logged_without_secrets(started, browser, caplog):
-    caplog.set_level(logging.INFO, logger="media_mcp.admin")
+    caplog.set_level(logging.INFO, logger="bottega_mcp.admin")
     for username, password in (
         (USERNAME, "wrong password 1"),
         ("root", PASSWORD),

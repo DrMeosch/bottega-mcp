@@ -1,7 +1,7 @@
 """The admin account of the admin pages (/images/admin/): its password check, its sign-ins and its sessions.
 
-There is one account, configured by MEDIA_MCP_ADMIN_USERNAME and MEDIA_MCP_ADMIN_PASSWORD_HASH (the Argon2
-hash of its password, in the PHC string format, which `python -m media_mcp hash-password` prints). The
+There is one account, configured by BOTTEGA_MCP_ADMIN_USERNAME and BOTTEGA_MCP_ADMIN_PASSWORD_HASH (the Argon2
+hash of its password, in the PHC string format, which `python -m bottega_mcp hash-password` prints). The
 password itself is never configured anywhere.
 
 A sign-in checks the password against the hash in a worker thread, at most MAX_PASSWORD_CHECKS at once (each
@@ -51,8 +51,8 @@ logger = logging.getLogger(__name__)
 
 # The cookie that holds the session's token, and the one that holds the sign-in form's nonce. Both are
 # `__Host-` cookies: Secure, Path=/, no Domain, so no other host and no plain-HTTP page can set them.
-SESSION_COOKIE = "__Host-media_mcp_admin"
-SIGN_IN_COOKIE = "__Host-media_mcp_admin_sign_in"
+SESSION_COOKIE = "__Host-bottega_mcp_admin"
+SIGN_IN_COOKIE = "__Host-bottega_mcp_admin_sign_in"
 # How long a sign-in form may be sent after it was shown.
 SIGN_IN_FORM_SECONDS = 3600
 # Failed sign-ins of one client: at most this many within the window, then every sign-in of that client is
@@ -317,7 +317,7 @@ class AdminAccount:
         return hmac.new(self._key, message.encode(), hashlib.sha256).hexdigest()
 
 
-# --- python -m media_mcp hash-password ----------------------------------------------------------------------
+# --- python -m bottega_mcp hash-password --------------------------------------------------------------------
 
 
 def read_password() -> str:
@@ -326,23 +326,23 @@ def read_password() -> str:
         return sys.stdin.readline().rstrip("\r\n")
     password = getpass.getpass("Password: ")
     if getpass.getpass("Again: ") != password:
-        raise SystemExit("media-mcp: the two passwords differ")
+        raise SystemExit("bottega-mcp: the two passwords differ")
     return password
 
 
 def hash_password(argv: list[str]) -> None:
-    """Print the Argon2 hash of a password for MEDIA_MCP_ADMIN_PASSWORD_HASH. The password never comes from
+    """Print the Argon2 hash of a password for BOTTEGA_MCP_ADMIN_PASSWORD_HASH. The password never comes from
     the arguments, which other users of the machine can see."""
     parser = argparse.ArgumentParser(
-        prog="python -m media_mcp hash-password",
+        prog="python -m bottega_mcp hash-password",
         description="Print the Argon2 hash (PHC string) of the admin password for "
-        "MEDIA_MCP_ADMIN_PASSWORD_HASH. The password is asked for twice at a terminal, without echo, or read "
-        "from the first line of the standard input.",
+        "BOTTEGA_MCP_ADMIN_PASSWORD_HASH. The password is asked for twice at a terminal, without echo, or "
+        "read from the first line of the standard input.",
     )
     if any(argument not in ("-h", "--help") for argument in argv):
         # Not argparse's error, which would repeat the arguments: one of them may be the password.
         print(
-            "media-mcp: hash-password takes no arguments: it asks for the password, or reads it from the "
+            "bottega-mcp: hash-password takes no arguments: it asks for the password, or reads it from the "
             "standard input",
             file=sys.stderr,
         )
@@ -350,7 +350,7 @@ def hash_password(argv: list[str]) -> None:
     parser.parse_args(argv)
     password = read_password()
     if len(password) < MIN_PASSWORD_CHARS:
-        raise SystemExit(f"media-mcp: the password must have at least {MIN_PASSWORD_CHARS} characters")
+        raise SystemExit(f"bottega-mcp: the password must have at least {MIN_PASSWORD_CHARS} characters")
     if len(password) > MAX_CREDENTIAL_CHARS:
-        raise SystemExit(f"media-mcp: the password must have at most {MAX_CREDENTIAL_CHARS} characters")
+        raise SystemExit(f"bottega-mcp: the password must have at most {MAX_CREDENTIAL_CHARS} characters")
     print(PasswordHasher().hash(password))

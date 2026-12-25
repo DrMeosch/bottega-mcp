@@ -109,8 +109,8 @@ def test_without_capability_models_nothing_new_is_offered(stack):
 @pytest.mark.parametrize(
     ("arguments", "setting"),
     [
-        ({"image": "last", "last_frame": "last"}, "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS"),
-        ({"reference_images": [ATTACHED]}, "MEDIA_MCP_VIDEO_REFERENCE_MODELS"),
+        ({"image": "last", "last_frame": "last"}, "BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS"),
+        ({"reference_images": [ATTACHED]}, "BOTTEGA_MCP_VIDEO_REFERENCE_MODELS"),
     ],
 )
 def test_an_argument_not_configured_is_refused_naming_its_setting(stack, arguments, setting):
@@ -412,7 +412,7 @@ def test_a_video_of_a_model_that_cannot_extend_is_refused_naming_the_setting(ful
     assert "with video-fallback" in source.text
     message = error_of(alice.call("extend_video", video=handle_of(source), prompt="y"))
     assert "was made with video-fallback" in message
-    assert "MEDIA_MCP_VIDEO_EXTEND_MODELS" in message
+    assert "BOTTEGA_MCP_VIDEO_EXTEND_MODELS" in message
     assert full.gateway.video_calls("edit") == []
 
 

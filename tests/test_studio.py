@@ -13,9 +13,9 @@ import httpx2
 import pytest
 from PIL import Image
 
-from media_mcp import pages, studio
-from media_mcp.admin_auth import SESSION_COOKIE
-from media_mcp.images import mask_for
+from bottega_mcp import pages, studio
+from bottega_mcp.admin_auth import SESSION_COOKIE
+from bottega_mcp.images import mask_for
 from tests.stubs import ALICE_TOKEN, GROUND, MARK, Behaviour, mask_png, noisy_png, png, turned_photo
 from tests.test_admin import (
     ACTOR,
@@ -517,7 +517,7 @@ def test_an_upload_over_the_size_limit_is_refused(stack):
     refused = send(browser, "edit_image", {"prompt": "x"}, [("image_file", large)])
     assert refused.status_code == 413
     assert_studio_headers(refused)
-    assert "MEDIA_MCP_MAX_IMAGE_MB" in refused.text
+    assert "BOTTEGA_MCP_MAX_IMAGE_MB" in refused.text
     # the form is shown again, to send it right
     token_of(refused)
     assert query(stack, "SELECT count(*) AS n FROM job") == [{"n": 0}]
@@ -529,7 +529,7 @@ def test_more_images_than_the_limit_are_refused(started, signed_in):
     small = png(8, 8)
     refused = send(signed_in, "generate_image", {"prompt": "x"}, [("reference_files", small)] * (count + 1))
     assert refused.status_code == 413
-    assert "MEDIA_MCP_MAX_INPUT_IMAGES" in refused.text
+    assert "BOTTEGA_MCP_MAX_INPUT_IMAGES" in refused.text
     # the tool counts the image to edit with its references, as on every surface
     edit = send(
         signed_in,

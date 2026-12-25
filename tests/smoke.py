@@ -5,7 +5,7 @@
 Runs the MCP handshake, lists the tools, generates an image, edits it with `last`, and makes a masked
 edit of a file attached in the stub Open WebUI. When the server offers generate_video, it also makes a
 video from the last image. The video step waits for the job to finish;
-start the server with MEDIA_MCP_VIDEO_POLL_SECONDS=1 to make it quick against the stubs.
+start the server with BOTTEGA_MCP_VIDEO_POLL_SECONDS=1 to make it quick against the stubs.
 Exits non-zero on the first failure.
 """
 
@@ -22,7 +22,7 @@ from tests.stubs import ALICE_FILE, ALICE_MASK_FILE, ALICE_TOKEN
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--url", required=True, help="base URL of the media-mcp server")
+    parser.add_argument("--url", required=True, help="base URL of the bottega-mcp server")
     args = parser.parse_args()
 
     refused = httpx2.post(args.url + "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -30,7 +30,7 @@ def main() -> int:
 
     client = McpClient(args.url, token=ALICE_TOKEN, chat_id="smoke-chat", timeout=900)
     info = client.initialize()
-    check("initialize", info["serverInfo"]["name"] == "media-mcp", info["protocolVersion"])
+    check("initialize", info["serverInfo"]["name"] == "bottega-mcp", info["protocolVersion"])
     names = sorted(tool["name"] for tool in client.list_tools())
     expected = {
         "edit_image",
@@ -42,8 +42,9 @@ def main() -> int:
         "list_results",
         "pin_result",
         "unpin_result",
+        "delete_result",
     }
-    optional = {"generate_video", "gallery_link"}
+    optional = {"generate_video", "extend_video", "remix_video", "retry_with_fallback", "gallery_link"}
     check("tools/list", expected <= set(names) <= expected | optional, ", ".join(names))
 
     generated = client.call("generate_image", prompt="a lighthouse at dusk", aspect="16:9")

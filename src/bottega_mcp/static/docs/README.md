@@ -1,6 +1,6 @@
 # Swagger UI for /docs
 
-`/docs` renders `/openapi.json` with Swagger UI, served by media-mcp itself (no CDN), so that the page
+`/docs` renders `/openapi.json` with Swagger UI, served by bottega-mcp itself (no CDN), so that the page
 works under a strict Content-Security-Policy and without access to the internet.
 
 These files are copied unchanged from the npm package `swagger-ui-dist` 5.36.0
@@ -14,5 +14,5 @@ Apache License 2.0 (`LICENSE`, `NOTICE`; the licenses of the code bundled into i
 - `LICENSE`
 - `NOTICE`
 
-`docs.js` is media-mcp's own: it starts Swagger UI on `openapi.json`. To update Swagger UI, replace the
+`docs.js` is bottega-mcp's own: it starts Swagger UI on `openapi.json`. To update Swagger UI, replace the
 copied files with those of a newer `swagger-ui-dist` release and update the version and integrity above.

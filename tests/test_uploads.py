@@ -7,21 +7,23 @@ from dataclasses import dataclass, field
 import pytest
 from starlette.requests import Request
 
-from media_mcp.config import Settings
-from media_mcp.uploads import MAX_TEXT_BYTES, FormLimits, UploadRefused, read_form
+from bottega_mcp.config import Settings
+from bottega_mcp.uploads import MAX_TEXT_BYTES, FormLimits, UploadRefused, read_form
 
 BOUNDARY = "studio-test-boundary"
 TOKEN = "the-session-form-token"
 CHUNK = 4096
 pytestmark = pytest.mark.anyio
 MINIMAL = {
-    "MEDIA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
-    "MEDIA_MCP_DEFAULT_MODEL": "some-model",
-    "MEDIA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
-    "MEDIA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
+    "BOTTEGA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
+    "BOTTEGA_MCP_DEFAULT_MODEL": "some-model",
+    "BOTTEGA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
+    "BOTTEGA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
 }
 # Small limits from the configuration, so that the tests send little.
-SETTINGS = Settings.from_env({**MINIMAL, "MEDIA_MCP_MAX_IMAGE_MB": "1", "MEDIA_MCP_MAX_INPUT_IMAGES": "3"})
+SETTINGS = Settings.from_env(
+    {**MINIMAL, "BOTTEGA_MCP_MAX_IMAGE_MB": "1", "BOTTEGA_MCP_MAX_INPUT_IMAGES": "3"}
+)
 LIMITS = FormLimits(
     text=("prompt", "reference_images"),
     file_fields=("image_file", "reference_files", "mask_file"),
@@ -137,7 +139,7 @@ async def test_a_file_over_the_size_limit_is_refused_as_soon_as_it_is_too_large(
     sent = Sent(body(text("form", TOKEN), upload("image_file", picture(limit * 3))), length=False)
     error = await refused(sent)
     assert error.status == 413
-    assert "MEDIA_MCP_MAX_IMAGE_MB" in error.message
+    assert "BOTTEGA_MCP_MAX_IMAGE_MB" in error.message
     assert sent.read <= limit + 2 * CHUNK
     assert sent.read < len(sent.data)
 
@@ -164,7 +166,7 @@ async def test_one_image_more_than_the_limit_is_refused_when_it_starts():
     )
     error = await refused(over)
     assert error.status == 413
-    assert "MEDIA_MCP_MAX_INPUT_IMAGES" in error.message
+    assert "BOTTEGA_MCP_MAX_INPUT_IMAGES" in error.message
     assert over.read < len(over.data)
 
 

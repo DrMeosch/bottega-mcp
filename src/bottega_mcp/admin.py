@@ -286,7 +286,7 @@ class AdminPages(ResultPages):
         links = "".join(f'<a href="{root}{target}">{label}</a>' for target, label in pages)
         return (
             '<nav class="top" aria-label="Admin"><div class="bar">'
-            f'<span class="brand">media-mcp admin</span><span class="links">{links}</span>'
+            f'<span class="brand">bottega-mcp admin</span><span class="links">{links}</span>'
             f'<form method="post" action="{root}sign-out">{self._form_field(viewer)}'
             '<button type="submit">Sign out</button></form></div></nav>'
         )
@@ -339,7 +339,7 @@ class AdminPages(ResultPages):
         nonce = _random()
         message = f'<p class="error" role="alert">{esc(error)}</p>' if error else ""
         body = (
-            '<header><div class="bar"><h1>media-mcp admin</h1></div></header>'
+            '<header><div class="bar"><h1>bottega-mcp admin</h1></div></header>'
             '<main><div class="notice signin"><h2>Sign in</h2>'
             f"{message}"
             '<form method="post" action="sign-in">'
@@ -350,7 +350,7 @@ class AdminPages(ResultPages):
             'maxlength="1024"></label>'
             '<button class="primary" type="submit">Sign in</button></form></div></main>'
         )
-        response = page_response(document("Sign in - media-mcp admin", body), status=status)
+        response = page_response(document("Sign in - bottega-mcp admin", body), status=status)
         _set_cookie(response, SIGN_IN_COOKIE, nonce, SIGN_IN_FORM_SECONDS)
         if retry is not None:
             response.headers["Retry-After"] = str(retry)
@@ -500,7 +500,7 @@ class AdminPages(ResultPages):
             + '<header><div class="bar"><h1>Every user&#x27;s results</h1></div></header>'
             + f"<main>{form}{pins_html(usage)}{self.grid(viewer, rows)}{pager}</main>"
         )
-        return page_response(document("Results - media-mcp admin", body))
+        return page_response(document("Results - bottega-mcp admin", body))
 
     # --- jobs ------------------------------------------------------------------------------------------
 
@@ -549,7 +549,7 @@ class AdminPages(ResultPages):
             + '<header><div class="bar"><h1>Every user&#x27;s jobs</h1></div></header>'
             + f"<main>{form}{listing}{pager}</main>"
         )
-        return page_response(document("Jobs - media-mcp admin", body))
+        return page_response(document("Jobs - bottega-mcp admin", body))
 
     async def job(self, request: Request) -> Response:
         viewer = await self.viewer(request)
@@ -731,7 +731,7 @@ class AdminPages(ResultPages):
             + f"<h2>Totals</h2>{totals_table}"
             + f"<h2>The last {lengths[every]}</h2>{series_table}</main>"
         )
-        return page_response(document("Statistics - media-mcp admin", body))
+        return page_response(document("Statistics - bottega-mcp admin", body))
 
 
 # --- helpers ---------------------------------------------------------------------------------------------

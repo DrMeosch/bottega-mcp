@@ -1,15 +1,15 @@
 """Client tokens for the REST routes, and the Open WebUI user a forwarded JWT names.
 
 The MCP endpoint takes the user's own Open WebUI token (`app.SessionAuth`). The REST routes take a client
-token of media-mcp instead, from one of three lists, each a comma list of named tokens:
+token of bottega-mcp instead, from one of three lists, each a comma list of named tokens:
 
-- `MEDIA_MCP_TOKENS` (`name:token`): a service, such as Open WebUI's tool server connection. It acts for
+- `BOTTEGA_MCP_TOKENS` (`name:token`): a service, such as Open WebUI's tool server connection. It acts for
   the user that the signed `X-OpenWebUI-User-Jwt` header names (Open WebUI sends it with
-  ENABLE_FORWARD_USER_INFO_HEADERS and FORWARD_USER_INFO_HEADER_JWT_SECRET; media-mcp verifies it with
-  MEDIA_MCP_OPENWEBUI_JWT_SECRET). Without that header it acts for nobody, and a tool refuses.
-- `MEDIA_MCP_USER_TOKENS` (`name:token:user`): a personal token, bound to one Open WebUI user id. It acts
+  ENABLE_FORWARD_USER_INFO_HEADERS and FORWARD_USER_INFO_HEADER_JWT_SECRET; bottega-mcp verifies it with
+  BOTTEGA_MCP_OPENWEBUI_JWT_SECRET). Without that header it acts for nobody, and a tool refuses.
+- `BOTTEGA_MCP_USER_TOKENS` (`name:token:user`): a personal token, bound to one Open WebUI user id. It acts
   for that user, whatever header it sends.
-- `MEDIA_MCP_ADMIN_TOKENS` (`name:token`): an admin, who sees and manages every user's results and jobs.
+- `BOTTEGA_MCP_ADMIN_TOKENS` (`name:token`): an admin, who sees and manages every user's results and jobs.
   It acts for the user a valid JWT names, if any (a generation needs one).
 
 All three are empty by default: REST is off, and only the probes, the metrics and the documentation
@@ -33,7 +33,7 @@ from .openwebui import ACTIVE_ROLES, USER_ID
 
 Role = Literal["service", "user", "admin"]
 
-# Variable name per role, without the MEDIA_MCP_ prefix.
+# Variable name per role, without the BOTTEGA_MCP_ prefix.
 TOKEN_VARIABLES: dict[Role, str] = {"service": "TOKENS", "user": "USER_TOKENS", "admin": "ADMIN_TOKENS"}
 TOKEN_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 # A token is at least this long, and has no separator or white space in it.

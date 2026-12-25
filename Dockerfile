@@ -44,7 +44,7 @@ ENV PYTHONPATH=/src/src:/src
 CMD ["python", "-m", "pytest", "-p", "no:cacheprovider"]
 
 FROM base AS runtime
-LABEL org.opencontainers.image.title="media-mcp" \
+LABEL org.opencontainers.image.title="bottega-mcp" \
       org.opencontainers.image.description="MCP server that generates and edits images, and generates videos, through an OpenAI-compatible gateway, for Open WebUI" \
       org.opencontainers.image.licenses="MIT"
 # ffmpeg takes the poster frame of a video for the gallery.
@@ -52,16 +52,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=deps /opt/venv /opt/venv
-COPY src/media_mcp /app/media_mcp
+COPY src/bottega_mcp /app/bottega_mcp
 # Result files and their metadata: owner-only, for a volume mounted here so that results survive a
 # restart (a new named volume takes this owner and mode).
-RUN install -d -o app -g app -m 700 /var/cache/media-mcp
+RUN install -d -o app -g app -m 700 /var/cache/bottega-mcp
 ENV PYTHONPATH=/app \
-    MEDIA_MCP_PORT=8000 \
-    MEDIA_MCP_STORE_DIR=/var/cache/media-mcp
+    BOTTEGA_MCP_PORT=8000 \
+    BOTTEGA_MCP_STORE_DIR=/var/cache/bottega-mcp
 WORKDIR /app
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --start-interval=2s --retries=3 \
-    CMD ["python", "-m", "media_mcp.healthcheck"]
-CMD ["python", "-m", "media_mcp"]
+    CMD ["python", "-m", "bottega_mcp.healthcheck"]
+CMD ["python", "-m", "bottega_mcp"]

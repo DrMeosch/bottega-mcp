@@ -60,10 +60,10 @@ def video_route(settings: Settings) -> Route:
 
 # What each video capability is called in an error, and the setting that names its models.
 CAPABILITIES: dict[str, tuple[str, str]] = {
-    INPUT_LAST_FRAME: ("a last frame (last_frame)", "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS"),
-    REFERENCE_IMAGES: ("reference images (reference_images)", "MEDIA_MCP_VIDEO_REFERENCE_MODELS"),
-    EXTEND_VIDEO: ("extending a video (extend_video)", "MEDIA_MCP_VIDEO_EXTEND_MODELS"),
-    REMIX_VIDEO: ("remixing a video (remix_video)", "MEDIA_MCP_VIDEO_REMIX_MODELS"),
+    INPUT_LAST_FRAME: ("a last frame (last_frame)", "BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS"),
+    REFERENCE_IMAGES: ("reference images (reference_images)", "BOTTEGA_MCP_VIDEO_REFERENCE_MODELS"),
+    EXTEND_VIDEO: ("extending a video (extend_video)", "BOTTEGA_MCP_VIDEO_EXTEND_MODELS"),
+    REMIX_VIDEO: ("remixing a video (remix_video)", "BOTTEGA_MCP_VIDEO_REMIX_MODELS"),
 }
 
 

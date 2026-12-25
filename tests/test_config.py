@@ -9,16 +9,16 @@ import tomllib
 
 import pytest
 
-from media_mcp import __version__
-from media_mcp.config import ConfigError, Settings
-from media_mcp.store import MIB
+from bottega_mcp import __version__
+from bottega_mcp.config import ConfigError, Settings
+from bottega_mcp.store import MIB
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MINIMAL = {
-    "MEDIA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
-    "MEDIA_MCP_DEFAULT_MODEL": "some-model",
-    "MEDIA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
-    "MEDIA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
+    "BOTTEGA_MCP_GATEWAY_URL": "http://gateway:4000/v1/",
+    "BOTTEGA_MCP_DEFAULT_MODEL": "some-model",
+    "BOTTEGA_MCP_OPENWEBUI_URL": "http://open-webui:8080",
+    "BOTTEGA_MCP_DATABASE_URL": "postgresql://media:secret@db:5432/media",
 }
 
 
@@ -55,24 +55,24 @@ def test_required_settings(name):
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("MEDIA_MCP_GATEWAY_URL", "gateway:4000"),
-        ("MEDIA_MCP_PUBLIC_URL", "ftp://x"),
-        ("MEDIA_MCP_STORE_TTL_SECONDS", "soon"),
-        ("MEDIA_MCP_STORE_TTL_SECONDS", "0"),
-        ("MEDIA_MCP_PORT", "-1"),
-        ("MEDIA_MCP_STORE_DIR", "relative/store"),
-        ("MEDIA_MCP_VIDEO_TIMEOUT_SECONDS", "0"),
-        ("MEDIA_MCP_VIDEO_POLL_SECONDS", "soon"),
-        ("MEDIA_MCP_VIDEO_MAX_SECONDS", "0"),
-        ("MEDIA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
-        ("MEDIA_MCP_OPENWEBUI_JWT_SECRET", "too-short"),
-        ("MEDIA_MCP_GALLERY_LINK_DAYS", "0.5"),
-        ("MEDIA_MCP_GALLERY_LINK_DAYS", "never"),
-        ("MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES", "0"),
-        ("MEDIA_MCP_VIDEO_LAST_FRAME_MODELS", "a, b, c"),
-        ("MEDIA_MCP_VIDEO_REFERENCE_MODELS", "a,b,c"),
-        ("MEDIA_MCP_PIN_MAX_MB", "-1"),
-        ("MEDIA_MCP_PIN_MAX_MB", "lots"),
+        ("BOTTEGA_MCP_GATEWAY_URL", "gateway:4000"),
+        ("BOTTEGA_MCP_PUBLIC_URL", "ftp://x"),
+        ("BOTTEGA_MCP_STORE_TTL_SECONDS", "soon"),
+        ("BOTTEGA_MCP_STORE_TTL_SECONDS", "0"),
+        ("BOTTEGA_MCP_PORT", "-1"),
+        ("BOTTEGA_MCP_STORE_DIR", "relative/store"),
+        ("BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS", "0"),
+        ("BOTTEGA_MCP_VIDEO_POLL_SECONDS", "soon"),
+        ("BOTTEGA_MCP_VIDEO_MAX_SECONDS", "0"),
+        ("BOTTEGA_MCP_LINK_SIGNING_KEY", "too-short-to-sign-links"),
+        ("BOTTEGA_MCP_OPENWEBUI_JWT_SECRET", "too-short"),
+        ("BOTTEGA_MCP_GALLERY_LINK_DAYS", "0.5"),
+        ("BOTTEGA_MCP_GALLERY_LINK_DAYS", "never"),
+        ("BOTTEGA_MCP_VIDEO_MAX_REFERENCE_IMAGES", "0"),
+        ("BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS", "a, b, c"),
+        ("BOTTEGA_MCP_VIDEO_REFERENCE_MODELS", "a,b,c"),
+        ("BOTTEGA_MCP_PIN_MAX_MB", "-1"),
+        ("BOTTEGA_MCP_PIN_MAX_MB", "lots"),
     ],
 )
 def test_invalid_values(name, value):
@@ -80,13 +80,13 @@ def test_invalid_values(name, value):
         Settings.from_env({**MINIMAL, name: value})
 
 
-@pytest.mark.parametrize("name", ["MEDIA_MCP_MAX_IMAGE_MB", "MEDIA_MCP_MAX_VIDEO_MB"])
+@pytest.mark.parametrize("name", ["BOTTEGA_MCP_MAX_IMAGE_MB", "BOTTEGA_MCP_MAX_VIDEO_MB"])
 def test_one_result_must_fit_in_the_store(name):
     fitting = {
         **MINIMAL,
-        "MEDIA_MCP_STORE_MAX_MB": "64",
-        "MEDIA_MCP_MAX_IMAGE_MB": "8",
-        "MEDIA_MCP_MAX_VIDEO_MB": "8",
+        "BOTTEGA_MCP_STORE_MAX_MB": "64",
+        "BOTTEGA_MCP_MAX_IMAGE_MB": "8",
+        "BOTTEGA_MCP_MAX_VIDEO_MB": "8",
     }
     with pytest.raises(ConfigError, match=name):
         Settings.from_env({**fitting, name: "65"})
@@ -95,55 +95,55 @@ def test_one_result_must_fit_in_the_store(name):
 
 def test_the_store_directory_defaults_to_a_disk_backed_directory():
     settings = Settings.from_env(MINIMAL)
-    assert pathlib.Path(settings.store_dir) == pathlib.Path("/var/tmp/media-mcp")  # noqa: S108
+    assert pathlib.Path(settings.store_dir) == pathlib.Path("/var/tmp/bottega-mcp")  # noqa: S108
 
 
 def test_every_setting_is_read_and_documented():
     env = {
         **MINIMAL,
-        "MEDIA_MCP_GATEWAY_API_KEY": "dummy",
-        "MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS": "30",
-        "MEDIA_MCP_QUALITY_MODEL": "q",
-        "MEDIA_MCP_MASK_MODEL": "m",
-        "MEDIA_MCP_MASK_FALLBACK_MODEL": "mf",
-        "MEDIA_MCP_FALLBACK_MODEL": "f",
-        "MEDIA_MCP_VIDEO_MODEL": "v",
-        "MEDIA_MCP_VIDEO_FALLBACK_MODEL": "vf",
-        "MEDIA_MCP_VIDEO_TIMEOUT_SECONDS": "300",
-        "MEDIA_MCP_VIDEO_POLL_SECONDS": "5",
-        "MEDIA_MCP_VIDEO_MAX_SECONDS": "12",
-        "MEDIA_MCP_VIDEO_LAST_FRAME_MODELS": "lf, lf-fallback",
-        "MEDIA_MCP_VIDEO_REFERENCE_MODELS": "ref",
-        "MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES": "2",
-        "MEDIA_MCP_VIDEO_EXTEND_MODELS": "x1,x2,x3",
-        "MEDIA_MCP_VIDEO_REMIX_MODELS": " r1 , r1 ",
-        "MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
-        "MEDIA_MCP_STORE_DIR": "/srv/media-store",
-        "MEDIA_MCP_HISTORY_DAYS": "90",
-        "MEDIA_MCP_STORE_TTL_SECONDS": "60",
-        "MEDIA_MCP_STORE_MAX_MB": "64",
-        "MEDIA_MCP_STORE_MIN_FREE_MB": "512",
-        "MEDIA_MCP_MAX_IMAGE_MB": "8",
-        "MEDIA_MCP_MAX_INPUT_IMAGES": "4",
-        "MEDIA_MCP_MAX_VIDEO_MB": "32",
-        "MEDIA_MCP_PIN_MAX_MB": "16",
-        "MEDIA_MCP_PREVIEW_MAX_SIDE": "512",
-        "MEDIA_MCP_PREVIEW_MAX_KB": "256",
-        "MEDIA_MCP_PUBLIC_URL": "https://media.example.org/",
-        "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
-        "MEDIA_MCP_GALLERY_LINK_DAYS": "7",
-        "MEDIA_MCP_PORT": "9000",
-        "MEDIA_MCP_LOG_LEVEL": "debug",
-        "MEDIA_MCP_JOB_WAIT_SECONDS": "45",
-        "MEDIA_MCP_SHUTDOWN_GRACE_SECONDS": "3",
-        "MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER": "4",
-        "MEDIA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
-        "MEDIA_MCP_USER_TOKENS": "alice-laptop:dummy-personal-token-01:user-alice",
-        "MEDIA_MCP_ADMIN_TOKENS": "ops:dummy-admin-token-000001",
-        "MEDIA_MCP_OPENWEBUI_JWT_SECRET": "dummy-forward-user-jwt-secret",
+        "BOTTEGA_MCP_GATEWAY_API_KEY": "dummy",
+        "BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS": "30",
+        "BOTTEGA_MCP_QUALITY_MODEL": "q",
+        "BOTTEGA_MCP_MASK_MODEL": "m",
+        "BOTTEGA_MCP_MASK_FALLBACK_MODEL": "mf",
+        "BOTTEGA_MCP_FALLBACK_MODEL": "f",
+        "BOTTEGA_MCP_VIDEO_MODEL": "v",
+        "BOTTEGA_MCP_VIDEO_FALLBACK_MODEL": "vf",
+        "BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS": "300",
+        "BOTTEGA_MCP_VIDEO_POLL_SECONDS": "5",
+        "BOTTEGA_MCP_VIDEO_MAX_SECONDS": "12",
+        "BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS": "lf, lf-fallback",
+        "BOTTEGA_MCP_VIDEO_REFERENCE_MODELS": "ref",
+        "BOTTEGA_MCP_VIDEO_MAX_REFERENCE_IMAGES": "2",
+        "BOTTEGA_MCP_VIDEO_EXTEND_MODELS": "x1,x2,x3",
+        "BOTTEGA_MCP_VIDEO_REMIX_MODELS": " r1 , r1 ",
+        "BOTTEGA_MCP_OPENWEBUI_TIMEOUT_SECONDS": "5",
+        "BOTTEGA_MCP_STORE_DIR": "/srv/media-store",
+        "BOTTEGA_MCP_HISTORY_DAYS": "90",
+        "BOTTEGA_MCP_STORE_TTL_SECONDS": "60",
+        "BOTTEGA_MCP_STORE_MAX_MB": "64",
+        "BOTTEGA_MCP_STORE_MIN_FREE_MB": "512",
+        "BOTTEGA_MCP_MAX_IMAGE_MB": "8",
+        "BOTTEGA_MCP_MAX_INPUT_IMAGES": "4",
+        "BOTTEGA_MCP_MAX_VIDEO_MB": "32",
+        "BOTTEGA_MCP_PIN_MAX_MB": "16",
+        "BOTTEGA_MCP_PREVIEW_MAX_SIDE": "512",
+        "BOTTEGA_MCP_PREVIEW_MAX_KB": "256",
+        "BOTTEGA_MCP_PUBLIC_URL": "https://media.example.org/",
+        "BOTTEGA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
+        "BOTTEGA_MCP_GALLERY_LINK_DAYS": "7",
+        "BOTTEGA_MCP_PORT": "9000",
+        "BOTTEGA_MCP_LOG_LEVEL": "debug",
+        "BOTTEGA_MCP_JOB_WAIT_SECONDS": "45",
+        "BOTTEGA_MCP_SHUTDOWN_GRACE_SECONDS": "3",
+        "BOTTEGA_MCP_MAX_RUNNING_JOBS_PER_USER": "4",
+        "BOTTEGA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
+        "BOTTEGA_MCP_USER_TOKENS": "alice-laptop:dummy-personal-token-01:user-alice",
+        "BOTTEGA_MCP_ADMIN_TOKENS": "ops:dummy-admin-token-000001",
+        "BOTTEGA_MCP_OPENWEBUI_JWT_SECRET": "dummy-forward-user-jwt-secret",
     }
     settings = Settings.from_env(env)
-    assert settings.database_url == MINIMAL["MEDIA_MCP_DATABASE_URL"]
+    assert settings.database_url == MINIMAL["BOTTEGA_MCP_DATABASE_URL"]
     assert settings.job_wait == 45
     assert settings.shutdown_grace_seconds == 3
     assert settings.max_running_jobs_per_user == 4
@@ -185,10 +185,10 @@ def test_secrets_are_not_in_the_repr():
     settings = Settings.from_env(
         {
             **MINIMAL,
-            "MEDIA_MCP_GATEWAY_API_KEY": "dummy-key-value",
-            "MEDIA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
-            "MEDIA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
-            "MEDIA_MCP_OPENWEBUI_JWT_SECRET": "dummy-forward-user-jwt-secret",
+            "BOTTEGA_MCP_GATEWAY_API_KEY": "dummy-key-value",
+            "BOTTEGA_MCP_LINK_SIGNING_KEY": "dummy-link-signing-key-of-32-chars",
+            "BOTTEGA_MCP_TOKENS": "openwebui:dummy-service-token-0001",
+            "BOTTEGA_MCP_OPENWEBUI_JWT_SECRET": "dummy-forward-user-jwt-secret",
         }
     )
     assert "dummy-service-token" not in repr(settings)
@@ -199,34 +199,34 @@ def test_secrets_are_not_in_the_repr():
 
 
 def test_a_missing_database_url_is_refused_with_a_clear_message():
-    env = {key: value for key, value in MINIMAL.items() if key != "MEDIA_MCP_DATABASE_URL"}
-    with pytest.raises(ConfigError, match=r"MEDIA_MCP_DATABASE_URL is required.*PostgreSQL.*README"):
+    env = {key: value for key, value in MINIMAL.items() if key != "BOTTEGA_MCP_DATABASE_URL"}
+    with pytest.raises(ConfigError, match=r"BOTTEGA_MCP_DATABASE_URL is required.*PostgreSQL.*README"):
         Settings.from_env(env)
     with pytest.raises(ConfigError, match="postgresql://"):
-        Settings.from_env({**MINIMAL, "MEDIA_MCP_DATABASE_URL": "mysql://media@db/media"})
+        Settings.from_env({**MINIMAL, "BOTTEGA_MCP_DATABASE_URL": "mysql://media@db/media"})
 
 
 def test_an_ordinary_video_call_answers_within_the_default_job_wait():
-    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_VIDEO_TIMEOUT_SECONDS": "900"})
+    settings = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS": "900"})
     # the primary model and the fallback may each take the whole video timeout
     assert settings.job_wait > 2 * settings.video_timeout
-    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS": "1200"})
+    settings = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS": "1200"})
     assert settings.job_wait > 2 * settings.gateway_timeout
-    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_JOB_WAIT_SECONDS": "0"}).job_wait == 0
+    assert Settings.from_env({**MINIMAL, "BOTTEGA_MCP_JOB_WAIT_SECONDS": "0"}).job_wait == 0
 
 
 def example_env() -> dict[str, str]:
     """The settings of the example configuration, with a database URL (which it only shows in a comment)."""
     env: dict[str, str] = {}
-    for line in (ROOT / "examples" / "media-mcp.env").read_text().splitlines():
+    for line in (ROOT / "examples" / "bottega-mcp.env").read_text().splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             name, _, value = line.partition("=")
             env[name] = value
-    assert all(name.startswith("MEDIA_MCP_") for name in env)
+    assert all(name.startswith("BOTTEGA_MCP_") for name in env)
     # the database URL holds a password, so the example only shows it in a comment
-    assert "MEDIA_MCP_DATABASE_URL" not in env
-    return {**env, "MEDIA_MCP_DATABASE_URL": MINIMAL["MEDIA_MCP_DATABASE_URL"]}
+    assert "BOTTEGA_MCP_DATABASE_URL" not in env
+    return {**env, "BOTTEGA_MCP_DATABASE_URL": MINIMAL["BOTTEGA_MCP_DATABASE_URL"]}
 
 
 def test_example_configuration_is_valid():
@@ -243,13 +243,13 @@ def test_example_configuration_is_valid():
 )
 def test_a_malformed_database_url_is_refused_without_showing_it(url):
     with pytest.raises(ConfigError) as refused:
-        Settings.from_env({**MINIMAL, "MEDIA_MCP_DATABASE_URL": url})
+        Settings.from_env({**MINIMAL, "BOTTEGA_MCP_DATABASE_URL": url})
     assert "cret" not in str(refused.value)
     assert url not in str(refused.value)
 
 
 def test_free_space_reserve_can_be_turned_off():
-    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_STORE_MIN_FREE_MB": "0"})
+    settings = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_STORE_MIN_FREE_MB": "0"})
     assert settings.store_min_free_bytes == 0
 
 
@@ -257,16 +257,16 @@ def test_free_space_reserve_can_be_turned_off():
 
 CAPPED = {
     **MINIMAL,
-    "MEDIA_MCP_STORE_MAX_MB": "64",
-    "MEDIA_MCP_MAX_IMAGE_MB": "8",
-    "MEDIA_MCP_MAX_VIDEO_MB": "32",
-    "MEDIA_MCP_VIDEO_MODEL": "v",
+    "BOTTEGA_MCP_STORE_MAX_MB": "64",
+    "BOTTEGA_MCP_MAX_IMAGE_MB": "8",
+    "BOTTEGA_MCP_MAX_VIDEO_MB": "32",
+    "BOTTEGA_MCP_VIDEO_MODEL": "v",
 }
 
 
 def test_the_pin_limit_is_unset_by_default_so_the_store_derives_it():
     assert Settings.from_env(MINIMAL).pin_max_bytes == 0
-    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_PIN_MAX_MB": "0"}).pin_max_bytes == 0
+    assert Settings.from_env({**MINIMAL, "BOTTEGA_MCP_PIN_MAX_MB": "0"}).pin_max_bytes == 0
     assert Settings.from_env(CAPPED).pin_max_bytes == 0
 
 
@@ -278,7 +278,7 @@ def test_the_largest_new_result_is_the_largest_video_with_its_poster_or_the_larg
     assert not images_only.makes_videos
     assert images_only.largest_result_bytes == 8 * MIB + 4096
     # an extend or remix model makes videos too
-    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_VIDEO_REMIX_MODELS": "r"}).makes_videos
+    assert Settings.from_env({**MINIMAL, "BOTTEGA_MCP_VIDEO_REMIX_MODELS": "r"}).makes_videos
 
 
 @pytest.mark.parametrize("videos", [True, False])
@@ -286,42 +286,67 @@ def test_a_pin_limit_must_leave_the_largest_new_result_room_under_the_cap(videos
     env = CAPPED if videos else {key: value for key, value in CAPPED.items() if "VIDEO_MODEL" not in key}
     settings = Settings.from_env(env)
     room = (settings.store_max_bytes - settings.largest_result_bytes) // MIB
-    assert Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": str(room)}).pin_max_bytes == room * MIB
-    largest = "MEDIA_MCP_MAX_VIDEO_MB" if videos else "MEDIA_MCP_MAX_IMAGE_MB"
-    with pytest.raises(ConfigError, match=rf"MEDIA_MCP_PIN_MAX_MB .*{largest}.*: at most {room}$"):
-        Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": str(room + 1)})
+    assert Settings.from_env({**env, "BOTTEGA_MCP_PIN_MAX_MB": str(room)}).pin_max_bytes == room * MIB
+    largest = "BOTTEGA_MCP_MAX_VIDEO_MB" if videos else "BOTTEGA_MCP_MAX_IMAGE_MB"
+    with pytest.raises(ConfigError, match=rf"BOTTEGA_MCP_PIN_MAX_MB .*{largest}.*: at most {room}$"):
+        Settings.from_env({**env, "BOTTEGA_MCP_PIN_MAX_MB": str(room + 1)})
 
 
 def test_without_a_cap_any_pin_limit_is_accepted_and_bounded_by_the_free_space_later():
-    settings = Settings.from_env({**MINIMAL, "MEDIA_MCP_PIN_MAX_MB": "10000000"})
+    settings = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_PIN_MAX_MB": "10000000"})
     assert settings.pin_max_bytes == 10_000_000 * MIB
 
 
 def test_a_cap_with_no_room_beyond_the_largest_result_refuses_pins(caplog):
-    env = {**CAPPED, "MEDIA_MCP_MAX_VIDEO_MB": CAPPED["MEDIA_MCP_STORE_MAX_MB"]}
+    env = {**CAPPED, "BOTTEGA_MCP_MAX_VIDEO_MB": CAPPED["BOTTEGA_MCP_STORE_MAX_MB"]}
     with caplog.at_level("WARNING"):
         Settings.from_env(env)
     assert "pins are refused" in caplog.text
     with pytest.raises(ConfigError, match="leaves no room for pins"):
-        Settings.from_env({**env, "MEDIA_MCP_PIN_MAX_MB": "1"})
+        Settings.from_env({**env, "BOTTEGA_MCP_PIN_MAX_MB": "1"})
 
 
 def test_an_unknown_setting_is_named_with_the_likely_one_and_never_its_value(caplog):
-    env = {**MINIMAL, "MEDIA_MCP_VIDEO_MODLE": "veo-secret", "MEDIA_MCP_ZZZZZZ": "x", "OTHER": "x"}
+    env = {**MINIMAL, "BOTTEGA_MCP_VIDEO_MODLE": "veo-secret", "BOTTEGA_MCP_ZZZZZZ": "x", "OTHER": "x"}
     Settings.from_env(env)
     assert [record.getMessage() for record in caplog.records] == [
-        "MEDIA_MCP_VIDEO_MODLE is not a setting of this server (did you mean MEDIA_MCP_VIDEO_MODEL?)",
-        "MEDIA_MCP_ZZZZZZ is not a setting of this server",
+        "BOTTEGA_MCP_VIDEO_MODLE is not a setting of this server (did you mean BOTTEGA_MCP_VIDEO_MODEL?)",
+        "BOTTEGA_MCP_ZZZZZZ is not a setting of this server",
     ]
     assert "veo-secret" not in caplog.text
 
 
+def test_old_settings_stop_the_start_and_are_all_named_without_their_values():
+    # also with nothing else set: an operator who only upgraded the image is told why
+    env = {"MEDIA_MCP_STORE_MAX_MB": "64", "MEDIA_MCP_GATEWAY_API_KEY": "old-secret-value"}
+    for given in (env, {**MINIMAL, **env}):
+        with pytest.raises(ConfigError) as refused:
+            Settings.from_env(given)
+        message = str(refused.value)
+        assert "MEDIA_MCP_GATEWAY_API_KEY, MEDIA_MCP_STORE_MAX_MB" in message
+        assert "BOTTEGA_MCP_" in message
+        assert "old-secret-value" not in message
+
+
+def test_an_empty_old_setting_is_unset():
+    assert Settings.from_env({**MINIMAL, "MEDIA_MCP_STORE_MAX_MB": " "}).store_max_bytes == 0
+
+
+def test_a_volume_left_at_the_old_store_folder_stops_the_start(monkeypatch):
+    # without this every result would be marked expired and the link key replaced
+    monkeypatch.setattr("os.path.ismount", lambda path: path == "/var/cache/media-mcp")
+    with pytest.raises(ConfigError, match=r"/var/cache/media-mcp.*/var/cache/bottega-mcp"):
+        Settings.from_env({**MINIMAL, "BOTTEGA_MCP_STORE_DIR": "/var/cache/bottega-mcp"})
+    kept = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_STORE_DIR": "/var/cache/media-mcp/"})
+    assert kept.store_dir == "/var/cache/media-mcp/"
+
+
 def test_the_example_names_only_settings_of_the_server(caplog):
-    example = (ROOT / "examples" / "media-mcp.env").read_text()
-    names = re.findall(r"^(?:# )?(MEDIA_MCP_[A-Z_]+)=", example, re.M)
+    example = (ROOT / "examples" / "bottega-mcp.env").read_text()
+    names = re.findall(r"^(?:# )?(BOTTEGA_MCP_[A-Z_]+)=", example, re.M)
     assert len(names) > 30
     # Empty values are read as unset, so that only the names count here.
-    Settings.from_env({**dict.fromkeys(names, ""), **MINIMAL, "MEDIA_MCP_TEST_DATABASE_URL": "x"})
+    Settings.from_env({**dict.fromkeys(names, ""), **MINIMAL, "BOTTEGA_MCP_TEST_DATABASE_URL": "x"})
     assert "is not a setting" not in caplog.text
 
 
@@ -333,14 +358,23 @@ def test_the_example_names_only_settings_of_the_server(caplog):
     ],
 )
 def test_a_bad_log_level_or_port_is_one_clear_line(name, value, reason):
-    env = {**os.environ, **MINIMAL, f"MEDIA_MCP_{name}": value, "PYTHONPATH": str(ROOT / "src")}
+    env = {**os.environ, **MINIMAL, f"BOTTEGA_MCP_{name}": value, "PYTHONPATH": str(ROOT / "src")}
     run = subprocess.run(
-        [sys.executable, "-m", "media_mcp"], env=env, capture_output=True, text=True, timeout=30
+        [sys.executable, "-m", "bottega_mcp"], env=env, capture_output=True, text=True, timeout=30
     )
     assert run.returncode == 2
-    assert run.stderr.strip() == f"media-mcp: configuration error: MEDIA_MCP_{name} {reason}"
+    assert run.stderr.strip() == f"bottega-mcp: configuration error: BOTTEGA_MCP_{name} {reason}"
 
 
 def test_the_version_is_the_same_everywhere():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert project["version"] == __version__
+
+
+def test_a_folder_left_at_the_old_default_stops_the_start(monkeypatch):
+    monkeypatch.setattr("os.path.isdir", lambda path: path == "/var/tmp/media-mcp")  # noqa: S108
+    named = r"/var/tmp/media-mcp.*/var/tmp/bottega-mcp.*BOTTEGA_MCP_STORE_DIR"  # noqa: S108
+    with pytest.raises(ConfigError, match=named):
+        Settings.from_env(MINIMAL)
+    chosen = Settings.from_env({**MINIMAL, "BOTTEGA_MCP_STORE_DIR": "/var/tmp/bottega-mcp"})  # noqa: S108
+    assert chosen.store_dir == "/var/tmp/bottega-mcp"  # noqa: S108

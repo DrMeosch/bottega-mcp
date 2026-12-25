@@ -84,7 +84,7 @@ def test_requests_without_a_valid_token_are_refused(started, authorization):
 )
 def test_every_token_type_open_webui_forwards_is_accepted(started, token):
     client = started.client(token)
-    assert client.initialize()["serverInfo"]["name"] == "media-mcp"
+    assert client.initialize()["serverInfo"]["name"] == "bottega-mcp"
     result = client.call("edit_image", prompt="at night", image=f"/api/v1/files/{ALICE_FILE}/content")
     assert not result.is_error
     assert [call["user"] for call in started.gateway.requests] == [ALICE_ID]
@@ -142,7 +142,7 @@ def test_every_mcp_method_needs_the_token(started):
 def test_valid_token_is_accepted(stack):
     client = stack.start(public_url="https://media.example.org").client(ALICE_TOKEN)
     result = client.initialize()
-    assert result["serverInfo"]["name"] == "media-mcp"
+    assert result["serverInfo"]["name"] == "bottega-mcp"
     assert {tool["name"] for tool in client.list_tools()} == {
         "generate_image",
         "edit_image",

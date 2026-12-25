@@ -2,7 +2,7 @@
 
 A job runs as a task of the job runner, not of the request that started it: a client that disconnects or a
 stream that closes never stops it, only `cancel_job` does. The request waits for the job (up to
-MEDIA_MCP_JOB_WAIT_SECONDS, or not at all with `background`), and its outcome is written to the job's row
+BOTTEGA_MCP_JOB_WAIT_SECONDS, or not at all with `background`), and its outcome is written to the job's row
 either way, so that `check_job` answers with it later.
 
 While a job runs, its row's heartbeat is renewed every few seconds. A video job records the gateway's

@@ -1,7 +1,10 @@
-# media-mcp
+# bottega-mcp
 
 MCP server that generates and edits images, and generates, extends and remixes videos, through an
 OpenAI-compatible gateway, for Open WebUI.
+
+The name is Italian: a bottega is an artist's workshop. The program was called media-mcp until December 2026
+(see [Coming from media-mcp](#coming-from-media-mcp)).
 
 Open WebUI's chat model calls the tools `generate_image` and `edit_image`, `generate_video` when a video
 model is configured, and `extend_video` and `remix_video` when models for them are configured. The server
@@ -20,12 +23,12 @@ mask-capable model, and fall back to a second model when the first one fails.
   `/docs`, for scripts, other services, or Open WebUI's OpenAPI tool servers, and to reach the results when
   Open WebUI is down. It takes client tokens of this server (off until one is configured; see "REST API").
 - Operations: `/healthz`, `/readyz` (database and gateway, each reported) and Prometheus `/metrics`.
-- State: a PostgreSQL database (`MEDIA_MCP_DATABASE_URL`) plus a directory of files. Each result (image or
-  video) is a file in `MEDIA_MCP_STORE_DIR` for a limited time and a row in the database for good: owner,
+- State: a PostgreSQL database (`BOTTEGA_MCP_DATABASE_URL`) plus a directory of files. Each result (image or
+  video) is a file in `BOTTEGA_MCP_STORE_DIR` for a limited time and a row in the database for good: owner,
   chat, model, prompt, size, times and cost. Every tool call is a job, also a row. Results, their handles,
   their download links and running videos survive a restart of the server; the history of results and
   jobs outlives the files.
-- Gallery: with `MEDIA_MCP_PUBLIC_URL` set, each user has a personal gallery, plain web pages with all of
+- Gallery: with `BOTTEGA_MCP_PUBLIC_URL` set, each user has a personal gallery, plain web pages with all of
   their results, reached through a signed link that a tool gives on request (see "Gallery"). Results can be
   pinned there, or with `pin_result`, to keep them past their expiry, and deleted.
 
@@ -56,17 +59,17 @@ Changes an image that is already in the chat.
 ### `generate_video(prompt, image?, last_frame?, reference_images?, aspect?, seconds?, background?)`
 
 Creates a short video clip from a description, optionally starting from an image, going from a first to a
-last frame, or showing the subject of reference images. Offered only when `MEDIA_MCP_VIDEO_MODEL` and
-`MEDIA_MCP_PUBLIC_URL` are both set.
+last frame, or showing the subject of reference images. Offered only when `BOTTEGA_MCP_VIDEO_MODEL` and
+`BOTTEGA_MCP_PUBLIC_URL` are both set.
 
 | Argument | Meaning |
 |---|---|
 | `prompt` | What happens in the clip: subject, action, camera movement, style, sound. |
 | `image` | Optional starting frame (see "Image references"). It is sent as PNG or JPEG. |
-| `last_frame` | Optional frame the clip ends on (see "Image references"); needs `image`. Offered only when `MEDIA_MCP_VIDEO_LAST_FRAME_MODELS` is set, and the request then goes to those models. |
-| `reference_images` | Optional images of a character, object or product the clip shows (see "Image references"), at most `MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES`; not together with `image` or `last_frame`. Offered only when `MEDIA_MCP_VIDEO_REFERENCE_MODELS` is set, and the request then goes to those models. |
+| `last_frame` | Optional frame the clip ends on (see "Image references"); needs `image`. Offered only when `BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS` is set, and the request then goes to those models. |
+| `reference_images` | Optional images of a character, object or product the clip shows (see "Image references"), at most `BOTTEGA_MCP_VIDEO_MAX_REFERENCE_IMAGES`; not together with `image` or `last_frame`. Offered only when `BOTTEGA_MCP_VIDEO_REFERENCE_MODELS` is set, and the request then goes to those models. |
 | `aspect` | `16:9` or `9:16`, sent as the size `1280x720` or `720x1280`. Without it, the model's default is used. |
-| `seconds` | Length of the clip, from 1 to `MEDIA_MCP_VIDEO_MAX_SECONDS`. Models accept only some lengths (Veo: 4, 6 or 8, and 8 with a last frame or reference images); without it, the model's default is used. |
+| `seconds` | Length of the clip, from 1 to `BOTTEGA_MCP_VIDEO_MAX_SECONDS`. Models accept only some lengths (Veo: 4, 6 or 8, and 8 with a last frame or reference images); without it, the model's default is used. |
 
 An argument the configuration does not offer is not listed in the tool's schema, and a call that passes it
 anyway is refused with an error that names the variable; it is never dropped silently.
@@ -74,7 +77,7 @@ anyway is refused with an error that names the variable; it is never dropped sil
 ### `extend_video(video, prompt, background?)`
 
 Continues a video this server made into a new, longer clip with a handle and link of its own; the original
-stays. Offered only when `MEDIA_MCP_VIDEO_EXTEND_MODELS` and `MEDIA_MCP_PUBLIC_URL` are set.
+stays. Offered only when `BOTTEGA_MCP_VIDEO_EXTEND_MODELS` and `BOTTEGA_MCP_PUBLIC_URL` are set.
 
 | Argument | Meaning |
 |---|---|
@@ -84,7 +87,7 @@ stays. Offered only when `MEDIA_MCP_VIDEO_EXTEND_MODELS` and `MEDIA_MCP_PUBLIC_U
 ### `remix_video(video, prompt, background?)`
 
 Makes a changed version of a video this server made, as a new clip with a handle and link of its own.
-Offered only when `MEDIA_MCP_VIDEO_REMIX_MODELS` and `MEDIA_MCP_PUBLIC_URL` are set.
+Offered only when `BOTTEGA_MCP_VIDEO_REMIX_MODELS` and `BOTTEGA_MCP_PUBLIC_URL` are set.
 
 | Argument | Meaning |
 |---|---|
@@ -98,7 +101,7 @@ refused with an error that says which; a video the gateway no longer has fails w
 Neither tool falls back to another model.
 
 A video takes minutes. The call returns when the video is ready, the job failed, or
-`MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed.
+`BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS` passed.
 
 All the tools above take `background` (default false); see "Jobs".
 
@@ -110,7 +113,7 @@ tokens), state (`running`, `succeeded`, `failed`, `cancelled`), result handle or
 A job runs on the server, not in the request: a client that disconnects (the user presses Stop, Open WebUI
 drops the connection) does not stop it, and its result is stored and can be fetched later.
 
-- Without `background`, a call waits for its job up to `MEDIA_MCP_JOB_WAIT_SECONDS` and answers with the
+- Without `background`, a call waits for its job up to `BOTTEGA_MCP_JOB_WAIT_SECONDS` and answers with the
   result as before. By default that is long enough for a video and its fallback, so an ordinary call
   answers with its result. A call that takes longer answers with the job id and a line asking to call
   `check_job`.
@@ -123,11 +126,11 @@ drops the connection) does not stop it, and its result is stored and can be fetc
 | `retry_with_fallback(job_id, background?)` | Sends a request that a model refused for its content policy to the fallback model, after the user said yes (offered only when a fallback model is configured; see "Routing"). |
 | `list_jobs(state?, limit?, before?, user?)` | The caller's jobs, newest first, as JSON, each with its result handle and cost, or its error; `before` takes the last job id of a page (`next_before`). |
 | `delete_jobs(job_ids?, finished_older_than_hours?, user?)` | Deletes finished jobs (never running ones, never results). |
-| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `MEDIA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
+| `list_results(kind?, limit?, before?, user?)` | The caller's results from every chat, newest first, as JSON: handle, kind, model, the start of the prompt, created, expires, expired, pinned, deleted (only on deleted results), cost (what the gateway reported; `null` when it did not say), and the signed link while the file exists and `BOTTEGA_MCP_PUBLIC_URL` is set. `before` takes the last handle of a page. |
 | `pin_result(handle)` | Pins one of the caller's results: it is kept past its expiry until it is unpinned or deleted (see "Pins"). Refused (a tool error; REST 409) when it would take the pins of all users over their size limit. |
 | `unpin_result(handle)` | Unpins it: it expires again at its original expiry time, and when that has passed it is deleted at the next sweep, within a minute. |
 | `delete_result(handle)` | Deletes one of the caller's results for good, pinned or not: the file and the prompt at once, the row stays as history (see "Delete"). |
-| `gallery_link(end_earlier_links?)` | A link to the caller's gallery, for a user who asks for it. With `end_earlier_links: true`, every link the user got before stops working (offered only when `MEDIA_MCP_PUBLIC_URL` is set). |
+| `gallery_link(end_earlier_links?)` | A link to the caller's gallery, for a user who asks for it. With `end_earlier_links: true`, every link the user got before stops working (offered only when `BOTTEGA_MCP_PUBLIC_URL` is set). |
 
 Every user sees only their own jobs and results; another user's id is answered like an unknown one. An
 admin client token of the REST routes reaches every user's, or one user's with `user` (see "Client tokens
@@ -137,7 +140,7 @@ A video job records the gateway's video id as soon as the gateway returns it. Wh
 while a video is being made, it picks the job up again at startup: it checks the gateway job and downloads
 the video, and never starts it again; `check_job` then returns the video. An image call that was still
 running at a restart, or a video the gateway had not accepted yet, is marked failed ("interrupted by a
-restart"). At shutdown, calls that cannot be resumed get `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` to end. Each
+restart"). At shutdown, calls that cannot be resumed get `BOTTEGA_MCP_SHUTDOWN_GRACE_SECONDS` to end. Each
 running job's heartbeat is renewed every few seconds; a running job whose heartbeat is a minute old (its
 server is gone) is marked failed.
 
@@ -158,7 +161,7 @@ and at startup when no running job names them.
 - a handle such as `img_3f9a2c1b0d`, as named in an earlier result;
 - an Open WebUI file URL, `/api/v1/files/<id>/content` (optionally with scheme and host), which is how Open WebUI shows attached images to
   the chat model. The host part of an absolute URL is ignored: files are always read from
-  `MEDIA_MCP_OPENWEBUI_URL`, with the user's token.
+  `BOTTEGA_MCP_OPENWEBUI_URL`, with the user's token.
 
 An image whose EXIF orientation says to turn it (a phone's photo) is sent to the gateway turned upright,
 as a browser shows it (a JPEG stays a JPEG), and so is a mask; any other image is sent as it is.
@@ -176,11 +179,11 @@ Created image img_3f9a2c1b0d with model-a.
 Edited image img_8d01e47a2c with model-b (fallback after model-a failed: HTTP 402).
 ```
 
-When an image is larger than `MEDIA_MCP_PREVIEW_MAX_SIDE` pixels or `MEDIA_MCP_PREVIEW_MAX_KB`, the chat
+When an image is larger than `BOTTEGA_MCP_PREVIEW_MAX_SIDE` pixels or `BOTTEGA_MCP_PREVIEW_MAX_KB`, the chat
 gets a smaller preview (JPEG, or PNG when the image has transparency) and the line says so. Open WebUI
 sends every earlier tool image to the chat model again on each turn, so a preview keeps that cost down.
 The full image stays in the store under its handle, and edits always use the full image. When the chat
-gets a preview and `MEDIA_MCP_PUBLIC_URL` is set, the line also carries a signed, expiring download link to
+gets a preview and `BOTTEGA_MCP_PUBLIC_URL` is set, the line also carries a signed, expiring download link to
 the full image.
 
 A video result is one line of text, without an image: Open WebUI cannot show a video from a tool result.
@@ -194,7 +197,7 @@ Created video vid_5c2e9a71f0 with model-v. Video link for the user: https://medi
 
 ## Gallery
 
-With `MEDIA_MCP_PUBLIC_URL` set, every user has a personal gallery: web pages with all of their images and
+With `BOTTEGA_MCP_PUBLIC_URL` set, every user has a personal gallery: web pages with all of their images and
 videos from every chat, that work in any browser, on a phone too, also when Open WebUI is down or the chat
 is gone. The gallery has no accounts and no cookies: the link is the key (the admin session of the
 "Admin pages" opens no gallery).
@@ -227,8 +230,8 @@ is gone. The gallery has no accounts and no cookies: the link is the key (the ad
   never held in memory.
 
 **Links.** A gallery link names the user and its expiry, signed with HMAC-SHA256 under the link signing
-key (`MEDIA_MCP_LINK_SIGNING_KEY` or the key kept in the store directory). It is valid for
-`MEDIA_MCP_GALLERY_LINK_DAYS` (30 by default). Only the tool `gallery_link` gives one, when the user asks for it:
+key (`BOTTEGA_MCP_LINK_SIGNING_KEY` or the key kept in the store directory). It is valid for
+`BOTTEGA_MCP_GALLERY_LINK_DAYS` (30 by default). Only the tool `gallery_link` gives one, when the user asks for it:
 no other answer carries it, so that it is not sent to the chat model with every turn and is not in a chat
 that the user shares. Earlier links keep working until they expire, also across a restart or a new container
 on the same database and volume; `gallery_link` with `end_earlier_links: true` ends all of the user's at once,
@@ -244,15 +247,15 @@ and `unpin_result`. While a result is pinned, its download links in new answers 
 link's lifetime even past the result's expiry. Unpinning returns a result to its original expiry: when that
 time has already passed, it is deleted at the next sweep (within a minute).
 
-Pinned files count toward the disk use like any other (`MEDIA_MCP_STORE_MAX_MB` and the free-space reserve),
+Pinned files count toward the disk use like any other (`BOTTEGA_MCP_STORE_MAX_MB` and the free-space reserve),
 and the pins of all users together have a size limit, so that they can never take the room a new result
 needs: the oldest results that are not pinned are always enough to make that room, and a new result is
 stored. What a pinned result takes is its file plus, for a video, its poster frame. The limit is
-`MEDIA_MCP_PIN_MAX_MB`, or by default half of the store's budget: half of `MEDIA_MCP_STORE_MAX_MB` when it is
+`BOTTEGA_MCP_PIN_MAX_MB`, or by default half of the store's budget: half of `BOTTEGA_MCP_STORE_MAX_MB` when it is
 set, else half of the room the store can use now (its results plus the volume's free space, less
-`MEDIA_MCP_STORE_MIN_FREE_MB`), which follows the free space and so shrinks as the volume fills. Either way
-it always leaves the room of the largest new result free (`MEDIA_MCP_MAX_VIDEO_MB` and its poster when a
-video model is configured, else `MEDIA_MCP_MAX_IMAGE_MB`): with a cap, a larger `MEDIA_MCP_PIN_MAX_MB` is
+`BOTTEGA_MCP_STORE_MIN_FREE_MB`), which follows the free space and so shrinks as the volume fills. Either way
+it always leaves the room of the largest new result free (`BOTTEGA_MCP_MAX_VIDEO_MB` and its poster when a
+video model is configured, else `BOTTEGA_MCP_MAX_IMAGE_MB`): with a cap, a larger `BOTTEGA_MCP_PIN_MAX_MB` is
 refused at startup; without one, it is lowered to that when a pin is checked.
 
 A pin that is refused gets the same message on every surface (`pin_result` answers it as a tool error,
@@ -261,7 +264,7 @@ pins are at their limit: pinned results take X MB of Y MB, unpin or delete a pin
 result alone is larger than the limit, the message says so (this result is X MB, the pin limit Y MB) and
 that it cannot be pinned: unpinning would not help. When the limit is 0, pinning is off right now because
 the store has no room to spare beyond what new results need: the message gives the store's budget and the
-room kept in it for the largest new result, and says to free disk space or raise `MEDIA_MCP_STORE_MAX_MB`;
+room kept in it for the largest new result, and says to free disk space or raise `BOTTEGA_MCP_STORE_MAX_MB`;
 the server also logs this at startup. Unpinning and deleting are always
 allowed, and pinning a result that is already pinned changes nothing. The check and the pin are one
 database transaction under a lock, so pins made at the same time, by several users and the admin, never
@@ -275,7 +278,7 @@ pins can still fill the store: a new result that then finds only pinned results 
 usual error ("The server could not store the result (the disk may be full).").
 
 Poster frames of videos count toward the disk use too: on the first start after an upgrade, a store that is
-near `MEDIA_MCP_STORE_MAX_MB` may delete its oldest results that are not pinned to bring the posters under the
+near `BOTTEGA_MCP_STORE_MAX_MB` may delete its oldest results that are not pinned to bring the posters under the
 cap (without a cap nothing changes).
 
 ### Delete
@@ -292,13 +295,13 @@ The admin pages show every user's results, jobs and spend in a browser, under `/
 admin account. They work without Open WebUI and on a phone. Without the account configured there are no
 admin pages: every address under `/images/admin/` answers 404.
 
-**The account.** Set both `MEDIA_MCP_ADMIN_USERNAME` and `MEDIA_MCP_ADMIN_PASSWORD_HASH`, the Argon2id hash
+**The account.** Set both `BOTTEGA_MCP_ADMIN_USERNAME` and `BOTTEGA_MCP_ADMIN_PASSWORD_HASH`, the Argon2id hash
 of the password (a PHC string, `$argon2id$v=19$...`). The password itself is configured nowhere. Make the
 hash with the server's own command, which asks for the password twice without showing it, or reads it from
 the first line of its standard input (never from its arguments, which other users of the machine can see):
 
 ```sh
-docker run --rm -it ghcr.io/drmeosch/media-mcp:latest python -m media_mcp hash-password
+docker run --rm -it ghcr.io/drmeosch/bottega-mcp:latest python -m bottega_mcp hash-password
 ```
 
 Put the printed hash in your secret store, like the other secrets (in an env file, keep it on one line; in
@@ -307,9 +310,9 @@ set or when the hash is not an Argon2 hash, with an error that names the variabl
 value. A password has at least 12 characters.
 
 **Sessions.** Signing in opens a session in the database, so it survives a closed browser and a restart of
-the server. The browser keeps it in the cookie `__Host-media_mcp_admin` (`Secure`, `HttpOnly`,
+the server. The browser keeps it in the cookie `__Host-bottega_mcp_admin` (`Secure`, `HttpOnly`,
 `SameSite=Strict`, `Path=/`), which holds a random token; the database keeps only its SHA-256. A session
-lasts `MEDIA_MCP_ADMIN_SESSION_HOURS` (12 by default) from the sign-in, however much it is used, and then
+lasts `BOTTEGA_MCP_ADMIN_SESSION_HOURS` (12 by default) from the sign-in, however much it is used, and then
 the pages ask to sign in again. The Sign out button ends it at once. A new username or password hash ends
 every session at once (a session belongs to the account it was opened for). Ended sessions are deleted at
 the next sign-in or by the minutely retention sweep. Because the cookie is `Secure`, browsers send it only
@@ -361,7 +364,7 @@ comes a second after the request at the earliest, and at most two passwords are 
 client address is the one the server sees: behind a reverse proxy, that is the proxy's, unless the proxy
 is trusted with uvicorn's `FORWARDED_ALLOW_IPS` (then the `X-Forwarded-For` address it sends); an IPv6
 client counts by its /64. The count is kept in the server's memory: a restart clears it. Sign-ins are
-counted in `/metrics` (`media_mcp_admin_sign_ins_total{outcome}`, without user names), and every failure
+counted in `/metrics` (`bottega_mcp_admin_sign_ins_total{outcome}`, without user names), and every failure
 is logged with the client address, never with the password or a token.
 
 **Route.** The admin pages are under `/images/`, like the download links and the gallery: a reverse proxy
@@ -376,7 +379,7 @@ offers, without Open WebUI and without a REST client. It is part of the admin pa
 the admin account, and every page and form needs the admin's session, like the other admin pages.
 
 - **Studio** (`/images/admin/studio/`): a tile per tool, the admin's latest requests, and links to its
-  results in the results list and (with `MEDIA_MCP_PUBLIC_URL`) in its gallery.
+  results in the results list and (with `BOTTEGA_MCP_PUBLIC_URL`) in its gallery.
 - **A form per tool** (`/images/admin/studio/<tool>`): `generate_image` and `edit_image`, and, when their
   models are configured, `generate_video`, `extend_video` and `remix_video`. A video form, and a field of
   one (a last frame, reference images), is shown exactly when the tool lists it on MCP and REST.
@@ -414,7 +417,7 @@ by the server's image decoder, whatever its name or declared type says. A file t
 supported format is refused (400) with the reason.
 
 **Upload limits.** The post is read while it arrives and refused as soon as it breaks a limit, never after
-it was read whole: a file over `MEDIA_MCP_MAX_IMAGE_MB`, more input images than `MEDIA_MCP_MAX_INPUT_IMAGES`
+it was read whole: a file over `BOTTEGA_MCP_MAX_IMAGE_MB`, more input images than `BOTTEGA_MCP_MAX_INPUT_IMAGES`
 (the image, the frames and the references; a mask is not an input image), or a body larger than these
 limits allow in all (a declared `Content-Length` over it is refused before any byte is read) answer 413
 with the form again. The tool then checks its own limits as on every surface (for example the image and its
@@ -430,7 +433,7 @@ leaves no trace where it took paint away. The server turns
 it into the gateway's mask as any other mask (white or transparent pixels mark the region to change; a
 mask of another size is scaled to the image). Without scripts, or instead of painting, upload a mask image
 in the same field. The editor works at phone and desktop widths; with nothing painted, the whole image is
-edited. Masked edits need `MEDIA_MCP_MASK_MODEL`; without it the form has no mask.
+edited. Masked edits need `BOTTEGA_MCP_MASK_MODEL`; without it the form has no mask.
 
 A photo whose EXIF orientation says to turn it (as phones store them) is shown upright, as browsers show
 it, and is sent upright: on every surface, the server turns an input image as its orientation says before
@@ -471,13 +474,13 @@ All model names come from configuration:
 
 | Request | Model | Fallback |
 |---|---|---|
-| no mask | `MEDIA_MCP_DEFAULT_MODEL` | `MEDIA_MCP_FALLBACK_MODEL` |
-| `quality: high` | `MEDIA_MCP_QUALITY_MODEL` (or the default model when unset) | `MEDIA_MCP_FALLBACK_MODEL` |
-| with a mask | `MEDIA_MCP_MASK_MODEL` (masked edits are refused when unset) | `MEDIA_MCP_MASK_FALLBACK_MODEL` |
-| video | `MEDIA_MCP_VIDEO_MODEL` (the video tool is not offered when unset, or without `MEDIA_MCP_PUBLIC_URL`) | `MEDIA_MCP_VIDEO_FALLBACK_MODEL` |
-| video with `last_frame` | the first model in `MEDIA_MCP_VIDEO_LAST_FRAME_MODELS` (the argument is not offered when unset) | the second model there, if any |
-| video with `reference_images` | the first model in `MEDIA_MCP_VIDEO_REFERENCE_MODELS` (the argument is not offered when unset) | the second model there, if any |
-| `extend_video`, `remix_video` | the model that made the video, when `MEDIA_MCP_VIDEO_EXTEND_MODELS` or `MEDIA_MCP_VIDEO_REMIX_MODELS` lists it | none |
+| no mask | `BOTTEGA_MCP_DEFAULT_MODEL` | `BOTTEGA_MCP_FALLBACK_MODEL` |
+| `quality: high` | `BOTTEGA_MCP_QUALITY_MODEL` (or the default model when unset) | `BOTTEGA_MCP_FALLBACK_MODEL` |
+| with a mask | `BOTTEGA_MCP_MASK_MODEL` (masked edits are refused when unset) | `BOTTEGA_MCP_MASK_FALLBACK_MODEL` |
+| video | `BOTTEGA_MCP_VIDEO_MODEL` (the video tool is not offered when unset, or without `BOTTEGA_MCP_PUBLIC_URL`) | `BOTTEGA_MCP_VIDEO_FALLBACK_MODEL` |
+| video with `last_frame` | the first model in `BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS` (the argument is not offered when unset) | the second model there, if any |
+| video with `reference_images` | the first model in `BOTTEGA_MCP_VIDEO_REFERENCE_MODELS` (the argument is not offered when unset) | the second model there, if any |
+| `extend_video`, `remix_video` | the model that made the video, when `BOTTEGA_MCP_VIDEO_EXTEND_MODELS` or `BOTTEGA_MCP_VIDEO_REMIX_MODELS` lists it | none |
 
 A request that a model refuses for its content policy is **not** sent to the fallback by itself. The answer says
 so, names the other model, and asks the chat model to ask the user; when the user says yes,
@@ -488,21 +491,21 @@ LiteLLM gives its own exception at the start of the message: `litellm.ContentPol
 
 Any other request falls back once, after an HTTP error (402 included), a network error or timeout, an empty
 result, or a result that is not a readable image (for videos: a failed job, no video after
-`MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, or a result that is not an MP4, QuickTime or WebM file). The result text
+`BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS`, or a result that is not an MP4, QuickTime or WebM file). The result text
 names the model that answered and why the first one was not used. When both fail, the tool returns an
 error naming both reasons.
 
-Requests go to the gateway's OpenAI-style `POST {MEDIA_MCP_GATEWAY_URL}/images/generations` (JSON) and
-`POST {MEDIA_MCP_GATEWAY_URL}/images/edits` (multipart: `image` or `image[]`, and `mask`, as in the
+Requests go to the gateway's OpenAI-style `POST {BOTTEGA_MCP_GATEWAY_URL}/images/generations` (JSON) and
+`POST {BOTTEGA_MCP_GATEWAY_URL}/images/edits` (multipart: `image` or `image[]`, and `mask`, as in the
 OpenAI API). The Open WebUI user id goes in the `user` field, so the gateway can track spend per user.
 Results are read from `b64_json` (or a `data:` URL); a result that is only a plain URL counts as unusable.
 
-Videos use the gateway's OpenAI-style videos API, as LiteLLM serves it: `POST {MEDIA_MCP_GATEWAY_URL}/videos`
+Videos use the gateway's OpenAI-style videos API, as LiteLLM serves it: `POST {BOTTEGA_MCP_GATEWAY_URL}/videos`
 starts a job (JSON with `model`, `prompt`, `user`, and `size` and `seconds` when given; multipart with the
 starting frame as `input_reference` when there is one), `GET /videos/{id}` is checked every
-`MEDIA_MCP_VIDEO_POLL_SECONDS` until the job is `completed` or `failed`, and `GET /videos/{id}/content`
+`BOTTEGA_MCP_VIDEO_POLL_SECONDS` until the job is `completed` or `failed`, and `GET /videos/{id}/content`
 downloads the video. A status check or download that fails with a network error, a timeout, HTTP 408, 429
-or 5xx, or an answer that is not JSON, is tried again until `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` passed, since the
+or 5xx, or an answer that is not JSON, is tried again until `BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS` passed, since the
 gateway may bill the video either way; the job itself is never started twice for one model.
 
 The other video capabilities have no field in the OpenAI videos API. They use the forms LiteLLM passes on to
@@ -520,7 +523,7 @@ The new job is then checked and downloaded like any other. What LiteLLM passes o
 and `-fast-001`), not with `gemini/` Veo models, where LiteLLM sends these fields in the wrong place or
 answers that the endpoint is not supported. LiteLLM has no remix for Veo (it answers HTTP 500, "Video remix is
 not supported"), and no `/videos/extensions` for Veo, so the length of an extension cannot be chosen; leave
-`MEDIA_MCP_VIDEO_REMIX_MODELS` unset for Veo. Remix works for the models whose LiteLLM provider implements
+`BOTTEGA_MCP_VIDEO_REMIX_MODELS` unset for Veo. Remix works for the models whose LiteLLM provider implements
 it, such as OpenAI's.
 
 ## Open WebUI setup
@@ -528,25 +531,25 @@ it, such as OpenAI's.
 1. Run the container next to Open WebUI on the same internal network (see "Run").
 2. In Open WebUI, add a tool server (**Admin Settings > External Tools**, or `TOOL_SERVER_CONNECTIONS`):
    - type: **MCP (Streamable HTTP)**
-   - URL: `http://media-mcp:8000/mcp`
+   - URL: `http://bottega-mcp:8000/mcp`
    - auth: **Session** (Open WebUI forwards the signed-in user's token)
 3. Enable the tool server for the models that should use it, with native function calling.
 4. Optional: set `ENABLE_FORWARD_USER_INFO_HEADERS=true` in Open WebUI so that it forwards the chat id
    (`X-OpenWebUI-Chat-Id`). Handles and `last` are then scoped per chat instead of per user.
 5. Consider turning off Open WebUI's built-in image generation for those models, so the chat model sees
    one set of image tools.
-6. Long calls: a video call runs for minutes (up to `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS`, twice that when the
-   fallback runs), and an image call up to `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` (also twice with the
+6. Long calls: a video call runs for minutes (up to `BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS`, twice that when the
+   fallback runs), and an image call up to `BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS` (also twice with the
    fallback). Open WebUI's MCP client gives up only after 300 seconds without any data, and the keep-alive
    comments of the answer stream reset that wait, so Open WebUI keeps the call open as long as the call
    runs. `AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER` (or `AIOHTTP_CLIENT_TIMEOUT` when that is unset) does not
    lengthen that wait: when set, it limits the whole tool call, so leave both unset or set it longer than
    the longest call. A proxy between Open WebUI and this server must pass streamed responses through
    without buffering them and must not cut a response that stays open this long. For video generation,
-   `MEDIA_MCP_PUBLIC_URL` must be set too, or the video tool is not offered.
-7. For download links and the gallery (`MEDIA_MCP_PUBLIC_URL`): give this server's `/images/` an address
+   `BOTTEGA_MCP_PUBLIC_URL` must be set too, or the video tool is not offered.
+7. For download links and the gallery (`BOTTEGA_MCP_PUBLIC_URL`): give this server's `/images/` an address
    on a reverse proxy that the user's browser reaches, for example the proxy in front of Open WebUI, and set
-   `MEDIA_MCP_PUBLIC_URL` to it. Forward exactly the prefix `/images/`: it serves the download links and,
+   `BOTTEGA_MCP_PUBLIC_URL` to it. Forward exactly the prefix `/images/`: it serves the download links and,
    below `/images/gallery/`, every gallery page, so nothing else needs a route. Do not route `/mcp`
    through it; only Open WebUI reaches that, on the internal network. With a host name
    (`https://media.example.org`) the proxy forwards `/images/...` as it is; with a path
@@ -561,8 +564,8 @@ checks, the same answers and the same error texts. A tool added to the server ge
 the OpenAPI document with it.
 
 ```sh
-curl -sS http://media-mcp:8000/api/v1/tools/list_results \
-  -H "Authorization: Bearer $MEDIA_MCP_PERSONAL_TOKEN" \
+curl -sS http://bottega-mcp:8000/api/v1/tools/list_results \
+  -H "Authorization: Bearer $BOTTEGA_MCP_PERSONAL_TOKEN" \
   -H 'Content-Type: application/json' -d '{"kind": "video", "limit": 5}'
 ```
 
@@ -573,7 +576,7 @@ curl -sS http://media-mcp:8000/api/v1/tools/list_results \
     shown in a chat;
   - `result`: the image or video the answer carries, or `null`: `handle`, `kind`, `model`, `mime_type`,
     `width`, `height`, `size_bytes`, `cost` (what the gateway reported the call cost; `null` when it did
-    not say), `link` (a signed download link; `null` without `MEDIA_MCP_PUBLIC_URL`), `created_at`,
+    not say), `link` (a signed download link; `null` without `BOTTEGA_MCP_PUBLIC_URL`), `created_at`,
     `expires_at`, `job_id`. A video, however large, comes back as its link, never as its bytes;
   - `job`: the job the call ran as (`job_id`, `tool`, `state`), or `null`;
   - `data`: the page of `list_results` and `list_jobs`, or what `delete_jobs` deleted, or `null`.
@@ -584,7 +587,7 @@ curl -sS http://media-mcp:8000/api/v1/tools/list_results \
   gateway (or Open WebUI) failed, `503` the database is not available, `504` the gateway timed out, `507`
   the result could not be stored.
 - A long call is answered when it ends, like over MCP: pass `"background": true` to get a job id at once,
-  then `check_job`. After `MEDIA_MCP_JOB_WAIT_SECONDS` a call answers with its job id anyway.
+  then `check_job`. After `BOTTEGA_MCP_JOB_WAIT_SECONDS` a call answers with its job id anyway.
 - Images are referenced by handle (`img_...`) or `last`. Open WebUI file URLs can only be read through the
   MCP endpoint, which has the user's Open WebUI session. Handles and `last` are scoped to the user and the
   `X-OpenWebUI-Chat-Id` header, as over MCP: a REST call without that header works with the results made
@@ -607,9 +610,9 @@ empty by default, and then REST is off: the tool routes answer 401, and only `/h
 
 | Variable | Entries | Role |
 |---|---|---|
-| `MEDIA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
-| `MEDIA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
-| `MEDIA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result`, `unpin_result` and `delete_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
+| `BOTTEGA_MCP_TOKENS` | `name:token` | Service, such as Open WebUI's OpenAPI tool server connection. Acts for the user that the signed `X-OpenWebUI-User-Jwt` header names. Without that header a call acts for no user, and a tool refuses it (403). |
+| `BOTTEGA_MCP_USER_TOKENS` | `name:token:user` | Personal token, bound to one Open WebUI user id (Admin Settings > Users, or the `id` of `GET /api/v1/auths/`). Acts for that user, whatever header it sends. |
+| `BOTTEGA_MCP_ADMIN_TOKENS` | `name:token` | Admin: `list_results`, `list_jobs`, `delete_jobs`, `check_job`, `cancel_job`, `pin_result`, `unpin_result` and `delete_result` reach every user's results and jobs, and the listed items name the user and the client (`user`, `caller`). `list_results`, `list_jobs` and `delete_jobs` take `user` to reach one user's only. To make a result, or for `gallery_link`, it needs the forwarded user header, like a service token. The gallery link is only given for the user's own results, never to an admin looking at another user's, because it opens that user's whole gallery. |
 
 The server refuses to start, naming the variables and entry names (never a token), when an entry is
 malformed, a name is used twice in one list, or a token is given twice, also in two lists: every client
@@ -624,10 +627,10 @@ caller an admin; only an admin token does.
 
 Open WebUI forwards the signed-in user to tool servers as a signed JWT when it runs with
 `ENABLE_FORWARD_USER_INFO_HEADERS=true` and `FORWARD_USER_INFO_HEADER_JWT_SECRET` set. Set
-`MEDIA_MCP_OPENWEBUI_JWT_SECRET` to the same secret. A service or admin token call with that header acts for
+`BOTTEGA_MCP_OPENWEBUI_JWT_SECRET` to the same secret. A service or admin token call with that header acts for
 the user in its `sub` claim (Open WebUI's user id). The JWT must be HS256, signed with that secret, and
 not expired (`exp` is required; Open WebUI gives it 5 minutes); otherwise the call is refused (401), as it is
-when the header comes but `MEDIA_MCP_OPENWEBUI_JWT_SECRET` is not set. A personal token ignores the header.
+when the header comes but `BOTTEGA_MCP_OPENWEBUI_JWT_SECRET` is not set. A personal token ignores the header.
 The MCP endpoint does not use the header: it keeps checking the user's own Open WebUI session.
 
 ### Open WebUI as an OpenAPI tool server
@@ -635,10 +638,10 @@ The MCP endpoint does not use the header: it keeps checking the user's own Open 
 The MCP connection (see "Open WebUI setup") is the usual way. To use the REST routes instead, or as a second
 way in while the MCP connection has trouble:
 
-1. Add a service token: `MEDIA_MCP_TOKENS=openwebui:<token>`, and `MEDIA_MCP_OPENWEBUI_JWT_SECRET=<secret>`.
+1. Add a service token: `BOTTEGA_MCP_TOKENS=openwebui:<token>`, and `BOTTEGA_MCP_OPENWEBUI_JWT_SECRET=<secret>`.
 2. In Open WebUI set `ENABLE_FORWARD_USER_INFO_HEADERS=true` and
    `FORWARD_USER_INFO_HEADER_JWT_SECRET=<the same secret>`.
-3. Add a tool server: type **OpenAPI**, URL `http://media-mcp:8000`, path `openapi.json`, auth **Bearer**
+3. Add a tool server: type **OpenAPI**, URL `http://bottega-mcp:8000`, path `openapi.json`, auth **Bearer**
    with the service token.
 
 Each call then carries the user, and the results are theirs, the same as over MCP.
@@ -647,15 +650,15 @@ Each call then carries the user, and the results are theirs, the same as over MC
 
 `GET /metrics` serves Prometheus metrics:
 
-- `media_mcp_tool_calls_total{tool, surface, outcome}`: calls since the start, by tool, `mcp`, `rest` or
+- `bottega_mcp_tool_calls_total{tool, surface, outcome}`: calls since the start, by tool, `mcp`, `rest` or
   `studio`,
   and outcome (`ok` or the error kind: `invalid`, `forbidden`, `not_found`, `gateway`, ...);
-- `media_mcp_tool_call_duration_seconds{tool}`: a histogram of how long calls took;
-- `media_mcp_jobs{state}`: the jobs in the database by state;
-- `media_mcp_spend_total{tool, model}`: what the gateway reported the calls cost: every result in the
+- `bottega_mcp_tool_call_duration_seconds{tool}`: a histogram of how long calls took;
+- `bottega_mcp_jobs{state}`: the jobs in the database by state;
+- `bottega_mcp_spend_total{tool, model}`: what the gateway reported the calls cost: every result in the
   database, and the calls that failed or were cancelled after the model was paid (in the gateway's currency; LiteLLM reports US dollars);
-- `media_mcp_database_up`: whether the database answered this scrape;
-- `media_mcp_admin_sign_ins_total{outcome}`: sign-ins of the admin pages since the start: `ok`, `failed`
+- `bottega_mcp_database_up`: whether the database answered this scrape;
+- `bottega_mcp_admin_sign_ins_total{outcome}`: sign-ins of the admin pages since the start: `ok`, `failed`
   (wrong username or password), `limited` (too many failures of the client), `busy` (too many password
   checks waiting) or `refused` (no valid form token, or from another site).
 
@@ -677,7 +680,7 @@ and needs a token. Do not route `/metrics` through a public reverse proxy withou
 database's lock (see "Run"); `database` is whether the
 database answers now; `gateway` whether the gateway answers its model list (`GET <gateway>/models`, which
 costs nothing; asked at most every 20 seconds) and takes the key, with a `detail` when not. The image's
-health check (`python -m media_mcp.healthcheck`) reads the server and database checks only: a gateway that
+health check (`python -m bottega_mcp.healthcheck`) reads the server and database checks only: a gateway that
 is down makes the calls fail with a clear error, and restarting this server would not help.
 
 ## Database
@@ -694,13 +697,13 @@ CREATE DATABASE <database> OWNER <role>;
 Then point the server at it, from your secret store (the URL holds the password):
 
 ```sh
-MEDIA_MCP_DATABASE_URL=postgresql://<role>:<password>@<host>:5432/<database>
+BOTTEGA_MCP_DATABASE_URL=postgresql://<role>:<password>@<host>:5432/<database>
 ```
 
 That is all. The server never creates or changes roles, databases, users or grants. At startup it connects
 (trying again for about a minute, so the database may start after it), takes an advisory lock, applies its
 own numbered migrations that are not applied yet (each in one transaction, recorded in the table
-`schema_migrations`), and releases the lock; only then is it ready. Without `MEDIA_MCP_DATABASE_URL`, or
+`schema_migrations`), and releases the lock; only then is it ready. Without `BOTTEGA_MCP_DATABASE_URL`, or
 when the database cannot be reached or migrated, it refuses to start with a one-line message. Its tables
 are `result` (one row per result), `job` (one row per tool call), `unkept_spend` (what calls without a result
 cost), `gallery_generation` (who ended their earlier gallery links) and `admin_session`. Back the database up like any other.
@@ -711,7 +714,7 @@ waits next to its file (`<handle>.json`) and its row is written when the databas
 process or by the next one.
 
 **Upgrading from a version without a database:** create the role and database as above, set
-`MEDIA_MCP_DATABASE_URL`, and start the new version on the same store volume. At startup the server imports
+`BOTTEGA_MCP_DATABASE_URL`, and start the new version on the same store volume. At startup the server imports
 every result it finds (its `<handle>.json` metadata) into the database and then removes that metadata
 file; content files are kept. Handles, `last` and download links made before the upgrade keep working until
 the results expire. The prompts of those results were never kept, so their rows have none.
@@ -723,24 +726,24 @@ before upgrading.
 ## Run
 
 ```sh
-docker run -d --name media-mcp --network <open-webui-network> \
-  --env-file media-mcp.env \
-  -e MEDIA_MCP_GATEWAY_API_KEY -e MEDIA_MCP_DATABASE_URL \
-  -v media-mcp-store:/var/cache/media-mcp \
-  ghcr.io/drmeosch/media-mcp:latest
+docker run -d --name bottega-mcp --network <open-webui-network> \
+  --env-file bottega-mcp.env \
+  -e BOTTEGA_MCP_GATEWAY_API_KEY -e BOTTEGA_MCP_DATABASE_URL \
+  -v bottega-mcp-store:/var/cache/bottega-mcp \
+  ghcr.io/drmeosch/bottega-mcp:latest
 ```
 
 `latest` follows `main`. Once there are releases, use a version tag instead, so that an upgrade is a decision, and
-read [`CHANGELOG.md`](CHANGELOG.md) before each one. [`examples/media-mcp.env`](examples/media-mcp.env) is an
+read [`CHANGELOG.md`](CHANGELOG.md) before each one. [`examples/bottega-mcp.env`](examples/bottega-mcp.env) is an
 example configuration. The image runs as a
 non-root user and listens on port 8000. `GET /healthz` answers 200 while the process serves HTTP
 (liveness); `GET /readyz` answers 200 once the database is migrated and the results are loaded, while the
 database and the gateway answer, and 503 otherwise (readiness; see "Readiness"). The image's health check
 asks `/readyz` for the server and the database, with a start period of 90 seconds so that a database that
 starts after the server, or a slow first migration, does not mark it unhealthy. Give the container a stop grace period (Docker: `stop_grace_period`, 10 seconds by
-default) longer than `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS`.
+default) longer than `BOTTEGA_MCP_SHUTDOWN_GRACE_SECONDS`.
 
-Results are files in `MEDIA_MCP_STORE_DIR`, which the image sets to `/var/cache/media-mcp`, a directory
+Results are files in `BOTTEGA_MCP_STORE_DIR`, which the image sets to `/var/cache/bottega-mcp`, a directory
 that belongs to the image's user. The store directory belongs on a volume: mount one there (as above) so
 that results go to the host's disk rather than the container's writable layer, and so that they survive
 when the container is restarted or recreated. Do not mount a `tmpfs`, which is memory. A video is streamed
@@ -756,18 +759,18 @@ was gone, or `deleted` when the user deleted it), never deleted, so `list_result
 history. Pinned results do not expire and are not evicted (see "Pins"), and stay pinned across a restart. At startup the server deletes only expired
 results and leftovers (content that no live row names, and files that were still being written); other
 files are left alone. A result whose file is missing (for example after starting on a fresh volume with
-the same database) is marked expired. A lower `MEDIA_MCP_STORE_TTL_SECONDS` or an explicit nonzero
-`MEDIA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
-server keeps in the directory (`link-signing.key`), unless `MEDIA_MCP_LINK_SIGNING_KEY` is set. Run one
+the same database) is marked expired. A lower `BOTTEGA_MCP_STORE_TTL_SECONDS` or an explicit nonzero
+`BOTTEGA_MCP_STORE_MAX_MB` applies to the results already kept. Download links are signed with a key the
+server keeps in the directory (`link-signing.key`), unless `BOTTEGA_MCP_LINK_SIGNING_KEY` is set. Run one
 server per store directory and per database: a server holds a lock in the database while it runs. A second one
 waits up to 30 seconds for the first to stop and then refuses to start, so replace a server by stopping the old
 one first (Kubernetes: `strategy: Recreate`; a rolling update that waits for the new server to be ready never
 ends). A running server that finds that another one has taken the lock (after a lost database connection)
 stops with a non-zero exit code. The lock needs a direct connection to PostgreSQL or a proxy that pools whole sessions.
 
-Sizing: the store uses the volume's free space minus `MEDIA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
-roughly the daily output times `MEDIA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
-nonzero `MEDIA_MCP_STORE_MAX_MB` can impose an additional cap. When it is full, the oldest results are
+Sizing: the store uses the volume's free space minus `BOTTEGA_MCP_STORE_MIN_FREE_MB` (5 GB by default), with
+roughly the daily output times `BOTTEGA_MCP_STORE_TTL_SECONDS` in days (7 by default) as a guide. An explicit
+nonzero `BOTTEGA_MCP_STORE_MAX_MB` can impose an additional cap. When it is full, the oldest results are
 deleted even if they have not expired; a warning naming each one is logged, and their rows are marked
 `evicted`. A new result is never refused because of the free-space reserve: when the reserve cannot be
 restored even by deleting every kept result, the result is kept and a warning is logged. To write a result,
@@ -777,59 +780,80 @@ fills up while it is written, one result at a time, and the download goes on fro
 result is refused only when nothing more can be deleted and it still cannot be written. `0` turns the
 reserve off. Lower the TTL, lower the free-space reserve, or raise the explicit cap to match the disk.
 
+### Coming from media-mcp
+
+The tools, results, download links, gallery links and pins stay as they are. What changes is what you set:
+
+- Every setting starts with `BOTTEGA_MCP_` instead of `MEDIA_MCP_`, with the same ending and meaning. The
+  server refuses to start while an old one is set, and names it.
+- The image is `ghcr.io/drmeosch/bottega-mcp`, the commands are `python -m bottega_mcp ...`, and the metrics
+  are `bottega_mcp_*`.
+- The store folder in the image is `/var/cache/bottega-mcp`. Mount **the volume you already have** there (with
+  the command above: `-v media-mcp-store:/var/cache/bottega-mcp`): it holds the results and the key that signs
+  their links. The server refuses to start when a volume is still mounted at `/var/cache/media-mcp`.
+- Outside the image the default store folder moved from `/var/tmp/media-mcp` to `/var/tmp/bottega-mcp`. If you
+  never set it, move the old folder there, or set `BOTTEGA_MCP_STORE_DIR`: the server refuses to start while
+  the old folder exists and no store folder is set.
+- On Kubernetes, a Service still named `media-mcp` injects `MEDIA_MCP_` variables into the pods, which stop
+  the start: rename the Service or set `enableServiceLinks: false`.
+- Keep your database and its role, whatever their names. Stop the old server first.
+- Open WebUI must reach the server under its new container name if you rename the container: change the URL of
+  the tool server, and keep its ID.
+- The admin pages ask you to sign in once more.
+
 ## Configuration
 
-A `MEDIA_MCP_*` variable that is not in this table is named in a warning at startup.
+A `BOTTEGA_MCP_*` variable that is not in this table is named in a warning at startup.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MEDIA_MCP_GATEWAY_URL` | required | OpenAI-compatible base URL, including the version path, e.g. `http://litellm:4000/v1`. |
-| `MEDIA_MCP_GATEWAY_API_KEY` | none | Key for the gateway, sent as `Authorization: Bearer`. |
-| `MEDIA_MCP_GATEWAY_TIMEOUT_SECONDS` | `180` | Longest time one model call may take, from the request to the whole answer. (A video's start and each status check are such calls; `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` limits its download.) |
-| `MEDIA_MCP_DEFAULT_MODEL` | required | Model for requests without a mask. |
-| `MEDIA_MCP_QUALITY_MODEL` | default model | Model for `quality: high`. |
-| `MEDIA_MCP_MASK_MODEL` | none | Mask-capable model for masked edits. Without it, masked edits are refused. |
-| `MEDIA_MCP_MASK_FALLBACK_MODEL` | none | Fallback for masked edits. |
-| `MEDIA_MCP_FALLBACK_MODEL` | none | Fallback for requests without a mask. |
-| `MEDIA_MCP_VIDEO_MODEL` | none | Video model. The `generate_video` tool is offered only when this and `MEDIA_MCP_PUBLIC_URL` are set. |
-| `MEDIA_MCP_VIDEO_FALLBACK_MODEL` | none | Fallback for videos. |
-| `MEDIA_MCP_VIDEO_TIMEOUT_SECONDS` | `600` | Longest time one model may take for a video: start, wait and download. |
-| `MEDIA_MCP_VIDEO_POLL_SECONDS` | `10` | How often a video job's status is checked. |
-| `MEDIA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
-| `MEDIA_MCP_VIDEO_LAST_FRAME_MODELS` | none | Model for videos with a `last_frame`, and optionally a fallback, separated by a comma. Unset: the argument is not offered. |
-| `MEDIA_MCP_VIDEO_REFERENCE_MODELS` | none | Model for videos with `reference_images`, and optionally a fallback, separated by a comma. Unset: the argument is not offered. |
-| `MEDIA_MCP_VIDEO_MAX_REFERENCE_IMAGES` | `3` | Most `reference_images` in one video (Veo: 3). |
-| `MEDIA_MCP_VIDEO_EXTEND_MODELS` | none | Models whose videos the gateway can extend, separated by commas. Unset: `extend_video` is not offered. |
-| `MEDIA_MCP_VIDEO_REMIX_MODELS` | none | Models whose videos the gateway can remix, separated by commas. Unset: `remix_video` is not offered. |
-| `MEDIA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
-| `MEDIA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
-| `MEDIA_MCP_DATABASE_URL` | required | PostgreSQL URL, `postgresql://<role>:<password>@<host>:5432/<database>` (see "Database"). Keep it in your secret store. |
-| `MEDIA_MCP_JOB_WAIT_SECONDS` | twice the longer of the video and gateway timeouts, plus 60 | How long a call waits for its job before it answers with the job id (see "Jobs"). `0` answers every call with a job id. |
-| `MEDIA_MCP_MAX_RUNNING_JOBS_PER_USER` | `10` | How many jobs one user may have running at once, the admin's studio included. A call over it is refused before it loads or pays for anything. `0` means no limit. |
-| `MEDIA_MCP_SHUTDOWN_GRACE_SECONDS` | `8` | At shutdown, how long calls that cannot be resumed may still run. Keep it below the container's stop grace period. |
-| `MEDIA_MCP_STORE_DIR` | `/var/tmp/media-mcp` (the image: `/var/cache/media-mcp`) | Absolute path of the directory that holds the result files. |
-| `MEDIA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
-| `MEDIA_MCP_HISTORY_DAYS` | `0` | How many days the prompt of a result is kept after its file is gone, and what a job was asked (with its errors and notes) after it ended. The rows stay, so the statistics do not change. `0` keeps them for good. |
-| `MEDIA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
-| `MEDIA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
-| `MEDIA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
-| `MEDIA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
-| `MEDIA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `MEDIA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
-| `MEDIA_MCP_PIN_MAX_MB` | half of the store's budget | How much the pinned results of all users may take together (see "Pins"); `0` or unset is the default: half of `MEDIA_MCP_STORE_MAX_MB` when it is set, else half of the room the store can use now (its results plus the free space, less `MEDIA_MCP_STORE_MIN_FREE_MB`). It always leaves the room of the largest new result: with a cap, a larger value is refused at startup; without one, it is lowered to that when a pin is checked. |
-| `MEDIA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
-| `MEDIA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
-| `MEDIA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos, and the gallery; required for the video tools. |
-| `MEDIA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Every `gallery_link` answer starts it anew. |
-| `MEDIA_MCP_LINK_SIGNING_KEY` | a key kept in `MEDIA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download and gallery links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
-| `MEDIA_MCP_TOKENS` | none | Service client tokens for the REST routes, `name:token,...` (see "Client tokens and roles"). |
-| `MEDIA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |
-| `MEDIA_MCP_ADMIN_TOKENS` | none | Admin client tokens, which reach every user's results and jobs, `name:token,...`. |
-| `MEDIA_MCP_OPENWEBUI_JWT_SECRET` | none | Secret (at least 16 characters) of the `X-OpenWebUI-User-Jwt` header: Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`. |
-| `MEDIA_MCP_ADMIN_USERNAME` | none | Username of the admin account of the admin pages (see "Admin pages"). Set it together with `MEDIA_MCP_ADMIN_PASSWORD_HASH`, or neither. |
-| `MEDIA_MCP_ADMIN_PASSWORD_HASH` | none | Argon2id hash (PHC string) of the admin password, from `python -m media_mcp hash-password`. Keep it in your secret store. |
-| `MEDIA_MCP_ADMIN_SESSION_HOURS` | `12` | How long an admin session lasts after its sign-in, in hours (at most `8760`). |
-| `MEDIA_MCP_PORT` | `8000` | Listen port. |
-| `MEDIA_MCP_LOG_LEVEL` | `INFO` | Log level. |
+| `BOTTEGA_MCP_GATEWAY_URL` | required | OpenAI-compatible base URL, including the version path, e.g. `http://litellm:4000/v1`. |
+| `BOTTEGA_MCP_GATEWAY_API_KEY` | none | Key for the gateway, sent as `Authorization: Bearer`. |
+| `BOTTEGA_MCP_GATEWAY_TIMEOUT_SECONDS` | `180` | Longest time one model call may take, from the request to the whole answer. (A video's start and each status check are such calls; `BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS` limits its download.) |
+| `BOTTEGA_MCP_DEFAULT_MODEL` | required | Model for requests without a mask. |
+| `BOTTEGA_MCP_QUALITY_MODEL` | default model | Model for `quality: high`. |
+| `BOTTEGA_MCP_MASK_MODEL` | none | Mask-capable model for masked edits. Without it, masked edits are refused. |
+| `BOTTEGA_MCP_MASK_FALLBACK_MODEL` | none | Fallback for masked edits. |
+| `BOTTEGA_MCP_FALLBACK_MODEL` | none | Fallback for requests without a mask. |
+| `BOTTEGA_MCP_VIDEO_MODEL` | none | Video model. The `generate_video` tool is offered only when this and `BOTTEGA_MCP_PUBLIC_URL` are set. |
+| `BOTTEGA_MCP_VIDEO_FALLBACK_MODEL` | none | Fallback for videos. |
+| `BOTTEGA_MCP_VIDEO_TIMEOUT_SECONDS` | `600` | Longest time one model may take for a video: start, wait and download. |
+| `BOTTEGA_MCP_VIDEO_POLL_SECONDS` | `10` | How often a video job's status is checked. |
+| `BOTTEGA_MCP_VIDEO_MAX_SECONDS` | `8` | Longest clip a caller may ask for (`seconds`). |
+| `BOTTEGA_MCP_VIDEO_LAST_FRAME_MODELS` | none | Model for videos with a `last_frame`, and optionally a fallback, separated by a comma. Unset: the argument is not offered. |
+| `BOTTEGA_MCP_VIDEO_REFERENCE_MODELS` | none | Model for videos with `reference_images`, and optionally a fallback, separated by a comma. Unset: the argument is not offered. |
+| `BOTTEGA_MCP_VIDEO_MAX_REFERENCE_IMAGES` | `3` | Most `reference_images` in one video (Veo: 3). |
+| `BOTTEGA_MCP_VIDEO_EXTEND_MODELS` | none | Models whose videos the gateway can extend, separated by commas. Unset: `extend_video` is not offered. |
+| `BOTTEGA_MCP_VIDEO_REMIX_MODELS` | none | Models whose videos the gateway can remix, separated by commas. Unset: `remix_video` is not offered. |
+| `BOTTEGA_MCP_OPENWEBUI_URL` | required | Open WebUI's internal base URL, used to check tokens and read files. |
+| `BOTTEGA_MCP_OPENWEBUI_TIMEOUT_SECONDS` | `30` | Timeout of calls to Open WebUI. |
+| `BOTTEGA_MCP_DATABASE_URL` | required | PostgreSQL URL, `postgresql://<role>:<password>@<host>:5432/<database>` (see "Database"). Keep it in your secret store. |
+| `BOTTEGA_MCP_JOB_WAIT_SECONDS` | twice the longer of the video and gateway timeouts, plus 60 | How long a call waits for its job before it answers with the job id (see "Jobs"). `0` answers every call with a job id. |
+| `BOTTEGA_MCP_MAX_RUNNING_JOBS_PER_USER` | `10` | How many jobs one user may have running at once, the admin's studio included. A call over it is refused before it loads or pays for anything. `0` means no limit. |
+| `BOTTEGA_MCP_SHUTDOWN_GRACE_SECONDS` | `8` | At shutdown, how long calls that cannot be resumed may still run. Keep it below the container's stop grace period. |
+| `BOTTEGA_MCP_STORE_DIR` | `/var/tmp/bottega-mcp` (the image: `/var/cache/bottega-mcp`) | Absolute path of the directory that holds the result files. |
+| `BOTTEGA_MCP_STORE_TTL_SECONDS` | `604800` | How long results stay available (7 days); expired files are deleted. |
+| `BOTTEGA_MCP_HISTORY_DAYS` | `0` | How many days the prompt of a result is kept after its file is gone, and what a job was asked (with its errors and notes) after it ended. The rows stay, so the statistics do not change. `0` keeps them for good. |
+| `BOTTEGA_MCP_STORE_MAX_MB` | `0` | Optional disk limit of the result files; `0` means no fixed cap. The oldest results are deleted first when it is set. A video that is still downloading counts once it is complete. |
+| `BOTTEGA_MCP_MAX_IMAGE_MB` | `20` | Largest input file or result image. When `BOTTEGA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
+| `BOTTEGA_MCP_STORE_MIN_FREE_MB` | `5120` | Free-space reserve on the store volume; the oldest results are deleted first when a new result would cross it, but a result is never refused for it. `0` turns it off. |
+| `BOTTEGA_MCP_MAX_INPUT_IMAGES` | `14` | Most input images in one call (image, references and mask image). |
+| `BOTTEGA_MCP_MAX_VIDEO_MB` | `1024` | Largest result video; a download stops as soon as it passes this size. When `BOTTEGA_MCP_STORE_MAX_MB` is nonzero, it must not exceed that cap. |
+| `BOTTEGA_MCP_PIN_MAX_MB` | half of the store's budget | How much the pinned results of all users may take together (see "Pins"); `0` or unset is the default: half of `BOTTEGA_MCP_STORE_MAX_MB` when it is set, else half of the room the store can use now (its results plus the free space, less `BOTTEGA_MCP_STORE_MIN_FREE_MB`). It always leaves the room of the largest new result: with a cap, a larger value is refused at startup; without one, it is lowered to that when a pin is checked. |
+| `BOTTEGA_MCP_PREVIEW_MAX_SIDE` | `1024` | Results with a longer side get a preview of at most this size. |
+| `BOTTEGA_MCP_PREVIEW_MAX_KB` | `700` | Results larger than this get a preview of at most this size. The largest accepted value is 700: a tool answer is one SSE event, Open WebUI rejects an event over 1 MiB, and base64 adds a third. A larger value is lowered to 700 with a warning at startup. |
+| `BOTTEGA_MCP_PUBLIC_URL` | none | Address at which the user's browser reaches this server, for example a path or host name behind the same reverse proxy as Open WebUI. It does not need to be reachable from the internet. Enables download links to full images and videos, and the gallery; required for the video tools. |
+| `BOTTEGA_MCP_GALLERY_LINK_DAYS` | `30` | How long a gallery link stays valid, in days (at least 1). Every `gallery_link` answer starts it anew. |
+| `BOTTEGA_MCP_LINK_SIGNING_KEY` | a key kept in `BOTTEGA_MCP_STORE_DIR` | Secret (at least 32 characters) that signs download and gallery links. Without it, the server makes a random key the first time it needs one and keeps it in the store directory, so that links keep working after a restart. Changing it invalidates the links made before. |
+| `BOTTEGA_MCP_TOKENS` | none | Service client tokens for the REST routes, `name:token,...` (see "Client tokens and roles"). |
+| `BOTTEGA_MCP_USER_TOKENS` | none | Personal client tokens, each bound to an Open WebUI user id, `name:token:user,...`. |
+| `BOTTEGA_MCP_ADMIN_TOKENS` | none | Admin client tokens, which reach every user's results and jobs, `name:token,...`. |
+| `BOTTEGA_MCP_OPENWEBUI_JWT_SECRET` | none | Secret (at least 16 characters) of the `X-OpenWebUI-User-Jwt` header: Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`. |
+| `BOTTEGA_MCP_ADMIN_USERNAME` | none | Username of the admin account of the admin pages (see "Admin pages"). Set it together with `BOTTEGA_MCP_ADMIN_PASSWORD_HASH`, or neither. |
+| `BOTTEGA_MCP_ADMIN_PASSWORD_HASH` | none | Argon2id hash (PHC string) of the admin password, from `python -m bottega_mcp hash-password`. Keep it in your secret store. |
+| `BOTTEGA_MCP_ADMIN_SESSION_HOURS` | `12` | How long an admin session lasts after its sign-in, in hours (at most `8760`). |
+| `BOTTEGA_MCP_PORT` | `8000` | Listen port. |
+| `BOTTEGA_MCP_LOG_LEVEL` | `INFO` | Log level. |
 
 ## Security notes
 
@@ -842,15 +866,15 @@ A `MEDIA_MCP_*` variable that is not in this table is named in a warning at star
   then requires the answer to name the same user. Requests without a valid token, with a token of a
   pending account, or with an Open WebUI API key (`sk-...`) are refused (HTTP 401). While Open WebUI cannot be
   asked, a request is answered with HTTP 503. The token is used
-  only to read that user's files from `MEDIA_MCP_OPENWEBUI_URL`. The server never sends the token
+  only to read that user's files from `BOTTEGA_MCP_OPENWEBUI_URL`. The server never sends the token
   anywhere else, never logs it and keeps no copy of it.
-- **REST client tokens are bearer secrets.** Keep `MEDIA_MCP_TOKENS`, `MEDIA_MCP_USER_TOKENS`,
-  `MEDIA_MCP_ADMIN_TOKENS` and `MEDIA_MCP_OPENWEBUI_JWT_SECRET` in your secret store. A service token
+- **REST client tokens are bearer secrets.** Keep `BOTTEGA_MCP_TOKENS`, `BOTTEGA_MCP_USER_TOKENS`,
+  `BOTTEGA_MCP_ADMIN_TOKENS` and `BOTTEGA_MCP_OPENWEBUI_JWT_SECRET` in your secret store. A service token
   together with the JWT secret can act for any user, and an admin token reaches every user's results and
   jobs (and can delete both), so give them only to the services and people that need them. Remove an entry
   and restart to revoke a token.
 - **Keep the server on an internal network.** Its MCP endpoint should be reachable by Open WebUI only.
-  If you set `MEDIA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
+  If you set `BOTTEGA_MCP_PUBLIC_URL`, expose only `/images/` to your users' browsers through your reverse
   proxy (it serves the download links of both images and videos, with byte ranges so that browsers can
   seek in a video, the gallery under `/images/gallery/` and the admin pages under `/images/admin/`), never
   `/mcp`. That address does not need to
@@ -858,14 +882,14 @@ A `MEDIA_MCP_*` variable that is not in this table is named in a warning at star
   down, route `/api/v1/tools/` (and, if wanted, `/openapi.json` and `/docs`) through the proxy too, over
   HTTPS: every call needs a client token.
 - **Download links are bearer links.** Anyone with a link can download that image or video until it
-  expires (at most `MEDIA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
-  be watched through its link. Links are only made when `MEDIA_MCP_PUBLIC_URL` is set, and the chat
+  expires (at most `BOTTEGA_MCP_STORE_TTL_SECONDS`). Every video result carries one, since a video can only
+  be watched through its link. Links are only made when `BOTTEGA_MCP_PUBLIC_URL` is set, and the chat
   model, which sees them, passes them on to the user.
 - **Gallery links are personal bearer links.** Anyone with a user's gallery link can see, download, pin
-  and delete that user's results, and no one else's, until the link expires (`MEDIA_MCP_GALLERY_LINK_DAYS`).
+  and delete that user's results, and no one else's, until the link expires (`BOTTEGA_MCP_GALLERY_LINK_DAYS`).
   Tell users not to share them. A user whose link got into the wrong hands ends all of their earlier links by
   asking the chat model for it (`gallery_link` with `end_earlier_links`); changing
-  `MEDIA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
+  `BOTTEGA_MCP_LINK_SIGNING_KEY` (or the key file) ends every download and gallery link at once.
 - **The admin account sees everything.** Its pages show, download, pin and delete every user's results,
   cancel and delete every user's jobs, and show every prompt. Its studio runs every media tool, so it
   spends gateway credit, and may use any user's result as an input. Use a long, unique password and keep its hash
@@ -876,14 +900,14 @@ A `MEDIA_MCP_*` variable that is not in this table is named in a warning at star
   result list are per user: `check_job`, `cancel_job`, `list_jobs`, `delete_jobs`, `list_results`,
   `pin_result`, `unpin_result`, `delete_result` and the gallery reach only the caller's own, except for an admin client
   token (see "Client tokens and roles").
-- **What is kept, and for how long.** Images and videos are files in `MEDIA_MCP_STORE_DIR`, with the link
+- **What is kept, and for how long.** Images and videos are files in `BOTTEGA_MCP_STORE_DIR`, with the link
   signing key, all readable by the server's user only. They are bounded by the free-space reserve (and an
   optional size cap), kept on disk for the retention period (7 days by default), also across a restart,
   and deleted when they expire or are evicted; a result that expired while the server was stopped is
   deleted at the next startup. The database keeps a row per result (owner, chat,
   model, **prompt**, size, times, cost) and per tool call (its arguments, including the prompt, its state
   and error); the server never deletes these rows, except the jobs a user deletes with `delete_jobs`.
-  Without `MEDIA_MCP_HISTORY_DAYS` the prompts in them are kept without an end date, apart from those of the
+  Without `BOTTEGA_MCP_HISTORY_DAYS` the prompts in them are kept without an end date, apart from those of the
   results a user deletes; set it if your retention rules require an end. Protect the database and its backups
   like the chats themselves. No image or video data and no token is
   stored in the database. Anyone who can read the store directory can read the results and make download
@@ -910,12 +934,12 @@ python -m pytest -n 6
 
 The tests are offline: they run the server against a stub gateway and a stub Open WebUI
 ([`tests/stubs.py`](tests/stubs.py)) and never call a real model. The tests that need the database run
-against a disposable PostgreSQL server named by `MEDIA_MCP_TEST_DATABASE_URL` (each test makes and drops a
+against a disposable PostgreSQL server named by `BOTTEGA_MCP_TEST_DATABASE_URL` (each test makes and drops a
 schema of its own); without it they are skipped, except in CI, where they must run:
 
 ```sh
-docker run -d --name media-mcp-test-db -e POSTGRES_PASSWORD=<password> -p 127.0.0.1:5432:5432 postgres:17
-MEDIA_MCP_TEST_DATABASE_URL=postgresql://postgres:<password>@127.0.0.1:5432/postgres python -m pytest
+docker run -d --name bottega-mcp-test-db -e POSTGRES_PASSWORD=<password> -p 127.0.0.1:5432:5432 postgres:17
+BOTTEGA_MCP_TEST_DATABASE_URL=postgresql://postgres:<password>@127.0.0.1:5432/postgres python -m pytest
 ```
 
 The poster tests need `ffmpeg` on the `PATH` (they are skipped without it, except in CI).
@@ -924,7 +948,7 @@ The stubs can also be started on their own for a manual check: `python -m tests.
 
 To check a large video (1 GiB) end to end: start the stubs with `--video-mb <video-model>=1024` (the stub
 gateway then makes that model's videos 1024 MB, streamed from a generator, never held in memory), run the
-server against them with that model as `MEDIA_MCP_VIDEO_MODEL` and `MEDIA_MCP_MAX_VIDEO_MB` at least 1024,
+server against them with that model as `BOTTEGA_MCP_VIDEO_MODEL` and `BOTTEGA_MCP_MAX_VIDEO_MB` at least 1024,
 generate a video, then stream its `/images/...` link whole and with a range near the end
 (`curl -r <start>- -o /dev/null <link>`), watching the server's memory stay flat.
 
@@ -932,9 +956,9 @@ Dependencies are pinned with hashes in `uv.lock`. After changing `pyproject.toml
 both match. Dependabot proposes updates every week.
 
 The container image is built on every push to `main`, for linux/amd64 and linux/arm64. It is started on both
-before it is published to `ghcr.io/drmeosch/media-mcp` as `latest` and as the short commit sha.
+before it is published to `ghcr.io/drmeosch/bottega-mcp` as `latest` and as the short commit sha.
 
-To release a version: in a pull request, set it in `pyproject.toml` and `src/media_mcp/__init__.py`, run `uv lock`,
+To release a version: in a pull request, set it in `pyproject.toml` and `src/bottega_mcp/__init__.py`, run `uv lock`,
 and turn "Unreleased" in [`CHANGELOG.md`](CHANGELOG.md) into `## <version>`. After the merge, push the tag
 `v<version>` on that commit. The image already published for it then gets the tags `<version>` and
 `<major>.<minor>`, and the changelog's section becomes the release notes.

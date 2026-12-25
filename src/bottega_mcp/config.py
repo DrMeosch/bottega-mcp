@@ -1,6 +1,6 @@
 """Configuration from environment variables.
 
-Every setting is read from a `MEDIA_MCP_*` environment variable. The README lists them all.
+Every setting is read from a `BOTTEGA_MCP_*` environment variable. The README lists them all.
 Model names have no defaults in code: the deployment chooses them.
 """
 
@@ -25,12 +25,16 @@ from .store import MIB, largest_result_bytes
 
 logger = logging.getLogger(__name__)
 
-PREFIX = "MEDIA_MCP_"
+PREFIX = "BOTTEGA_MCP_"
+# The program's name until December 2026: its settings are refused, so are its store folders.
+FORMER_PREFIX = "MEDIA_MCP_"
+FORMER_STORE_DIR = "/var/cache/media-mcp"
+FORMER_DEFAULT_STORE_DIR = "/var/tmp/media-mcp"  # noqa: S108 - only looked for, never used
 # The largest image shown in the chat. A tool answer is one SSE event, and Open WebUI's MCP client
 # rejects an event over 1 MiB. Base64 grows the image by 4/3, so 700 KiB of image is about 933 KiB,
 # which leaves room for the JSON-RPC envelope and the text parts.
 MAX_PREVIEW_BYTES = 700 * 1024
-# Added to the longest call when MEDIA_MCP_JOB_WAIT_SECONDS is unset: reading the inputs, storing.
+# Added to the longest call when BOTTEGA_MCP_JOB_WAIT_SECONDS is unset: reading the inputs, storing.
 JOB_WAIT_MARGIN_SECONDS = 60.0
 # A configured link signing key must be at least this long (for example 32 random bytes in hex: 64).
 MIN_LINK_KEY_CHARS = 32
@@ -51,7 +55,7 @@ class ConfigError(ValueError):
 
 def default_store_dir() -> str:
     """The store directory when none is configured: on disk (/var/tmp is not a tmpfs, which is memory)."""
-    return "/var/tmp/media-mcp"  # noqa: S108 - the store checks that it owns the directory
+    return "/var/tmp/bottega-mcp"  # noqa: S108 - the store checks that it owns the directory
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -175,6 +179,7 @@ class Settings:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         env = os.environ if env is None else env
+        _check_former_settings(env)
         reader = _Reader(env)
         try:
             client_tokens = parse_tokens(env, PREFIX)
@@ -243,6 +248,7 @@ class Settings:
         _check_admin(settings)
         if not os.path.isabs(settings.store_dir):
             raise ConfigError(f"{PREFIX}STORE_DIR must be an absolute path")
+        _check_former_store(settings.store_dir, configured=reader.text("STORE_DIR") is not None)
         if settings.store_max_bytes and settings.max_image_bytes > settings.store_max_bytes:
             raise ConfigError(f"{PREFIX}MAX_IMAGE_MB must not exceed {PREFIX}STORE_MAX_MB")
         if settings.store_max_bytes and settings.max_video_bytes > settings.store_max_bytes:
@@ -251,8 +257,35 @@ class Settings:
         return settings
 
 
+def _check_former_settings(env: Mapping[str, str]) -> None:
+    """ConfigError that names every old setting (never a value): ignored, a forgotten limit would silently
+    fall back to its default."""
+    old = sorted(name for name, value in env.items() if name.startswith(FORMER_PREFIX) and value.strip())
+    if old:
+        raise ConfigError(
+            f"old settings found: {', '.join(old)}. This program was called media-mcp; its settings now "
+            f"start with {PREFIX} instead of {FORMER_PREFIX}. Rename or remove them"
+        )
+
+
+def _check_former_store(store_dir: str, *, configured: bool) -> None:
+    """ConfigError when an old store folder is left behind (a volume still mounted at the image's, or the old
+    default with no folder configured) and the store is elsewhere: the server would mark every result as
+    expired, for good, and sign links with a new key."""
+    if os.path.ismount(FORMER_STORE_DIR) and os.path.normpath(store_dir) != FORMER_STORE_DIR:
+        raise ConfigError(
+            f"a volume is mounted at {FORMER_STORE_DIR}, the old store folder, but the store is {store_dir}: "
+            f"mount that volume at {store_dir} instead"
+        )
+    if not configured and os.path.isdir(FORMER_DEFAULT_STORE_DIR):
+        raise ConfigError(
+            f"the old default store folder {FORMER_DEFAULT_STORE_DIR} still exists, but the default is now "
+            f"{store_dir}: move the old folder to {store_dir}, or set {PREFIX}STORE_DIR"
+        )
+
+
 def _check_pins(settings: Settings) -> None:
-    """With a size cap, ConfigError when MEDIA_MCP_PIN_MAX_MB would take room the largest new result needs,
+    """With a size cap, ConfigError when BOTTEGA_MCP_PIN_MAX_MB would take room the largest new result needs,
     and a warning when the cap leaves no room for pins at all. Without a cap the room follows the free space,
     so a larger value is lowered when a pin is checked."""
     if not settings.store_max_bytes:
@@ -298,7 +331,7 @@ def _check_admin(settings: Settings) -> None:
         except InvalidHashError:
             raise ConfigError(
                 f"{PREFIX}ADMIN_PASSWORD_HASH is not an Argon2 hash (its value is not shown): "
-                "`python -m media_mcp hash-password` prints one ($argon2id$...)"
+                "`python -m bottega_mcp hash-password` prints one ($argon2id$...)"
             ) from None
 
 

@@ -1,6 +1,6 @@
-"""Run the server: python -m media_mcp
+"""Run the server: python -m bottega_mcp
 
-`python -m media_mcp hash-password` prints the Argon2 hash of the admin password instead (see admin_auth).
+`python -m bottega_mcp hash-password` prints the Argon2 hash of the admin password instead (see admin_auth).
 """
 
 from __future__ import annotations
@@ -28,12 +28,12 @@ def main(argv: list[str] | None = None) -> None:
         hash_password(argv[1:])
         return
     if argv:
-        print("usage: python -m media_mcp [hash-password]", file=sys.stderr)
+        print("usage: python -m bottega_mcp [hash-password]", file=sys.stderr)
         raise SystemExit(2)
     try:
         settings = Settings.from_env()
     except ConfigError as exc:
-        print(f"media-mcp: configuration error: {exc}", file=sys.stderr)
+        print(f"bottega-mcp: configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     logging.basicConfig(
         level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr
@@ -54,13 +54,13 @@ def main(argv: list[str] | None = None) -> None:
     try:
         app = create_app(settings, stop=stop)
     except StoreDirectoryError as exc:
-        print(f"media-mcp: MEDIA_MCP_STORE_DIR: {exc}", file=sys.stderr)
+        print(f"bottega-mcp: BOTTEGA_MCP_STORE_DIR: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     try:
         # Reach and migrate the database before serving, so that a wrong URL or password is one clear line.
         anyio.run(lambda: prepare(settings.database_url))
     except StartupError as exc:
-        print(f"media-mcp: MEDIA_MCP_DATABASE_URL: {exc}", file=sys.stderr)
+        print(f"bottega-mcp: BOTTEGA_MCP_DATABASE_URL: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     server = uvicorn.Server(
         uvicorn.Config(

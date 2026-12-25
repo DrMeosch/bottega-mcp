@@ -15,7 +15,7 @@ import httpx2
 import psycopg
 import pytest
 
-from media_mcp.store import WRITE_MARGIN_BYTES
+from bottega_mcp.store import WRITE_MARGIN_BYTES
 from tests.stubs import ALICE_FILE, ALICE_TOKEN, BOB_TOKEN, Behaviour, mp4
 from tests.test_jobs import job_of, video_started
 
@@ -267,7 +267,7 @@ class FullDisk:
         def usage(_):
             return type("Usage", (), {"free": self.free()})()
 
-        monkeypatch.setattr("media_mcp.store.shutil.disk_usage", usage)
+        monkeypatch.setattr("bottega_mcp.store.shutil.disk_usage", usage)
         if not refuse_writes:
             return
         real_open = anyio.open_file
@@ -292,7 +292,7 @@ class FullDisk:
         async def guarded_open(path, mode="r", *args, **kwargs):
             return Guard(await real_open(path, mode, *args, **kwargs))
 
-        monkeypatch.setattr("media_mcp.gateway.anyio.open_file", guarded_open)
+        monkeypatch.setattr("bottega_mcp.gateway.anyio.open_file", guarded_open)
 
     def free(self) -> int:
         return self.capacity - sum(path.stat().st_size for path in self.stack.store_dir.iterdir())

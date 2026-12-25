@@ -14,7 +14,7 @@ import psycopg
 import pytest
 from PIL import Image
 
-from media_mcp.gateway import Gateway, GatewayError
+from bottega_mcp.gateway import Gateway, GatewayError
 from tests.stubs import ALICE_FILE, ALICE_MASK_FILE, ALICE_TEXT_FILE, ALICE_TOKEN, BOB_TOKEN, Behaviour
 from tests.test_jobs import eventually
 
