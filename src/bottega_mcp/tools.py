@@ -20,7 +20,7 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata, func_metadata
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata, UntitledJsonSchema, func_metadata
 from mcp.types import ContentBlock, TextContent, ToolAnnotations
 from pydantic import Field
 from pydantic.json_schema import SkipJsonSchema
@@ -245,7 +245,11 @@ class Tool:
 
     @property
     def input_schema(self) -> dict[str, Any]:
-        return self.metadata.arg_model.model_json_schema(by_alias=True)
+        # Generated as the MCP SDK does for its own listing, so that REST and MCP stay the same.
+        model = self.metadata.arg_model
+        schema = model.model_json_schema(by_alias=True, schema_generator=UntitledJsonSchema)
+        schema.pop("title", None)
+        return schema
 
     @property
     def annotations(self) -> ToolAnnotations:

@@ -38,6 +38,8 @@ What changes for the people who run or use the server. Each pull request adds it
 - A running server stops, with a non-zero exit code, when another server has taken its database lock.
 - Deleting a result deletes its prompt too.
 - The spend includes failed and cancelled calls whose cost the gateway reported.
+- The tool schemas of MCP, REST and the OpenAPI document no longer carry titles that only repeat an argument's
+  name.
 
 ### Fixed
 
